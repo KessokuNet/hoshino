@@ -15,6 +15,8 @@ fn main() {
     let gguf = loader::open_gguf(&path).unwrap();
     let c = probe_client();
     for name in [
+        "blk.0.attn_gate.weight",
+        "blk.0.ssm_out.weight",
         "blk.0.ffn_gate.weight",
         "blk.0.attn_qkv.weight",
         "blk.0.ffn_down.weight",
@@ -35,7 +37,12 @@ fn main() {
         let ysh = c.empty(in_dim / 32 * 4);
         Ops::quantize_q8(&c, &xh, &yh, &ysh, in_dim);
         let oh = c.empty(out_dim * 4);
-        Ops::matvec(&c, t.kind, &w, &yh, &ysh, &oh, out_dim, in_dim);
+        // Warm the card out of its idle DPM state before timing anything:
+        // the first kernels of a run pay for the clock ramp.
+        let warm = if name == "token_embd.weight" { 20 } else { 300 };
+        for _ in 0..warm {
+            Ops::matvec(&c, t.kind, &w, &yh, &ysh, &oh, out_dim, in_dim);
+        }
         c.read_one(oh.clone()).expect("matvec read");
         let n = if name == "token_embd.weight" { 5 } else { 40 };
         let t0 = Instant::now();
