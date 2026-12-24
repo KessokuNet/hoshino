@@ -1,0 +1,9 @@
+pub mod quant;
+pub mod ops;
+pub use ops::Ops;
+
+pub fn probe_client() -> cubecl_runtime::client::Client {
+    use cubecl_runtime::runtime::Runtime as RuntimeTrait;
+    type Rt = cubecl::wgpu::WgpuRuntime<cubecl::wgpu::AutoCompiler>;
+    <Rt as RuntimeTrait>::client(&cubecl::wgpu::WgpuDevice::default())
+}

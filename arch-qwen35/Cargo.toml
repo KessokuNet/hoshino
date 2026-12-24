@@ -1,0 +1,18 @@
+[package]
+name = "hoshino-arch-qwen35"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+hoshino-core = { path = "../core" }
+hoshino-kernels = { path = "../kernels" }
+hoshino-gguf = { path = "../gguf" }
+cubecl = { workspace = true }
+cubecl-runtime = { workspace = true }
+serde_json = { workspace = true }
+memmap2 = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+hoshino-gguf = { path = "../gguf" }
+hoshino-kernels = { path = "../kernels" }

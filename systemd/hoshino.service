@@ -1,0 +1,17 @@
+[Unit]
+Description=hoshino one-token inference
+After=local-fs.target
+
+[Service]
+Type=exec
+ExecStart=%h/hoshino/target/release/hoshino --prompt "Hello"
+StandardOutput=journal
+StandardError=journal
+MemoryMax=12G
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+ReadWritePaths=%h/hoshino/target
+
+[Install]
+WantedBy=default.target
