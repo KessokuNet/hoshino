@@ -60,7 +60,8 @@ hardware reason in a comment when you encode one.
 ## Commits
 
 Conventional Commits; the body states the problem, the change, and the measured
-result. `Assisted-by: <model>` trailer below any `BREAKING CHANGE:` footer.
+result. No attribution trailers — model routing means the author is not the
+model. `BREAKING CHANGE:` goes in the footer.
 
 ## Rust specifics
 
