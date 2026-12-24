@@ -60,28 +60,30 @@ pub fn load_q4_0_word(w: &[u32], base: usize, wi: usize) -> Q4_0Word {
 
 #[cube]
 impl Q4_0Word {
-    /// Dot of this word's 8 elements against `x`, which starts at the
-    /// block's element 0.
-    pub fn dot(&self, x: &[f32], xbase: usize) -> f32 {
-        let off = xbase + usize::cast_from(self.lo_off);
-        let mut acc = 0.0f32;
+    /// Dot of this word's 8 elements against a Q8-quantized activation row
+    /// (`y` int8 values in `i32`, `ys` per-32-element block scales).
+    pub fn dot_q8(&self, y: &[Vector<i32, Const<4>>], ys: &[f32], xbase: usize, sbase: usize) -> f32 {
+        let off = (xbase + usize::cast_from(self.lo_off)) / 4usize;
+        let vlo = y[off];
+        let vhi = y[off + 4usize];
+        let mut s1 = 0i32;
+        #[unroll]
         for k in 0..4usize {
             let sh = u32::cast_from(k * 8usize);
-            let lo = s4((self.q >> sh) & 0x0Fu32);
-            let hi = s4((self.q >> (sh + 4u32)) & 0x0Fu32);
-            acc += self.d * lo * x[off + k];
-            acc += self.d * hi * x[off + 16usize + k];
+            s1 += s4((self.q >> sh) & 0x0Fu32) * vlo.extract(k);
+            s1 += s4((self.q >> (sh + 4u32)) & 0x0Fu32) * vhi.extract(k);
         }
-        acc
+        ys[sbase] * self.d * f32::cast_from(s1)
     }
 }
 
 /// A signed 4-bit value centered on 8.
 #[cube]
-fn s4(bits: u32) -> f32 {
-    if bits > 7u32 {
-        f32::cast_from(bits) - 16.0f32
+fn s4(bits: u32) -> i32 {
+    let v = i32::cast_from(bits);
+    if v > 7i32 {
+        v - 16i32
     } else {
-        f32::cast_from(bits)
+        v
     }
 }

@@ -135,6 +135,10 @@ pub struct Inference {
     gdn_y: Handle,
     gdn_inv: Handle,
     gdn_norm: Handle,
+    // quantized activation (Q8 values + per-32-block scales); every matvec
+    // reads the activation through these two buffers
+    qact: Handle,
+    qact_scale: Handle,
     // output
     logits: Handle,
     argmax_vals: Handle,
@@ -265,6 +269,8 @@ impl Inference {
             gdn_y: alloc_f32(c, VALUE_DIM),
             gdn_inv: alloc_f32(c, N_V_HEADS),
             gdn_norm: alloc_f32(c, VALUE_DIM),
+            qact: alloc_f32(c, FFN),
+            qact_scale: alloc_f32(c, FFN / 32),
             logits: alloc_f32(c, VOCAB),
             argmax_vals: alloc_f32(c, ARGMAX_CHUNKS),
             argmax_idxs: alloc_f32(c, ARGMAX_CHUNKS),
@@ -283,13 +289,22 @@ impl Inference {
             .ok_or_else(|| format!("missing tensor {name}"))
     }
 
-    fn matvec(&self, name: &str, x: &Handle, out: &Handle) -> Result<(), String> {
+    /// Q8-quantize an activation vector into the shared `qact` buffers for
+    /// the matvecs that follow it. One quantization serves every matvec that
+    /// reads the same vector.
+    fn quantize_act(&self, x: &Handle, n: usize) {
+        Ops::quantize_q8(&self.client, x, &self.qact, &self.qact_scale, n);
+    }
+
+    /// Quantized matvec against the current `qact` activation.
+    fn matvec(&self, name: &str, out: &Handle) -> Result<(), String> {
         let w = self.weight(name)?;
         Ops::matvec(
             &self.client,
             w.kind,
             &w.handle,
-            x,
+            &self.qact,
+            &self.qact_scale,
             out,
             w.out_dim,
             w.in_dim,
@@ -364,6 +379,7 @@ impl Inference {
                 HIDDEN,
                 EPS,
             );
+            self.quantize_act(&self.norm, HIDDEN);
 
             if recurrent {
                 self.delta_net_layer(il, pos, n)?;
@@ -382,10 +398,12 @@ impl Inference {
                 HIDDEN,
                 EPS,
             );
-            self.matvec(&format!("blk.{il}.ffn_gate.weight"), &self.norm, &self.gate)?;
-            self.matvec(&format!("blk.{il}.ffn_up.weight"), &self.norm, &self.up)?;
+            self.quantize_act(&self.norm, HIDDEN);
+            self.matvec(&format!("blk.{il}.ffn_gate.weight"), &self.gate)?;
+            self.matvec(&format!("blk.{il}.ffn_up.weight"), &self.up)?;
             Ops::swiglu(c, &self.gate, &self.up, &self.mid, FFN);
-            self.matvec(&format!("blk.{il}.ffn_down.weight"), &self.mid, &self.proj_out)?;
+            self.quantize_act(&self.mid, FFN);
+            self.matvec(&format!("blk.{il}.ffn_down.weight"), &self.proj_out)?;
             Ops::add_inplace(c, &self.hidden, &self.proj_out, HIDDEN);
         }
 
@@ -399,12 +417,14 @@ impl Inference {
             HIDDEN,
             EPS,
         );
+        self.quantize_act(&self.norm, HIDDEN);
         let head = self.weight("token_embd.weight")?;
         Ops::matvec(
             c,
             head.kind,
             &head.handle,
-            &self.norm,
+            &self.qact,
+            &self.qact_scale,
             &self.logits,
             head.out_dim,
             head.in_dim,
@@ -425,9 +445,9 @@ impl Inference {
     fn full_attn_layer(&mut self, il: usize, pos: usize, n: usize) -> Result<(), String> {
         let cl = self.client.clone();
         let c = &cl;
-        self.matvec(&format!("blk.{il}.attn_q.weight"), &self.norm, &self.qfull)?;
-        self.matvec(&format!("blk.{il}.attn_k.weight"), &self.norm, &self.kraw)?;
-        self.matvec(&format!("blk.{il}.attn_v.weight"), &self.norm, &self.vattn)?;
+        self.matvec(&format!("blk.{il}.attn_q.weight"), &self.qfull)?;
+        self.matvec(&format!("blk.{il}.attn_k.weight"), &self.kraw)?;
+        self.matvec(&format!("blk.{il}.attn_v.weight"), &self.vattn)?;
 
         Ops::rms_norm_heads(
             c,
@@ -503,16 +523,17 @@ impl Inference {
             N_HEADS,
             HEAD_DIM,
         );
-        self.matvec(&format!("blk.{il}.attn_output.weight"), &self.attn_gated, &self.proj_out)
+        self.quantize_act(&self.attn_gated, N_HEADS * HEAD_DIM);
+        self.matvec(&format!("blk.{il}.attn_output.weight"), &self.proj_out)
     }
 
     fn delta_net_layer(&mut self, il: usize, pos: usize, _n: usize) -> Result<(), String> {
         let cl = self.client.clone();
         let c = &cl;
-        self.matvec(&format!("blk.{il}.attn_qkv.weight"), &self.norm, &self.qkv)?;
-        self.matvec(&format!("blk.{il}.attn_gate.weight"), &self.norm, &self.z)?;
-        self.matvec(&format!("blk.{il}.ssm_beta.weight"), &self.norm, &self.beta_in)?;
-        self.matvec(&format!("blk.{il}.ssm_alpha.weight"), &self.norm, &self.alpha_in)?;
+        self.matvec(&format!("blk.{il}.attn_qkv.weight"), &self.qkv)?;
+        self.matvec(&format!("blk.{il}.attn_gate.weight"), &self.z)?;
+        self.matvec(&format!("blk.{il}.ssm_beta.weight"), &self.beta_in)?;
+        self.matvec(&format!("blk.{il}.ssm_alpha.weight"), &self.alpha_in)?;
 
         let ring = self
             .conv_ring
@@ -576,7 +597,8 @@ impl Inference {
             GDN_DIM,
             EPS,
         );
-        self.matvec(&format!("blk.{il}.ssm_out.weight"), &self.gdn_norm, &self.proj_out)
+        self.quantize_act(&self.gdn_norm, VALUE_DIM);
+        self.matvec(&format!("blk.{il}.ssm_out.weight"), &self.proj_out)
     }
 
     pub fn read_tok(&self) -> u32 {

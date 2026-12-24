@@ -46,16 +46,16 @@ mod tests {
         assert!(out.iter().all(|v| v.is_finite()));
     }
 
-    // The #[cube] dequant_matmul_q4k kernel vs the hoshino-num oracle, on
-    // Vulkan (wgpu). Ignored by default: it needs the GPU. The cubecl CPU
-    // backend would be the ideal host for this check, but cubecl-cpu's
-    // pliron-llvm 0.19 does not build against this host's LLVM 23
-    // (renamed LLVM_Initialize* symbols), so Vulkan is the available path.
-    // GPU FMA/reassociation means agreement is to tolerance, not bitwise;
-    // the plain-Rust oracle remains the bitwise reference.
+    // The #[cube] quantized matvec (Q4_K weights x Q8 activations) vs the
+    // hoshino-num F32 oracle, on Vulkan (wgpu). Ignored by default: it needs
+    // the GPU. The cubecl CPU backend would be the ideal host for this check,
+    // but cubecl-cpu's pliron-llvm 0.19 does not build against this host's
+    // LLVM 23 (renamed LLVM_Initialize* symbols), so Vulkan is the available
+    // path. The activation quantization is lossy by design (int8), so the
+    // tolerance scales with the absolute dot, not the result.
     #[test]
     #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
-    fn cube_matmul_q4k_matches_num_oracle_on_vulkan() {
+    fn cube_matvec_q4k_q8_matches_num_oracle_on_vulkan() {
         let client = crate::probe_client();
 
         let mut blk = vec![0u8; Q4_K_BLOCK_BYTES];
@@ -69,33 +69,29 @@ mod tests {
             }
         }
         let weights: Vec<u8> = blk.iter().copied().chain(blk.iter().copied()).collect();
-        let x: Vec<f32> = (0..512).map(|i| (i as f32) * 0.01 - 2.0).collect();
+        let x: Vec<f32> = (0..256).map(|i| (i as f32) * 0.01 - 1.3).collect();
         let xbytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
 
         let w = client.create_from_slice(&weights);
         let xh = client.create_from_slice(&xbytes);
-        let out = client.empty(4 * 4);
-        crate::ops::Ops::dequant_matmul_q4k(
-            &client,
-            &w,
-            weights.len().div_ceil(4),
-            &xh,
-            &out,
-            2,
-            256,
-            2,
-        );
-        let got: Vec<u8> = client.read_one(out).map(|b| b.to_vec()).unwrap_or_default();
-        assert_eq!(got.len(), 16, "cube Vulkan matmul produced {} bytes", got.len());
+        let y = client.empty(256 * 4);
+        let ys = client.empty(8 * 4);
+        let out = client.empty(2 * 4);
+        crate::ops::Ops::quantize_q8(&client, &xh, &y, &ys, 256);
+        crate::ops::Ops::matvec(&client, 12, &w, &y, &ys, &out, 2, 256);
+        let got: Vec<u8> = client.read_one(out).expect("read out").to_vec();
         let got: Vec<f32> = got.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(got.len(), 2, "cube Vulkan matvec produced {} values", got.len());
 
-        let mut want = [0.0f32; 4];
-        hoshino_num::dequant_matmul_q4k(&weights, &x, &mut want, 2, 2).unwrap();
-        let mut max_delta = 0.0f32;
-        for (g, w) in got.iter().zip(want.iter()) {
-            max_delta = max_delta.max((g - w).abs());
-            assert!((g - w).abs() <= 1e-3 * (1.0 + w.abs()), "cube Vulkan {g} vs oracle {w}");
+        let row = hoshino_num::dequant_row(hoshino_num::ggml::Q4_K, &blk, 256).unwrap();
+        let abs: f32 = row.iter().zip(&x).map(|(w, v)| (w * v).abs()).sum();
+        let want: f32 = row.iter().zip(&x).map(|(w, v)| w * v).sum();
+        for g in &got {
+            assert!(
+                (g - want).abs() <= 2e-3 * abs,
+                "cube Vulkan {g} vs oracle {want} (abs dot {abs})"
+            );
         }
-        eprintln!("cube-vs-oracle max_delta={max_delta:e}");
+        eprintln!("cube-vs-oracle got={} want={want} abs={abs}", got[0]);
     }
 }

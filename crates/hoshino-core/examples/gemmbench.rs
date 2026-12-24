@@ -28,18 +28,21 @@ fn main() {
         let mut padded = bytes.clone();
         padded.extend_from_slice(&[0u8; 4]);
         let w = c.create_from_slice(&padded);
-        let x: Vec<f32> = vec![0.01; in_dim];
+        let x: Vec<f32> = (0..in_dim).map(|i| ((i % 17) as f32 - 8.0) * 0.01).collect();
         let xb: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
         let xh = c.create_from_slice(&xb);
+        let yh = c.empty(in_dim * 4);
+        let ysh = c.empty(in_dim / 32 * 4);
+        Ops::quantize_q8(&c, &xh, &yh, &ysh, in_dim);
         let oh = c.empty(out_dim * 4);
-        Ops::matvec(&c, t.kind, &w, &xh, &oh, out_dim, in_dim);
-        let _ = c.read_one(oh.clone());
+        Ops::matvec(&c, t.kind, &w, &yh, &ysh, &oh, out_dim, in_dim);
+        c.read_one(oh.clone()).expect("matvec read");
         let n = if name == "token_embd.weight" { 5 } else { 40 };
         let t0 = Instant::now();
         for _ in 0..n {
-            Ops::matvec(&c, t.kind, &w, &xh, &oh, out_dim, in_dim);
+            Ops::matvec(&c, t.kind, &w, &yh, &ysh, &oh, out_dim, in_dim);
         }
-        let _ = c.read_one(oh.clone());
+        c.read_one(oh.clone()).expect("matvec read");
         let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
         let gb = bytes.len() as f64 / 1e9;
         println!(

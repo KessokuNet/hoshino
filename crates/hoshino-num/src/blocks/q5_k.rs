@@ -101,21 +101,40 @@ pub fn load_q5k_word(w: &[u32], base: usize, wi: usize) -> Q5KWord {
 
 #[cube]
 impl Q5KWord {
-    /// Dot of this word's 8 elements against `x`, which starts at the
-    /// block's element 0.
-    pub fn dot(&self, x: &[f32], xbase: usize) -> f32 {
-        let off = xbase + usize::cast_from(self.lo_off);
-        let mut acc = 0.0f32;
+    /// Dot of this word's 8 elements against a Q8-quantized activation row
+    /// (`y` int8 values in `i32`, `ys` per-32-element block scales); `xbase`
+    /// and `sbase` locate the block's element 0 in `y` and its first block
+    /// scale in `ys`. Both sub-blocks accumulate as integers.
+    pub fn dot_q8(&self, y: &[Vector<i32, Const<4>>], ys: &[f32], xbase: usize, sbase: usize) -> f32 {
+        let lo_off = usize::cast_from(self.lo_off);
+        let off = (xbase + lo_off) / 4usize;
+        let blk = sbase + lo_off / 32usize;
+        let vlo = y[off];
+        let vhi = y[off + 8usize];
+        let mut s1_lo = 0i32;
+        let mut s1_hi = 0i32;
+        let mut s2_lo = 0i32;
+        let mut s2_hi = 0i32;
+        #[unroll]
         for k in 0..4usize {
             let sh = u32::cast_from(k * 8usize);
-            let qlo = (self.q >> sh) & 0x0Fu32;
-            let qhi = (self.q >> (sh + 4u32)) & 0x0Fu32;
             let bh = (self.qh >> sh) & 0xFFu32;
-            let lo = qlo + 16u32 * ((bh >> self.slot) & 1u32);
-            let hi = qhi + 16u32 * ((bh >> (self.slot + 1u32)) & 1u32);
-            acc += (self.d_lo * f32::cast_from(lo) - self.m_lo) * x[off + k];
-            acc += (self.d_hi * f32::cast_from(hi) - self.m_hi) * x[off + 32usize + k];
+            let qlo = i32::cast_from(
+                ((self.q >> sh) & 0x0Fu32) + 16u32 * ((bh >> self.slot) & 1u32),
+            );
+            let qhi = i32::cast_from(
+                ((self.q >> (sh + 4u32)) & 0x0Fu32) + 16u32 * ((bh >> (self.slot + 1u32)) & 1u32),
+            );
+            let ylo = vlo.extract(k);
+            let yhi = vhi.extract(k);
+            s1_lo += qlo * ylo;
+            s1_hi += qhi * yhi;
+            s2_lo += ylo;
+            s2_hi += yhi;
         }
-        acc
+        ys[blk]
+            * (self.d_lo * f32::cast_from(s1_lo) - self.m_lo * f32::cast_from(s2_lo))
+            + ys[blk + 1usize]
+                * (self.d_hi * f32::cast_from(s1_hi) - self.m_hi * f32::cast_from(s2_hi))
     }
 }

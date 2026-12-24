@@ -5,7 +5,7 @@
 
 use cubecl::prelude::*;
 
-use crate::cube::{f16_word_at, i8_from_bits, word_at};
+use crate::cube::{f16_word_at, word_at};
 use crate::floats::f16_at;
 
 pub const Q8_0_BLOCK_BYTES: usize = 34;
@@ -54,15 +54,18 @@ pub fn load_q8_0_word(w: &[u32], base: usize, wi: usize) -> Q8_0Word {
 
 #[cube]
 impl Q8_0Word {
-    /// Dot of this word's 4 elements against `x`, which starts at the
-    /// block's element 0.
-    pub fn dot(&self, x: &[f32], xbase: usize) -> f32 {
-        let off = xbase + usize::cast_from(self.off);
-        let mut acc = 0.0f32;
+    /// Dot of this word's 4 elements against a Q8-quantized activation row
+    /// (`y` int8 values in `i32`, `ys` per-32-element block scales).
+    pub fn dot_q8(&self, y: &[Vector<i32, Const<4>>], ys: &[f32], xbase: usize, sbase: usize) -> f32 {
+        let off = (xbase + usize::cast_from(self.off)) / 4usize;
+        let v = y[off];
+        let mut s1 = 0i32;
+        #[unroll]
         for k in 0..4usize {
-            let v = i8_from_bits((self.q >> u32::cast_from(k * 8usize)) & 0xFFu32);
-            acc += self.d * v * x[off + k];
+            let q = i32::cast_from((self.q >> u32::cast_from(k * 8usize)) & 0xFFu32);
+            let qs = if q >= 128i32 { q - 256i32 } else { q };
+            s1 += qs * v.extract(k);
         }
-        acc
+        ys[sbase + usize::cast_from(self.off) / 32usize] * self.d * f32::cast_from(s1)
     }
 }

@@ -105,21 +105,43 @@ pub fn load_q6k_word(w: &[u32], base: usize, wi: usize) -> Q6KWord {
 
 #[cube]
 impl Q6KWord {
-    /// Dot of this word's 8 elements against `x`, which starts at the
-    /// block's element 0.
-    pub fn dot(&self, x: &[f32], xbase: usize) -> f32 {
-        let off = xbase + usize::cast_from(self.lo_off);
-        let mut acc = 0.0f32;
+    /// Dot of this word's 8 elements against a Q8-quantized activation row
+    /// (`y` int8 values in `i32`, `ys` per-32-element block scales); `xbase`
+    /// and `sbase` locate the block's element 0 in `y` and its first block
+    /// scale in `ys`. The two sub-blocks are 64 elements apart and accumulate
+    /// as integers.
+    pub fn dot_q8(&self, y: &[Vector<i32, Const<4>>], ys: &[f32], xbase: usize, sbase: usize) -> f32 {
+        let lo_off = usize::cast_from(self.lo_off);
+        let off = (xbase + lo_off) / 4usize;
+        let blk = sbase + lo_off / 32usize;
+        let vlo = y[off];
+        let vhi = y[off + 16usize];
+        let mut s1_lo = 0i32;
+        let mut s1_hi = 0i32;
+        let mut s2_lo = 0i32;
+        let mut s2_hi = 0i32;
+        #[unroll]
         for k in 0..4usize {
             let sh = u32::cast_from(k * 8usize);
             let bh = (self.qh >> sh) & 0xFFu32;
-            let lo = ((self.ql >> sh) & 0x0Fu32) | (((bh >> self.slot) & 3u32) << 4u32);
-            let hi = ((self.ql >> (sh + 4u32)) & 0x0Fu32)
-                | (((bh >> (self.slot + 4u32)) & 3u32) << 4u32);
-            acc += self.s_lo * (f32::cast_from(lo) - 32.0f32) * x[off + k];
-            acc += self.s_hi * (f32::cast_from(hi) - 32.0f32) * x[off + 64usize + k];
+            let lo = i32::cast_from(
+                ((self.ql >> sh) & 0x0Fu32) | (((bh >> self.slot) & 3u32) << 4u32),
+            );
+            let hi = i32::cast_from(
+                ((self.ql >> (sh + 4u32)) & 0x0Fu32)
+                    | (((bh >> (self.slot + 4u32)) & 3u32) << 4u32),
+            );
+            let ylo = vlo.extract(k);
+            let yhi = vhi.extract(k);
+            s1_lo += lo * ylo;
+            s1_hi += hi * yhi;
+            s2_lo += ylo;
+            s2_hi += yhi;
         }
-        acc
+        ys[blk] * self.s_lo * (f32::cast_from(s1_lo) - 32.0f32 * f32::cast_from(s2_lo))
+            + ys[blk + 2usize]
+                * self.s_hi
+                * (f32::cast_from(s1_hi) - 32.0f32 * f32::cast_from(s2_hi))
     }
 
     /// Write this word's 8 dequantized elements into `out` at the block's

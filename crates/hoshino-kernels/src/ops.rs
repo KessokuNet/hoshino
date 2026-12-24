@@ -23,7 +23,14 @@ const ROWS_PER_GROUP: usize = 4;
 // shared memory and no per-lane overfetch.
 
 #[cube(launch)]
-pub fn matvec_q4k(w: &[u32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim: usize) {
+pub fn matvec_q4k(
+    w: &[u32],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+) {
     let tid = UNIT_POS_X as usize;
     let lane = tid % 64usize;
     let row = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
@@ -35,8 +42,9 @@ pub fn matvec_q4k(w: &[u32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim:
         let mut acc = 0.0f32;
         let mut wi = lane;
         while wi < nb * 32usize {
-            let wd = load_q4k_word(w, rowbase + (wi / 32usize) * 144usize, wi % 32usize);
-            acc += wd.dot(x, (wi / 32usize) * 256usize);
+            let b = wi / 32usize;
+            let wd = load_q4k_word(w, rowbase + b * 144usize, wi % 32usize);
+            acc += wd.dot_q8(y, ys, b * 256usize, b * 8usize);
             wi += 64usize;
         }
         let s = plane_sum(acc);
@@ -46,37 +54,15 @@ pub fn matvec_q4k(w: &[u32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim:
     }
 }
 
-// Fused Q4_K matmul (prefill path): x is rows x in_dim, out is rows x out_dim.
-// One thread per output element, walking the row's q-words through the same
-// word type as the decode matvec.
 #[cube(launch)]
-pub fn dequant_matmul_q4k(
+pub fn matvec_q5k(
     w: &[u32],
-    x: &[f32],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
     out: &mut [f32],
     out_dim: usize,
     in_dim: usize,
-    rows: usize,
 ) {
-    let idx = CUBE_POS_X as usize;
-    if idx < rows * out_dim {
-        let r = idx / out_dim;
-        let row = idx % out_dim;
-        let nb = in_dim / 256usize;
-        let rowbase = row * nb * 144usize;
-        let mut acc = 0.0f32;
-        for b in 0..nb {
-            let block = rowbase + b * 144usize;
-            for wi in 0..32usize {
-                acc += load_q4k_word(w, block, wi).dot(x, r * in_dim + b * 256usize);
-            }
-        }
-        out[idx] = acc;
-    }
-}
-
-#[cube(launch)]
-pub fn matvec_q5k(w: &[u32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim: usize) {
     let tid = UNIT_POS_X as usize;
     let lane = tid % 64usize;
     let row = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
@@ -88,8 +74,9 @@ pub fn matvec_q5k(w: &[u32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim:
         let mut acc = 0.0f32;
         let mut wi = lane;
         while wi < nb * 32usize {
-            let wd = load_q5k_word(w, rowbase + (wi / 32usize) * 176usize, wi % 32usize);
-            acc += wd.dot(x, (wi / 32usize) * 256usize);
+            let b = wi / 32usize;
+            let wd = load_q5k_word(w, rowbase + b * 176usize, wi % 32usize);
+            acc += wd.dot_q8(y, ys, b * 256usize, b * 8usize);
             wi += 64usize;
         }
         let s = plane_sum(acc);
@@ -100,7 +87,14 @@ pub fn matvec_q5k(w: &[u32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim:
 }
 
 #[cube(launch)]
-pub fn matvec_q6k(w: &[u32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim: usize) {
+pub fn matvec_q6k(
+    w: &[u32],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+) {
     let tid = UNIT_POS_X as usize;
     let lane = tid % 64usize;
     let row = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
@@ -112,8 +106,9 @@ pub fn matvec_q6k(w: &[u32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim:
         let mut acc = 0.0f32;
         let mut wi = lane;
         while wi < nb * 32usize {
-            let wd = load_q6k_word(w, rowbase + (wi / 32usize) * 210usize, wi % 32usize);
-            acc += wd.dot(x, (wi / 32usize) * 256usize);
+            let b = wi / 32usize;
+            let wd = load_q6k_word(w, rowbase + b * 210usize, wi % 32usize);
+            acc += wd.dot_q8(y, ys, b * 256usize, b * 8usize);
             wi += 64usize;
         }
         let s = plane_sum(acc);
@@ -124,7 +119,14 @@ pub fn matvec_q6k(w: &[u32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim:
 }
 
 #[cube(launch)]
-pub fn matvec_q8_0(w: &[u32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim: usize) {
+pub fn matvec_q8_0(
+    w: &[u32],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+) {
     let tid = UNIT_POS_X as usize;
     let lane = tid % 64usize;
     let row = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
@@ -136,8 +138,9 @@ pub fn matvec_q8_0(w: &[u32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim
         let mut acc = 0.0f32;
         let mut wi = lane;
         while wi < nb * 8usize {
-            let wd = load_q8_0_word(w, rowbase + (wi / 8usize) * 34usize, wi % 8usize);
-            acc += wd.dot(x, (wi / 8usize) * 32usize);
+            let b = wi / 8usize;
+            let wd = load_q8_0_word(w, rowbase + b * 34usize, wi % 8usize);
+            acc += wd.dot_q8(y, ys, b * 32usize, b);
             wi += 64usize;
         }
         let s = plane_sum(acc);
@@ -148,7 +151,14 @@ pub fn matvec_q8_0(w: &[u32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim
 }
 
 #[cube(launch)]
-pub fn matvec_q4_0(w: &[u32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim: usize) {
+pub fn matvec_q4_0(
+    w: &[u32],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+) {
     let tid = UNIT_POS_X as usize;
     let lane = tid % 64usize;
     let row = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
@@ -160,8 +170,9 @@ pub fn matvec_q4_0(w: &[u32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim
         let mut acc = 0.0f32;
         let mut wi = lane;
         while wi < nb * 4usize {
-            let wd = load_q4_0_word(w, rowbase + (wi / 4usize) * 18usize, wi % 4usize);
-            acc += wd.dot(x, (wi / 4usize) * 32usize);
+            let b = wi / 4usize;
+            let wd = load_q4_0_word(w, rowbase + b * 18usize, wi % 4usize);
+            acc += wd.dot_q8(y, ys, b * 32usize, b);
             wi += 64usize;
         }
         let s = plane_sum(acc);
@@ -544,6 +555,33 @@ pub fn gdn_norm_apply(
     }
 }
 
+/// Q8-quantize an activation vector: one thread per 32-element block, int8
+/// values sign-extended into `i32` (so the matvec reads them without
+/// unpacking) and one f32 scale per block. The scale maps the block's largest
+/// magnitude to 127.
+#[cube(launch)]
+pub fn quantize_q8(x: &[f32], y: &mut [i32], ys: &mut [f32], n: usize) {
+    let b = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    if b < n / 32usize {
+        let base = b * 32usize;
+        let mut amax = 0.0f32;
+        for i in 0..32usize {
+            let v = f32::abs(x[base + i]);
+            if v > amax {
+                amax = v;
+            }
+        }
+        let d = amax / 127.0f32;
+        let inv = if d > 0.0f32 { 1.0f32 / d } else { 0.0f32 };
+        for i in 0..32usize {
+            let v = x[base + i] * inv;
+            let r = if v >= 0.0f32 { v + 0.5f32 } else { v - 0.5f32 };
+            y[base + i] = i32::cast_from(r);
+        }
+        ys[b] = d;
+    }
+}
+
 #[cube(launch)]
 pub fn argmax1(logits: &[f32], vals: &mut [f32], idxs: &mut [u32], n: usize, chunks: usize) {
     let c = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
@@ -618,7 +656,8 @@ fn launch_matvec(
     client: &Client,
     kind: u32,
     w: &Handle,
-    x: &Handle,
+    y: &Handle,
+    ys: &Handle,
     out: &Handle,
     out_dim: usize,
     in_dim: usize,
@@ -642,7 +681,7 @@ fn launch_matvec(
                 count,
                 dim,
                 arg(w, out_dim * in_dim),
-                arg(x, in_dim),
+                arg(y, in_dim),
                 arg(out, out_dim),
                 out_dim,
                 in_dim,
@@ -652,7 +691,8 @@ fn launch_matvec(
                 count,
                 dim,
                 arg(w, words(32, 18)),
-                arg(x, in_dim),
+                arg(y, in_dim / 4),
+                arg(ys, in_dim / 32),
                 arg(out, out_dim),
                 out_dim,
                 in_dim,
@@ -662,7 +702,8 @@ fn launch_matvec(
                 count,
                 dim,
                 arg(w, words(32, 34)),
-                arg(x, in_dim),
+                arg(y, in_dim / 4),
+                arg(ys, in_dim / 32),
                 arg(out, out_dim),
                 out_dim,
                 in_dim,
@@ -672,7 +713,8 @@ fn launch_matvec(
                 count,
                 dim,
                 arg(w, words(256, 144)),
-                arg(x, in_dim),
+                arg(y, in_dim / 4),
+                arg(ys, in_dim / 32),
                 arg(out, out_dim),
                 out_dim,
                 in_dim,
@@ -682,7 +724,8 @@ fn launch_matvec(
                 count,
                 dim,
                 arg(w, words(256, 176)),
-                arg(x, in_dim),
+                arg(y, in_dim / 4),
+                arg(ys, in_dim / 32),
                 arg(out, out_dim),
                 out_dim,
                 in_dim,
@@ -692,7 +735,8 @@ fn launch_matvec(
                 count,
                 dim,
                 arg(w, words(256, 210)),
-                arg(x, in_dim),
+                arg(y, in_dim / 4),
+                arg(ys, in_dim / 32),
                 arg(out, out_dim),
                 out_dim,
                 in_dim,
@@ -705,34 +749,36 @@ fn launch_matvec(
 pub struct Ops;
 
 impl Ops {
-    pub fn matvec(client: &Client, kind: u32, w: &Handle, x: &Handle, out: &Handle, out_dim: usize, in_dim: usize) {
-        launch_matvec(client, kind, w, x, out, out_dim, in_dim);
-    }
-
-
-    pub fn dequant_matmul_q4k(
+    /// Quantized matvec: `out[r] = dot(dequant(w row r), y)`, where `y` is the
+    /// Q8-quantized activation vector and `ys` its per-32-element block
+    /// scales (`Ops::quantize_q8`). Kind 0 is unquantized F32 weights and
+    /// takes the F32 activation vector in `y`.
+    pub fn matvec(
         client: &Client,
+        kind: u32,
         w: &Handle,
-        w_words: usize,
-        x: &Handle,
+        y: &Handle,
+        ys: &Handle,
         out: &Handle,
         out_dim: usize,
         in_dim: usize,
-        rows: usize,
     ) {
-        let count = CubeCount::Static((rows * out_dim) as u32, 1, 1);
-        let dim = CubeDim::new_1d(1);
+        launch_matvec(client, kind, w, y, ys, out, out_dim, in_dim);
+    }
+
+    /// Q8-quantize `n` activation values (a multiple of 32) into `y` (int8 in
+    /// i32 lanes) and `ys` (one f32 scale per 32-element block).
+    pub fn quantize_q8(client: &Client, x: &Handle, y: &Handle, ys: &Handle, n: usize) {
+        let (count, block) = grid(n / 32);
         unsafe {
-            dequant_matmul_q4k::launch(
+            quantize_q8::launch(
                 client,
                 count,
-                dim,
-                arg(w, w_words),
-                arg(x, rows * in_dim),
-                arg(out, rows * out_dim),
-                out_dim,
-                in_dim,
-                rows,
+                block,
+                arg(x, n),
+                arg(y, n),
+                arg(ys, n / 32),
+                n,
             );
         }
     }
