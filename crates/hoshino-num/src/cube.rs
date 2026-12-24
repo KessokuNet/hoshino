@@ -10,6 +10,7 @@
 //! tensor end.
 
 use cubecl::prelude::*;
+use half::f16;
 
 /// The little-endian u32 word at byte offset `off` of a word-addressed
 /// buffer. Offsets that are not a multiple of 4 read across two words.
@@ -25,25 +26,13 @@ pub fn word_at(w: &[u32], off: usize) -> u32 {
 }
 
 /// IEEE binary16 (GGML's scale type) from its 16 bits.
+///
+/// Goes through the hardware conversion (`v_cvt_f32_f16` on gfx803) rather
+/// than unpacking sign/exponent/mantissa by hand: the software version was a
+/// branchy ~15-instruction sequence that ran once per q-word.
 #[cube]
 pub fn f16_bits_to_f32(bits: u32) -> f32 {
-    let sign = (bits >> 15u32) & 1u32;
-    let exp = (bits >> 10u32) & 31u32;
-    let mant = bits & 1023u32;
-    if exp == 0u32 {
-        if mant == 0u32 {
-            f32::reinterpret(sign << 31u32)
-        } else {
-            let v = f32::cast_from(mant) * 5.9604645e-8f32;
-            if sign == 1u32 {
-                -v
-            } else {
-                v
-            }
-        }
-    } else {
-        f32::reinterpret((sign << 31u32) | ((exp + 112u32) << 23u32) | (mant << 13u32))
-    }
+    f32::cast_from(f16::reinterpret(u16::cast_from(bits)))
 }
 
 /// The f16 at byte offset `off` (2-byte aligned) as f32.
