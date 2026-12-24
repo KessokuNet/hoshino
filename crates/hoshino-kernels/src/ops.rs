@@ -7,7 +7,7 @@ use cubecl_runtime::runtime::Runtime as _;
 use cubecl_runtime::server::Handle;
 
 use hoshino_num::{
-    load_q4_0_word, load_q4k_word, load_q5k_word, load_q6k_word, load_q8_0_word,
+    load_q4_0_word, load_q4k_chunk, load_q5k_chunk, load_q6k_word, load_q8_0_word,
 };
 
 /// Rows a single matvec workgroup computes: one 64-lane plane per row, four
@@ -24,7 +24,7 @@ const ROWS_PER_GROUP: usize = 4;
 
 #[cube(launch)]
 pub fn matvec_q4k(
-    w: &[u32],
+    w: &[Vector<u32, Const<4>>],
     y: &[Vector<i32, Const<4>>],
     ys: &[f32],
     out: &mut [f32],
@@ -38,14 +38,17 @@ pub fn matvec_q4k(
         + tid / 64usize;
     if row < out_dim {
         let nb = in_dim / 256usize;
-        let rowbase = row * nb * 144usize;
+        let rowbase = row * nb * 9usize;
+        // Eight lanes per block, four q-words each: lane `l` reads chunk
+        // `l % 8` of block `l / 8`, so a wave still walks whole blocks in
+        // order and each chunk is one 16-byte vector load.
+        let chunk = lane % 8usize;
         let mut acc = 0.0f32;
-        let mut wi = lane;
-        while wi < nb * 32usize {
-            let b = wi / 32usize;
-            let wd = load_q4k_word(w, rowbase + b * 144usize, wi % 32usize);
+        let mut b = lane / 8usize;
+        while b < nb {
+            let wd = load_q4k_chunk(w, rowbase + b * 9usize, chunk);
             acc += wd.dot_q8(y, ys, b * 256usize, b * 8usize);
-            wi += 64usize;
+            b += 8usize;
         }
         let s = plane_sum(acc);
         if lane == 0usize {
@@ -56,7 +59,7 @@ pub fn matvec_q4k(
 
 #[cube(launch)]
 pub fn matvec_q5k(
-    w: &[u32],
+    w: &[Vector<u32, Const<4>>],
     y: &[Vector<i32, Const<4>>],
     ys: &[f32],
     out: &mut [f32],
@@ -70,14 +73,17 @@ pub fn matvec_q5k(
         + tid / 64usize;
     if row < out_dim {
         let nb = in_dim / 256usize;
-        let rowbase = row * nb * 176usize;
+        let rowbase = row * nb * 11usize;
+        // Eight lanes per block, four q-words each: lane `l` reads chunk
+        // `l % 8` of block `l / 8`, so a wave still walks whole blocks in
+        // order and each chunk is one 16-byte vector load.
+        let chunk = lane % 8usize;
         let mut acc = 0.0f32;
-        let mut wi = lane;
-        while wi < nb * 32usize {
-            let b = wi / 32usize;
-            let wd = load_q5k_word(w, rowbase + b * 176usize, wi % 32usize);
+        let mut b = lane / 8usize;
+        while b < nb {
+            let wd = load_q5k_chunk(w, rowbase + b * 11usize, chunk);
             acc += wd.dot_q8(y, ys, b * 256usize, b * 8usize);
-            wi += 64usize;
+            b += 8usize;
         }
         let s = plane_sum(acc);
         if lane == 0usize {
@@ -737,7 +743,7 @@ fn launch_matvec(
                 client,
                 count,
                 dim,
-                arg(w, words(256, 144)),
+                arg(w, words(256, 144) / 4),
                 arg(y, in_dim / 4),
                 arg(ys, in_dim / 32),
                 arg(out, out_dim),
@@ -748,7 +754,7 @@ fn launch_matvec(
                 client,
                 count,
                 dim,
-                arg(w, words(256, 176)),
+                arg(w, words(256, 176) / 4),
                 arg(y, in_dim / 4),
                 arg(ys, in_dim / 32),
                 arg(out, out_dim),

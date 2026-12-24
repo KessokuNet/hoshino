@@ -99,6 +99,87 @@ pub fn load_q5k_word(w: &[u32], base: usize, wi: usize) -> Q5KWord {
     }
 }
 
+/// One lane's four q-words of a Q5_K block plus the group's scale/min pair
+/// and the four `qh` bytes that carry their fifth bits. Blocks are 176 bytes
+/// = 11 vectors (1 header, 2 `qh`, 8 q chunks).
+#[derive(CubeType, Clone, Copy)]
+pub struct Q5KChunk {
+    pub d_lo: f32,
+    pub m_lo: f32,
+    pub d_hi: f32,
+    pub m_hi: f32,
+    /// bit index in each `qh` byte of the low-nibble fifth bit (2 * group)
+    pub slot: u32,
+    pub q: Vector<u32, Const<4>>,
+    pub qh: Vector<u32, Const<4>>,
+    pub lo_off: u32,
+}
+
+/// Chunk `c` (0..8) of the Q5_K block starting at vector `base`.
+#[cube]
+pub fn load_q5k_chunk(w: &[Vector<u32, Const<4>>], base: usize, c: usize) -> Q5KChunk {
+    let hdr = w[base];
+    let d = f16_bits_to_f32(hdr.extract(0usize) & 0xFFFFu32);
+    let dmin = f16_bits_to_f32(hdr.extract(0usize) >> 16u32);
+    let s0 = hdr.extract(1usize);
+    let s1 = hdr.extract(2usize);
+    let s2 = hdr.extract(3usize);
+    let g = c / 2usize;
+    let (sc_lo, mn_lo) = k4_scale_min(s0, s1, s2, 2usize * g);
+    let (sc_hi, mn_hi) = k4_scale_min(s0, s1, s2, 2usize * g + 1usize);
+    Q5KChunk {
+        d_lo: d * f32::cast_from(sc_lo),
+        m_lo: dmin * f32::cast_from(mn_lo),
+        d_hi: d * f32::cast_from(sc_hi),
+        m_hi: dmin * f32::cast_from(mn_hi),
+        slot: u32::cast_from(2usize * g),
+        q: w[base + 3usize + c],
+        qh: w[base + 1usize + (c % 2usize)],
+        lo_off: u32::cast_from(g * 64usize + (c % 2usize) * 16usize),
+    }
+}
+
+#[cube]
+impl Q5KChunk {
+    /// Dot of the chunk's 32 elements against a Q8-quantized activation row.
+    pub fn dot_q8(&self, y: &[Vector<i32, Const<4>>], ys: &[f32], xbase: usize, sbase: usize) -> f32 {
+        let lo_off = usize::cast_from(self.lo_off);
+        let off = (xbase + lo_off) / 4usize;
+        let blk = sbase + lo_off / 32usize;
+        let mut s1_lo = 0i32;
+        let mut s1_hi = 0i32;
+        let mut s2_lo = 0i32;
+        let mut s2_hi = 0i32;
+        #[unroll]
+        for k in 0..4usize {
+            let qw = self.q.extract(k);
+            let bh = self.qh.extract(k);
+            let vlo = y[off + k];
+            let vhi = y[off + 8usize + k];
+            #[unroll]
+            for e in 0..4usize {
+                let sh = u32::cast_from(e * 8usize);
+                let b = (bh >> sh) & 0xFFu32;
+                let qlo = i32::cast_from(
+                    ((qw >> sh) & 0x0Fu32) + 16u32 * ((b >> self.slot) & 1u32),
+                );
+                let qhi = i32::cast_from(
+                    ((qw >> (sh + 4u32)) & 0x0Fu32) + 16u32 * ((b >> (self.slot + 1u32)) & 1u32),
+                );
+                let yl = vlo.extract(e);
+                let yh = vhi.extract(e);
+                s1_lo += qlo * yl;
+                s1_hi += qhi * yh;
+                s2_lo += yl;
+                s2_hi += yh;
+            }
+        }
+        ys[blk] * (self.d_lo * f32::cast_from(s1_lo) - self.m_lo * f32::cast_from(s2_lo))
+            + ys[blk + 1usize]
+                * (self.d_hi * f32::cast_from(s1_hi) - self.m_hi * f32::cast_from(s2_hi))
+    }
+}
+
 #[cube]
 impl Q5KWord {
     /// Dot of this word's 8 elements against a Q8-quantized activation row

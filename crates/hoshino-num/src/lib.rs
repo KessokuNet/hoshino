@@ -28,8 +28,9 @@ pub use blocks::{
     Q6K_QL_OFF, Q6K_SCALE_OFF, Q6KWord, Q6_K_BLOCK_BYTES, Q8_0Block, Q8_0Word, Q8_0_QS_OFF,
     Q8_0_BLOCK_BYTES, QK4_0, QK8_0, QK_K, block_bytes, dequant_matmul_q4k, dequant_matvec_q4k,
     dequant_matvec_q8_0, dequant_q4_0, dequant_q4_k, dequant_q5_k, dequant_q6_k, dequant_q8_0,
-    dequant_row, elems_per_block, ggml, load_q4_0_word, load_q4k_word, load_q5k_word,
-    load_q6k_word, load_q8_0_word, row_bytes, scale_min_k4,
+    dequant_row, elems_per_block, ggml, load_q4_0_word, load_q4k_chunk, load_q4k_word,
+    load_q5k_chunk, load_q5k_word, load_q6k_word, load_q8_0_word, row_bytes, scale_min_k4,
+    Q4KChunk, Q5KChunk,
 };
 pub use cube::*;
 pub use floats::{
