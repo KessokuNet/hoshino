@@ -217,6 +217,9 @@ pub fn embed_q6k(ids: &[u32], idx: usize, w: &[u32], out: &mut [f32], dim: usize
     }
 }
 
+/// Per-head RMS norm: one 64-lane plane per head, so the hidden vector is
+/// normalized by a wavefront instead of one thread walking `dim` serially
+/// (which cost ~1 ms per call for hidden = 2560).
 #[cube(launch)]
 pub fn rms_norm_heads(
     x: &[f32],
@@ -227,22 +230,29 @@ pub fn rms_norm_heads(
     in_stride: usize,
     eps: f32,
 ) {
-    let h = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let h = CUBE_POS_X as usize;
+    let lane = UNIT_POS_X as usize;
     if h < n_heads {
         let base = h * in_stride;
         let obase = h * dim;
-        let mut sum = 0.0f32;
-        for i in 0..dim {
+        let mut acc = 0.0f32;
+        let mut i = lane;
+        while i < dim {
             let v = x[base + i];
-            sum += v * v;
+            acc += v * v;
+            i += 64usize;
         }
+        let sum = plane_sum(acc);
         let inv = 1.0f32 / f32::sqrt(sum / f32::cast_from(dim) + eps);
-        for i in 0..dim {
+        let mut i = lane;
+        while i < dim {
             out[obase + i] = x[base + i] * inv * w[i];
+            i += 64usize;
         }
     }
 }
 
+/// Per-head L2 norm followed by a fixed scale: one 64-lane plane per head.
 #[cube(launch)]
 pub fn l2norm_heads(
     x: &[f32],
@@ -252,17 +262,23 @@ pub fn l2norm_heads(
     eps: f32,
     scale: f32,
 ) {
-    let h = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let h = CUBE_POS_X as usize;
+    let lane = UNIT_POS_X as usize;
     if h < n_heads {
         let base = h * dim;
-        let mut sum = 0.0f32;
-        for i in 0..dim {
+        let mut acc = 0.0f32;
+        let mut i = lane;
+        while i < dim {
             let v = x[base + i];
-            sum += v * v;
+            acc += v * v;
+            i += 64usize;
         }
+        let sum = plane_sum(acc);
         let inv = scale / f32::sqrt(sum + eps);
-        for i in 0..dim {
+        let mut i = lane;
+        while i < dim {
             out[base + i] = x[base + i] * inv;
+            i += 64usize;
         }
     }
 }
@@ -330,6 +346,8 @@ pub fn kv_store(
     }
 }
 
+/// QK^T for one (head, position): a 64-lane plane dots the head over
+/// `head_dim`; previously one thread walked `head_dim` per pair.
 #[cube(launch)]
 pub fn attn_scores(
     q: &[f32],
@@ -342,22 +360,29 @@ pub fn attn_scores(
     ctx: usize,
     scale: f32,
 ) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
-    let total = n_heads * seq_len;
-    if i < total {
-        let h = i / seq_len;
-        let t = i % seq_len;
+    let idx = CUBE_POS_X as usize;
+    let lane = UNIT_POS_X as usize;
+    if idx < n_heads * seq_len {
+        let h = idx / seq_len;
+        let t = idx % seq_len;
         let kh = h / (n_heads / n_kv);
-        let mut acc = 0.0f32;
         let qbase = h * head_dim;
         let kbase = t * n_kv * head_dim + kh * head_dim;
-        for d in 0..head_dim {
+        let mut acc = 0.0f32;
+        let mut d = lane;
+        while d < head_dim {
             acc += q[qbase + d] * kcache[kbase + d];
+            d += 64usize;
         }
-        scores[h * ctx + t] = acc * scale;
+        let s = plane_sum(acc);
+        if lane == 0usize {
+            scores[h * ctx + t] = s * scale;
+        }
     }
 }
 
+/// Softmax over the first `seq_len` scores of each head (one thread per
+/// head; the vector is small enough that this is not a hot spot).
 #[cube(launch)]
 pub fn attn_softmax(scores: &mut [f32], n_heads: usize, seq_len: usize, ctx: usize) {
     let h = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
@@ -818,7 +843,8 @@ impl Ops {
         in_stride: usize,
         eps: f32,
     ) {
-        let (count, block) = grid(n_heads);
+        let count = CubeCount::Static(n_heads as u32, 1, 1);
+        let block = CubeDim::new_1d(64);
         unsafe {
             rms_norm_heads::launch(
                 client,
@@ -836,7 +862,8 @@ impl Ops {
     }
 
     pub fn l2norm_heads(client: &Client, x: &Handle, out: &Handle, n_heads: usize, dim: usize, eps: f32, scale: f32) {
-        let (count, block) = grid(n_heads);
+        let count = CubeCount::Static(n_heads as u32, 1, 1);
+        let block = CubeDim::new_1d(64);
         unsafe {
             l2norm_heads::launch(
                 client,
@@ -933,8 +960,8 @@ impl Ops {
         ctx: usize,
         scale: f32,
     ) {
-        let total = n_heads * seq_len;
-        let (count, block) = grid(total);
+        let count = CubeCount::Static((n_heads * seq_len) as u32, 1, 1);
+        let block = CubeDim::new_1d(64);
         unsafe {
             attn_scores::launch(
                 client,
