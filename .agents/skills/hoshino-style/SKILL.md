@@ -1,0 +1,70 @@
+---
+name: hoshino-style
+description: hoshino's programming style — crate and module layout, typed device views instead of raw byte slicing, doc comments that give the reason, measured perf commits, and no host-specific detail in tracked files. Use when adding crates, modules, block formats, kernels or docs to hoshino.
+---
+
+# hoshino programming style
+
+This project is a specialized inference engine for legacy GPUs (Vulkan/RADV,
+gfx803), not a generic runner. Design choices follow from that; say the
+hardware reason in a comment when you encode one.
+
+## Layout
+
+- Workspace crates live under `crates/hoshino-*`. Model architectures are
+  modules inside `hoshino-core` (`crates/hoshino-core/src/arch/qwen35.rs`,
+  `gemma4.rs`), not separate crates.
+- One module per concept: a quantized block format is
+  `crates/hoshino-num/src/blocks/<format>.rs` holding its layout constants,
+  the plain-Rust `dequant_*` oracle and the `#[derive(CubeType)]` device word
+  type. Shared device helpers stay in `crates/hoshino-num/src/cube.rs`.
+- Kernels live in `crates/hoshino-kernels/src/ops.rs` with a matching launch
+  wrapper in `Ops`. Scratch/benchmark harnesses are `examples/` under the crate
+  they exercise (`gemmbench`, `phasebench`, `readbench`).
+
+## Types before bytes
+
+- A kernel never indexes raw `&[u8]` weight bytes. Add a `#[derive(CubeType)]`
+  value type that exposes exactly what a lane reads, and keep the plain-Rust
+  oracle as the reference the kernel is tested against.
+- Layout constants are defined once in the format module and imported by both
+  the oracle and the device code.
+- Make invalid states hard: explicit `usize::cast_from` / `u32::cast_from`
+  conversions, typed constants, no `as` shortcuts.
+
+## Comments
+
+- Every type and kernel gets a doc comment that says *why* — the hardware fact,
+  the layout math, or the measured cost that made it this way.
+- Inline comments only where the code cannot say it. No investigation history,
+  no "the old code did X", no restating the line below.
+- If a comment no longer matches the code, fix or delete it in the same change.
+
+## Measurement before and after
+
+- Performance work is not done until it is measured: extend a bench example,
+  run it before and after on the GPU, and put both numbers in the commit body.
+- Prefer the smallest change that moves the measured number; report what is
+  still on the table instead of guessing further.
+
+## Repository hygiene
+
+- Machine-specific facts (model paths, caches, GPU, ops rules, oracle server)
+  belong in gitignored `.agents/private/`, never in `README.md`, `AGENTS.md`,
+  examples or tests. Tracked files point at that directory instead.
+- Delete stale harness scaffolding and boilerplate outright rather than keeping
+  it "for reference".
+- Keep `AGENTS.md` lean; per-file detail goes in a directory `AGENTS.md` or
+  `docs/`.
+
+## Commits
+
+Conventional Commits; the body states the problem, the change, and the measured
+result. `Assisted-by: <model>` trailer below any `BREAKING CHANGE:` footer.
+
+## Rust specifics
+
+`~/.agents/skills/rust-cappy/SKILL.md` (invoke with `/rust-cappy`) records this
+author's Rust conventions on top of the `rust-skills` catalog — errors, module
+naming, comment hygiene, test naming, fmt/clippy/test order. It wins over
+anything here that repeats it.
