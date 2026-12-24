@@ -2,7 +2,9 @@
 
 ## Project Overview
 
-<!-- One-paragraph description of what this project is. -->
+A pure-Rust inference engine for quantized GGUF models on legacy GPUs
+(Vulkan/RADV on GCN-class cards without packed FP16 math). Weights stay packed
+in VRAM and kernels dequantize on the fly in scalar FP32.
 
 > Keep this root file lean. It loads into every agent turn — verbose doctrine
 > buries the rules the model must follow (signal dilution). Route per-file and
@@ -19,8 +21,7 @@ speed. For trivial tasks, use judgment.
 - State assumptions explicitly. If uncertain, ask.
 - If multiple interpretations exist, present them — don't pick silently.
 - If a simpler approach exists, say so. Push back when warranted.
-- Never speculate about code you have not opened. Consult the doc tree
-  (`kb agents <path>` / `kb_search`) first, then read the specific file.
+- Never speculate about code you have not opened: read the specific file.
 - Before any major change, confirm the plan.
 
 ### 2. Simplicity First
@@ -47,9 +48,13 @@ speed. For trivial tasks, use judgment.
 
 - Give a high-level explanation of what changed — don't dump diffs without summary.
 
-## Commands
+## Local environment
 
-<!-- Filled from the detected project stack; edit if your commands differ. -->
+Machine-specific setup (model path, HF cache, GPU, ops rules) lives in
+`.agents/private/` on the host. It is gitignored: read it there, never copy it
+into tracked files.
+
+## Commands
 
 ```bash
 cargo test -p hoshino-num                       # num oracle (fast, CPU only)
@@ -57,41 +62,3 @@ cargo test -p hoshino-kernels quant::tests        # incl. #[cube] CPU-backend vs
 cargo test --workspace                            # full suite
 cargo build --release --workspace                 # build (use systemd-run MemoryMax + pueue on shared hosts)
 ```
-
-## OpenSpec
-
-This project uses OpenSpec for spec-driven changes. Place change artifacts at
-`openspec/changes/<name>/`. Prefer `openspec change new <name>` to scaffold.
-
-When authoring a proposal, add a `## Discipline Skills` line to `proposal.md`
-naming the `eng-disciplines` skills its tasks will trigger (mapped via the
-checkpoint table below); omit only when none apply. This needs no edit to any
-openspec skill — the implement loop reads the proposal artifact unchanged, so
-the named skills enter its context and get invoked.
-
-## Discipline Skills
-
-During implementation, invoke the matching `eng-disciplines` skill when a task
-signal appears. Skills auto-trigger on natural language, but the implement loop
-may never utter the phrase — this table makes the mapping explicit (signals are
-observable in the diff / `tasks.md`, not vague intent):
-
-| Task signal (in diff / tasks.md) | Skill |
-|---|---|
-| touches auth, untrusted input, secrets, webhooks, PII | `security-hardening` |
-| spec has a latency/throughput budget, or a large-data / high-traffic path | `performance-optimization` |
-| new endpoint, job, external call, or "can't tell what happened in prod" | `observability-instrumentation` |
-| non-trivial/irreversible step (migration, public API, cross-boundary) BEFORE it stands | `doubt-driven-review` |
-| a bug surfaces mid-implementation | `systematic-debugging` |
-| runtime state opaque, `console.log` insufficient | `node-inspect-debugger` |
-| feature works + tests pass but the implementation feels heavy | `code-simplification` |
-
-The end gates (`code-review`, `code-quality`) remain unchanged and run at completion before commit.
-
-<!-- dox-doctrine -->
-
-## DOX doctrine
-
-Per-turn DOX doctrine — the kb-first READ discipline and the directory `AGENTS.md`
-WRITE discipline — is injected by the `pi-dashboard-kb-extension`. Tune it in
-`.pi/dashboard/knowledge_base.json` under the `doctrine` key (`inject`, `write`).

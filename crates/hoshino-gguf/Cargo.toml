@@ -1,0 +1,11 @@
+[package]
+name = "hoshino-gguf"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gguf-rs = { workspace = true }
+hoshino-num = { path = "../hoshino-num" }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+tokenizers = { workspace = true }

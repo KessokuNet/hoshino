@@ -1,0 +1,54 @@
+//! Quantized matvec bandwidth bench: `cargo run --release -p hoshino-core
+//! --example gemmbench -- <model.gguf>`. Reports ms/launch and effective GB/s
+//! per weight tensor, and the decode-relevant matrices first.
+use hoshino_gguf::loader;
+use hoshino_kernels::{ops::Ops, probe_client};
+use std::path::PathBuf;
+use std::time::Instant;
+
+fn main() {
+    let path = PathBuf::from(
+        std::env::args()
+            .nth(1)
+            .expect("usage: gemmbench <model.gguf>"),
+    );
+    let gguf = loader::open_gguf(&path).unwrap();
+    let c = probe_client();
+    for name in [
+        "blk.0.ffn_gate.weight",
+        "blk.0.attn_qkv.weight",
+        "blk.0.ffn_down.weight",
+        "blk.0.ssm_alpha.weight",
+        "token_embd.weight",
+    ] {
+        let t = gguf.tensor(name).unwrap();
+        let bytes = gguf.read_tensor_bytes_at(t).unwrap();
+        let in_dim = t.shape[0] as usize;
+        let out_dim = t.shape[1] as usize;
+        let mut padded = bytes.clone();
+        padded.extend_from_slice(&[0u8; 4]);
+        let w = c.create_from_slice(&padded);
+        let x: Vec<f32> = vec![0.01; in_dim];
+        let xb: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let xh = c.create_from_slice(&xb);
+        let oh = c.empty(out_dim * 4);
+        Ops::matvec(&c, t.kind, &w, &xh, &oh, out_dim, in_dim);
+        let _ = c.read_one(oh.clone());
+        let n = if name == "token_embd.weight" { 5 } else { 40 };
+        let t0 = Instant::now();
+        for _ in 0..n {
+            Ops::matvec(&c, t.kind, &w, &xh, &oh, out_dim, in_dim);
+        }
+        let _ = c.read_one(oh.clone());
+        let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        let gb = bytes.len() as f64 / 1e9;
+        println!(
+            "{name} kind={} out={} in={} {:.2}ms/launch eff_bw={:.1}GB/s",
+            t.kind,
+            out_dim,
+            in_dim,
+            ms,
+            gb / (ms / 1000.0)
+        );
+    }
+}

@@ -1,13 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "core",
-    "gguf",
-    "kernels",
-    "num",
-    "arch-qwen35",
-    "arch-gemma4",
-    "cli",
+    "crates/hoshino-core",
+    "crates/hoshino-gguf",
+    "crates/hoshino-kernels",
+    "crates/hoshino-num",
+    "crates/hoshino-cli",
 ]
 
 [workspace.dependencies]
