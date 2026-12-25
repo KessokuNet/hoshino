@@ -81,18 +81,18 @@ impl Qwen35Arch {
         inf.generate(prompt_ids, max_tokens, quiet)
     }
 
-    /// Greedy generation, calling `on_token` for every emitted token. Returning
+    /// Generation, calling `on_token` for every emitted token. Returning
     /// `false` stops generation at the next token boundary (client disconnect
     /// or deadline); the report's `stop_reason` then says `Cancelled`.
     pub fn generate_stream(
         &mut self,
         prompt_ids: &[u32],
-        max_tokens: usize,
+        options: &crate::GenerateOptions,
         quiet: bool,
         mut on_token: impl FnMut(u32) -> bool,
     ) -> Result<GenReport, String> {
         let inf = self.inf.as_mut().ok_or("arch not set up")?;
-        inf.generate_stream(prompt_ids, max_tokens, quiet, on_token)
+        inf.generate_stream(prompt_ids, options, quiet, on_token)
     }
 
     pub fn decode_text(&self, ids: &[u32], tok: &hoshino_text::PromptTokenizer) -> String {
@@ -122,12 +122,12 @@ impl ModelArch for Qwen35Arch {
     fn generate_stream(
         &mut self,
         prompt_ids: &[u32],
-        max_tokens: usize,
+        options: &crate::GenerateOptions,
         quiet: bool,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<GenReport, String> {
         let inf = self.inf.as_mut().ok_or("arch not set up")?;
-        inf.generate_stream(prompt_ids, max_tokens, quiet, on_token)
+        inf.generate_stream(prompt_ids, options, quiet, on_token)
     }
 }
 
@@ -1478,16 +1478,43 @@ impl Inference {
         vals
     }
 
-    /// Greedy generation, calling `on_token` for every emitted token. Returning
+    /// The next token. A greedy request keeps the GPU argmax. Anything else
+    /// reads the logits the matvec just wrote. A reasoning budget that has
+    /// run out forces the closing think token instead of either.
+    fn pick_token(
+        &mut self,
+        sampler: &mut crate::Sampler,
+        generated: &[u32],
+        history: &[u32],
+        options: &crate::GenerateOptions,
+    ) -> Result<u32, String> {
+        if let Some(tok) =
+            crate::sample::reasoning_force(generated, options.reasoning_budget, options.think_end)
+        {
+            return Ok(tok);
+        }
+        if sampler.is_greedy() {
+            return Ok(self.read_tok());
+        }
+        let mut logits = self.read_f32(&self.logits, self.n_vocab)?;
+        Ok(sampler.sample(&mut logits, history, self.eos_id))
+    }
+
+    /// Generation, calling `on_token` for every emitted token. Returning
     /// `false` stops generation at the next token boundary (client disconnect
     /// or deadline); the report's `stop_reason` then says `Cancelled`.
+    ///
+    /// A non-greedy request that fully hits the prefix cache prefills cold.
+    /// The snapshot stores the greedy argmax, not the logits, and the
+    /// recurrent state cannot be rewound to recompute them.
     pub fn generate_stream(
         &mut self,
         prompt_ids: &[u32],
-        max_tokens: usize,
+        options: &crate::GenerateOptions,
         quiet: bool,
         mut on_token: impl FnMut(u32) -> bool,
     ) -> Result<GenReport, String> {
+        let max_tokens = options.max_tokens;
         if prompt_ids.is_empty() {
             return Err("empty prompt".into());
         }
@@ -1501,7 +1528,19 @@ impl Inference {
         }
         self.reset_state();
         self.set_ids(prompt_ids);
-        let resume = self.restore_prefix(prompt_ids);
+        let mut sampler = crate::Sampler::new(options.sample.clone());
+        let mut resume = self.restore_prefix(prompt_ids);
+        let first_forced =
+            crate::sample::reasoning_force(&[], options.reasoning_budget, options.think_end)
+                .is_some();
+        if !sampler.is_greedy()
+            && !first_forced
+            && resume >= prompt_ids.len()
+            && !prompt_ids.is_empty()
+        {
+            self.reset_state();
+            resume = 0;
+        }
 
         let prefill_start = Instant::now();
         let prompt_len = prompt_ids.len();
@@ -1541,21 +1580,24 @@ impl Inference {
 
         // decode: the first generated token belongs at position prompt_len
         let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
-        let mut last_tok = self.read_tok();
+        let mut history = prompt_ids.to_vec();
+        let mut last_tok = self.pick_token(&mut sampler, &generated, &history, options)?;
         generated.push(last_tok);
+        history.push(last_tok);
         let mut stop = crate::StopReason::MaxTokens;
         if !on_token(last_tok) {
             stop = crate::StopReason::Cancelled;
+        } else if last_tok == self.eos_id {
+            stop = crate::StopReason::Eos;
         }
-        if max_tokens > 1 && stop != crate::StopReason::Cancelled {
+        if max_tokens > 1 && stop == crate::StopReason::MaxTokens {
             Ops::set_id(&self.client, &self.ids, self.ctx, prompt_len, last_tok);
         }
         let mut decode_total_ms = 0.0f64;
         let mut steps_timed = 0usize;
-        let mut stopped_eos = last_tok == self.eos_id;
 
         for step in 0..max_tokens.saturating_sub(1) {
-            if stopped_eos || stop == crate::StopReason::Cancelled {
+            if stop != crate::StopReason::MaxTokens {
                 break;
             }
             let pos = prompt_len + step;
@@ -1564,7 +1606,7 @@ impl Inference {
             let _guard = span.enter();
             Ops::set_id(&self.client, &self.ids, self.ctx, pos, last_tok);
             self.forward(pos)?;
-            let tok = self.read_tok();
+            let tok = self.pick_token(&mut sampler, &generated, &history, options)?;
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             if !quiet {
                 println!(
@@ -1583,9 +1625,9 @@ impl Inference {
             decode_total_ms += ms;
             steps_timed += 1;
             generated.push(tok);
+            history.push(tok);
             last_tok = tok;
             if tok == self.eos_id {
-                stopped_eos = true;
                 stop = crate::StopReason::Eos;
                 break;
             }
@@ -1634,7 +1676,12 @@ impl Inference {
         max_tokens: usize,
         quiet: bool,
     ) -> Result<GenReport, String> {
-        self.generate_stream(prompt_ids, max_tokens, quiet, |_| true)
+        self.generate_stream(
+            prompt_ids,
+            &crate::GenerateOptions::greedy(max_tokens),
+            quiet,
+            |_| true,
+        )
     }
 
     pub fn warmup(&mut self, prompt_ids: &[u32]) -> Result<(), String> {

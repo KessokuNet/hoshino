@@ -40,10 +40,10 @@ impl ModelArch for Gemma4Arch {
     fn generate_stream(
         &mut self,
         prompt_ids: &[u32],
-        max_tokens: usize,
+        options: &crate::GenerateOptions,
         quiet: bool,
         _on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<crate::GenReport, String> {
-        self.generate(prompt_ids, max_tokens, quiet)
+        self.generate(prompt_ids, options.max_tokens, quiet)
     }
 }

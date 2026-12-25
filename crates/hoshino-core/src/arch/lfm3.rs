@@ -103,14 +103,14 @@ impl ModelArch for Lfm3Arch {
     fn generate_stream(
         &mut self,
         prompt_ids: &[u32],
-        max_tokens: usize,
+        options: &crate::GenerateOptions,
         quiet: bool,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<GenReport, String> {
         self.inf
             .as_mut()
             .ok_or("arch not set up")?
-            .generate_stream(prompt_ids, max_tokens, quiet, on_token)
+            .generate_stream(prompt_ids, options, quiet, on_token)
     }
 }
 
@@ -1150,6 +1150,38 @@ impl Inference {
         )
     }
 
+    fn pick_token(
+        &mut self,
+        sampler: &mut crate::Sampler,
+        generated: &[u32],
+        options: &crate::GenerateOptions,
+    ) -> Result<u32, String> {
+        if let Some(tok) =
+            crate::sample::reasoning_force(generated, options.reasoning_budget, options.think_end)
+        {
+            return Ok(tok);
+        }
+        if sampler.is_greedy() {
+            return Ok(self.read_tok());
+        }
+        // `tokens` is the context already accepted, prompt included.
+        let history = self.tokens.clone();
+        let bytes: Vec<u8> = self
+            .client
+            .read_one(self.logits.clone())
+            .map(|b| b.to_vec())
+            .unwrap_or_default();
+        let need = self.vocab * 4;
+        if bytes.len() < need {
+            return Err(format!("logits have {} bytes, need {need}", bytes.len()));
+        }
+        let mut logits: Vec<f32> = bytes[..need]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+        Ok(sampler.sample(&mut logits, &history, self.eos_id))
+    }
+
     fn read_tok(&self) -> u32 {
         let bytes: Vec<u8> = self
             .client
@@ -1169,16 +1201,22 @@ impl Inference {
         max_tokens: usize,
         quiet: bool,
     ) -> Result<GenReport, String> {
-        self.generate_stream(prompt_ids, max_tokens, quiet, &mut |_| true)
+        self.generate_stream(
+            prompt_ids,
+            &crate::GenerateOptions::greedy(max_tokens),
+            quiet,
+            &mut |_| true,
+        )
     }
 
     fn generate_stream(
         &mut self,
         prompt_ids: &[u32],
-        max_tokens: usize,
+        options: &crate::GenerateOptions,
         quiet: bool,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<GenReport, String> {
+        let max_tokens = options.max_tokens;
         if prompt_ids.is_empty() {
             return Err("empty prompt".into());
         }
@@ -1215,8 +1253,9 @@ impl Inference {
         }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
         let mut vram_peak_mb = crate::arch::qwen35::vram_used_mb();
+        let mut sampler = crate::Sampler::new(options.sample.clone());
         let mut generated = Vec::with_capacity(max_tokens);
-        let mut last = self.read_tok();
+        let mut last = self.pick_token(&mut sampler, &generated, options)?;
         generated.push(last);
         let mut stop = StopReason::MaxTokens;
         if !on_token(last) {
@@ -1233,7 +1272,7 @@ impl Inference {
             let t0 = Instant::now();
             self.tokens.push(last);
             self.forward(self.tokens.len() - 1)?;
-            last = self.read_tok();
+            last = self.pick_token(&mut sampler, &generated, options)?;
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             decode_total_ms += ms;
             steps_timed += 1;

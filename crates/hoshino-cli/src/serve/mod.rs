@@ -74,7 +74,11 @@ pub async fn run(cfg: ServeConfig) -> Result<(), String> {
         let Ok(ids) = warm.tokenizer.encode("Hello") else {
             return;
         };
-        if let Ok(mut rx) = warm.engine.submit(ids, 2, Arc::new(AtomicBool::new(false))) {
+        if let Ok(mut rx) = warm.engine.submit(
+            ids,
+            hoshino_core::GenerateOptions::greedy(2),
+            Arc::new(AtomicBool::new(false)),
+        ) {
             while let Some(ev) = rx.recv().await {
                 if matches!(ev, TokenEvent::Done { .. } | TokenEvent::Failed(_)) {
                     break;

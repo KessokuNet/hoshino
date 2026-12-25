@@ -75,7 +75,11 @@ impl AppState {
         let cancel = Arc::new(AtomicBool::new(false));
         let rx = self
             .engine
-            .submit(prompt_ids, max_tokens, cancel.clone())
+            .submit(
+                prompt_ids,
+                hoshino_core::GenerateOptions::greedy(max_tokens),
+                cancel.clone(),
+            )
             .map_err(|_| ApiError::busy())?;
         Ok((rx, cancel))
     }
@@ -497,7 +501,7 @@ mod tests {
         fn submit(
             &self,
             _prompt_ids: Vec<u32>,
-            _max_tokens: usize,
+            _options: hoshino_core::GenerateOptions,
             _cancel: Arc<AtomicBool>,
         ) -> Result<mpsc::UnboundedReceiver<TokenEvent>, String> {
             let (tx, rx) = mpsc::unbounded_channel();

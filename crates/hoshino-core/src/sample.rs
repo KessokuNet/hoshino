@@ -1,0 +1,543 @@
+//! Host sampler for one decode step.
+//!
+//! The GPU argmax stays the path when [`SampleParams::is_greedy`] is true, so a
+//! request that sets nothing still matches token-at-a-time greedy decode. Any
+//! other request copies the logits and runs the same chain llama.cpp applies
+//! for the OpenAI fields: logit bias, repetition penalties, top-k, typical-p,
+//! top-p, min-p, then temperature. DRY, XTC, mirostat and grammars are not in
+//! that chain.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// One generation. `max_tokens` is the cap. The sampler is greedy unless
+/// [`SampleParams`] says otherwise. `reasoning_budget` forces `think_end`
+/// once that many tokens have been emitted without it.
+#[derive(Debug, Clone)]
+pub struct GenerateOptions {
+    pub max_tokens: usize,
+    pub sample: SampleParams,
+    pub reasoning_budget: Option<usize>,
+    pub think_end: Option<u32>,
+}
+
+impl GenerateOptions {
+    pub fn greedy(max_tokens: usize) -> Self {
+        Self {
+            max_tokens,
+            sample: SampleParams::greedy(),
+            reasoning_budget: None,
+            think_end: None,
+        }
+    }
+}
+
+/// Knobs for one sequence. Omitted API fields stay at these identities, which
+/// is greedy: this server's clients and the prefix cache assume an argmax, not
+/// llama.cpp's 0.8 / top-k 40 server default.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SampleParams {
+    /// `0` is argmax after the filters. Above that, logits are divided by it.
+    pub temperature: f32,
+    /// `0` keeps every token. Otherwise only this many highest logits survive.
+    pub top_k: u32,
+    /// Nucleus cutoff in `(0, 1]`. `1` disables it.
+    pub top_p: f32,
+    /// Drop tokens whose probability is below `min_p` times the top probability.
+    pub min_p: f32,
+    /// Locally typical cutoff in `(0, 1]`. `1` disables it.
+    pub typical_p: f32,
+    /// llama.cpp repeat penalty. `1` disables it. Above 1, a repeated token is
+    /// divided when its logit is positive and multiplied when it is not.
+    pub repeat_penalty: f32,
+    /// Subtracted once from each token that appears in the penalty window.
+    pub presence_penalty: f32,
+    /// Subtracted once per occurrence in the penalty window.
+    pub frequency_penalty: f32,
+    /// How many trailing context tokens the penalties see. `0` disables them.
+    /// Negative means the whole context.
+    pub repeat_last_n: i32,
+    /// Added to logits in order. A repeated id sums. `-inf` bans the token.
+    pub logit_bias: Vec<(u32, f32)>,
+    /// `None` draws a fresh seed. `Some` replays, including zero.
+    pub seed: Option<u64>,
+    /// Set the end-of-sequence logit to `-inf` before the filters.
+    pub ignore_eos: bool,
+}
+
+impl SampleParams {
+    pub fn greedy() -> Self {
+        Self {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            typical_p: 1.0,
+            repeat_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repeat_last_n: 64,
+            logit_bias: Vec::new(),
+            seed: Some(0),
+            ignore_eos: false,
+        }
+    }
+
+    /// True when the GPU argmax cannot disagree with this chain.
+    pub fn is_greedy(&self) -> bool {
+        self.temperature <= 0.0
+            && self.logit_bias.is_empty()
+            && self.repeat_penalty == 1.0
+            && self.presence_penalty == 0.0
+            && self.frequency_penalty == 0.0
+            && self.typical_p >= 1.0
+            && !self.ignore_eos
+    }
+}
+
+impl Default for SampleParams {
+    fn default() -> Self {
+        Self::greedy()
+    }
+}
+
+/// Force the closing think token once `generated` has run out of budget and
+/// has not already closed the span. `None` means sample normally.
+pub fn reasoning_force(
+    generated: &[u32],
+    budget: Option<usize>,
+    think_end: Option<u32>,
+) -> Option<u32> {
+    let (budget, end) = (budget?, think_end?);
+    if generated.contains(&end) || generated.len() < budget {
+        None
+    } else {
+        Some(end)
+    }
+}
+
+/// xorshift64*. One generator per sequence, so a seed replays the draws.
+#[derive(Debug, Clone)]
+pub struct Sampler {
+    params: SampleParams,
+    state: u64,
+}
+
+impl Sampler {
+    pub fn new(params: SampleParams) -> Self {
+        let seed = params.seed.unwrap_or_else(fresh_seed);
+        Self {
+            params,
+            state: seed | 1,
+        }
+    }
+
+    pub fn is_greedy(&self) -> bool {
+        self.params.is_greedy()
+    }
+
+    /// Pick the next token. `history` is the context already accepted, prompt
+    /// included, and does not include the token being chosen. `eos_id` is only
+    /// consulted when `ignore_eos` is set.
+    pub fn sample(&mut self, logits: &mut [f32], history: &[u32], eos_id: u32) -> u32 {
+        if logits.is_empty() {
+            return 0;
+        }
+        for logit in logits.iter_mut() {
+            if logit.is_nan() {
+                *logit = f32::NEG_INFINITY;
+            }
+        }
+        apply_bias(logits, &self.params.logit_bias);
+        if self.params.ignore_eos {
+            if let Some(slot) = usize::try_from(eos_id).ok().and_then(|i| logits.get_mut(i)) {
+                *slot = f32::NEG_INFINITY;
+            }
+        }
+        apply_penalties(logits, history, &self.params);
+        apply_top_k(logits, self.params.top_k);
+        if self.params.typical_p < 1.0 {
+            apply_typical(logits, self.params.typical_p);
+        }
+        if self.params.top_p < 1.0 {
+            apply_top_p(logits, self.params.top_p);
+        }
+        if self.params.min_p > 0.0 {
+            apply_min_p(logits, self.params.min_p);
+        }
+        if self.params.temperature <= 0.0 {
+            return argmax(logits);
+        }
+        let temp = self.params.temperature;
+        for logit in logits.iter_mut() {
+            if logit.is_finite() {
+                *logit /= temp;
+            }
+        }
+        let probs = softmax(logits);
+        self.draw(&probs).unwrap_or_else(|| argmax(logits))
+    }
+
+    fn draw(&mut self, probs: &[f32]) -> Option<u32> {
+        let r = self.uniform();
+        let mut cum = 0.0f64;
+        let mut last = None;
+        for (i, &p) in probs.iter().enumerate() {
+            if p <= 0.0 {
+                continue;
+            }
+            cum += f64::from(p);
+            let idx = u32::try_from(i).ok()?;
+            last = Some(idx);
+            if r < cum {
+                return Some(idx);
+            }
+        }
+        last
+    }
+
+    fn uniform(&mut self) -> f64 {
+        let mut x = self.state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.state = x;
+        let bits = x >> 11;
+        // The top 53 bits are an exact f64 mantissa.
+        (bits as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+}
+
+fn apply_bias(logits: &mut [f32], bias: &[(u32, f32)]) {
+    for &(token, delta) in bias {
+        let Some(slot) = usize::try_from(token).ok().and_then(|i| logits.get_mut(i)) else {
+            continue;
+        };
+        if delta.is_nan() {
+            continue;
+        }
+        if slot.is_finite() && delta.is_finite() {
+            *slot += delta;
+        } else if delta.is_infinite() && delta.is_sign_negative() {
+            *slot = f32::NEG_INFINITY;
+        } else if delta.is_infinite() {
+            *slot = f32::INFINITY;
+        }
+    }
+}
+
+fn apply_penalties(logits: &mut [f32], history: &[u32], params: &SampleParams) {
+    if params.repeat_last_n == 0 {
+        return;
+    }
+    let identity = params.repeat_penalty == 1.0
+        && params.presence_penalty == 0.0
+        && params.frequency_penalty == 0.0;
+    if identity {
+        return;
+    }
+    let n = if params.repeat_last_n < 0 {
+        history.len()
+    } else {
+        usize::try_from(params.repeat_last_n).unwrap_or(0)
+    };
+    if n == 0 {
+        return;
+    }
+    let start = history.len().saturating_sub(n);
+    let mut counts: HashMap<u32, u32> = HashMap::new();
+    for &token in &history[start..] {
+        *counts.entry(token).or_insert(0) += 1;
+    }
+    for (token, count) in counts {
+        let Some(slot) = usize::try_from(token).ok().and_then(|i| logits.get_mut(i)) else {
+            continue;
+        };
+        if !slot.is_finite() {
+            continue;
+        }
+        if params.repeat_penalty != 1.0 {
+            if *slot <= 0.0 {
+                *slot *= params.repeat_penalty;
+            } else {
+                *slot /= params.repeat_penalty;
+            }
+        }
+        // A penalty window is far inside the f32 mantissa, so the count is exact.
+        *slot -= (count as f32) * params.frequency_penalty + params.presence_penalty;
+    }
+}
+
+fn apply_top_k(logits: &mut [f32], k: u32) {
+    let Some(k) = usize::try_from(k)
+        .ok()
+        .filter(|&k| k > 0 && k < logits.len())
+    else {
+        return;
+    };
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+    for &i in &order[k..] {
+        logits[i] = f32::NEG_INFINITY;
+    }
+}
+
+fn apply_top_p(logits: &mut [f32], top_p: f32) {
+    let probs = softmax(logits);
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+    let mut cum = 0.0f32;
+    let mut cut = order.len();
+    for (n, &i) in order.iter().enumerate() {
+        cum += probs[i];
+        if cum >= top_p {
+            cut = n + 1;
+            break;
+        }
+    }
+    cut = cut.max(1);
+    for &i in &order[cut..] {
+        logits[i] = f32::NEG_INFINITY;
+    }
+}
+
+fn apply_min_p(logits: &mut [f32], min_p: f32) {
+    let probs = softmax(logits);
+    let max_p = probs.iter().copied().fold(0.0f32, f32::max);
+    if max_p <= 0.0 {
+        return;
+    }
+    let thresh = max_p * min_p;
+    let mut kept = 0usize;
+    for (logit, p) in logits.iter_mut().zip(probs.iter()) {
+        if *p < thresh {
+            *logit = f32::NEG_INFINITY;
+        } else {
+            kept += 1;
+        }
+    }
+    if kept == 0 {
+        let best = argmax_index(&probs);
+        logits[best] = 0.0;
+    }
+}
+
+/// Keep the smallest set of tokens whose probability mass reaches `p`, chosen
+/// by how close `-log(prob)` is to the distribution's entropy.
+fn apply_typical(logits: &mut [f32], p: f32) {
+    let probs = softmax(logits);
+    let mut entropy = 0.0f32;
+    for &prob in &probs {
+        if prob > 0.0 {
+            entropy -= prob * prob.ln();
+        }
+    }
+    let mut order: Vec<usize> = (0..logits.len()).collect();
+    order.sort_by(|&a, &b| {
+        surprise(probs[a], entropy)
+            .total_cmp(&surprise(probs[b], entropy))
+            .then(a.cmp(&b))
+    });
+    let mut cum = 0.0f32;
+    let mut cut = order.len();
+    for (n, &i) in order.iter().enumerate() {
+        cum += probs[i];
+        if cum >= p {
+            cut = n + 1;
+            break;
+        }
+    }
+    cut = cut.max(1);
+    for &i in &order[cut..] {
+        logits[i] = f32::NEG_INFINITY;
+    }
+}
+
+fn surprise(prob: f32, entropy: f32) -> f32 {
+    if prob <= 0.0 {
+        return f32::MAX;
+    }
+    (-prob.ln() - entropy).abs()
+}
+
+fn softmax(logits: &[f32]) -> Vec<f32> {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    if !max.is_finite() {
+        return vec![0.0; logits.len()];
+    }
+    let mut out = vec![0.0f32; logits.len()];
+    let mut sum = 0.0f32;
+    for (slot, &logit) in out.iter_mut().zip(logits.iter()) {
+        if !logit.is_finite() {
+            continue;
+        }
+        let e = (logit - max).exp();
+        *slot = e;
+        sum += e;
+    }
+    if sum > 0.0 {
+        for slot in &mut out {
+            *slot /= sum;
+        }
+    }
+    out
+}
+
+fn argmax(logits: &[f32]) -> u32 {
+    u32::try_from(argmax_index(logits)).unwrap_or(0)
+}
+
+fn argmax_index(logits: &[f32]) -> usize {
+    let mut best_i = 0usize;
+    let mut best = f32::NEG_INFINITY;
+    for (i, &v) in logits.iter().enumerate() {
+        if v > best {
+            best = v;
+            best_i = i;
+        }
+    }
+    best_i
+}
+
+fn fresh_seed() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mixed = u64::try_from(nanos & u128::from(u64::MAX)).unwrap_or(0);
+    mixed ^ n.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn params() -> SampleParams {
+        SampleParams::greedy()
+    }
+
+    #[test]
+    fn greedy_params_skip_the_host_chain() {
+        assert!(SampleParams::greedy().is_greedy());
+        let mut nudged = SampleParams::greedy();
+        nudged.temperature = 0.8;
+        assert!(!nudged.is_greedy());
+        nudged.temperature = 0.0;
+        nudged.logit_bias.push((1, 1.0));
+        assert!(!nudged.is_greedy());
+    }
+
+    #[test]
+    fn temperature_zero_is_argmax() {
+        let mut sampler = Sampler::new(params());
+        let mut logits = [0.1, 0.4, 0.2];
+        assert_eq!(sampler.sample(&mut logits, &[], 0), 1);
+    }
+
+    #[test]
+    fn logit_bias_moves_the_argmax_and_a_ban_removes_it() {
+        let mut biased = params();
+        biased.logit_bias = vec![(0, 1.0)];
+        let mut sampler = Sampler::new(biased);
+        let mut logits = [0.0, 0.5, 0.0];
+        assert_eq!(sampler.sample(&mut logits, &[], 0), 0);
+
+        let mut banned = params();
+        banned.logit_bias = vec![(1, f32::NEG_INFINITY), (1, 5.0)];
+        let mut sampler = Sampler::new(banned);
+        let mut logits = [0.0, 4.0, 1.0];
+        // The ban is applied before the later +5, and -inf stays -inf.
+        assert_eq!(sampler.sample(&mut logits, &[], 0), 2);
+    }
+
+    #[test]
+    fn repeat_penalty_flips_a_positive_logit() {
+        let mut p = params();
+        p.repeat_penalty = 2.0;
+        p.repeat_last_n = 8;
+        let mut sampler = Sampler::new(p);
+        let mut logits = [0.2, 0.3, 0.0];
+        assert_eq!(sampler.sample(&mut logits, &[1], 99), 0);
+    }
+
+    #[test]
+    fn frequency_penalty_scales_with_the_count() {
+        let mut p = params();
+        p.frequency_penalty = 0.5;
+        p.repeat_last_n = -1;
+        let mut sampler = Sampler::new(p);
+        // token 1 occurs twice: 0.4 - 2 * 0.5 = -0.6, so the unseen token wins.
+        let mut logits = [0.0, 0.4];
+        assert_eq!(sampler.sample(&mut logits, &[1, 1], 99), 0);
+    }
+
+    #[test]
+    fn top_k_drops_the_tail_before_temperature() {
+        let mut p = params();
+        p.top_k = 1;
+        p.temperature = 1.0;
+        let mut sampler = Sampler::new(p);
+        let mut logits = [0.0, 5.0, 4.0];
+        assert_eq!(sampler.sample(&mut logits, &[], 0), 1);
+    }
+
+    #[test]
+    fn top_p_keeps_the_nucleus() {
+        let mut p = params();
+        p.top_p = 0.5;
+        let mut sampler = Sampler::new(p);
+        // exp(0) is about a third of exp(1), so mass sits on token 1.
+        let mut logits = [0.0, 1.0, -10.0];
+        assert_eq!(sampler.sample(&mut logits, &[], 0), 1);
+    }
+
+    #[test]
+    fn min_p_drops_tokens_under_the_top_probability() {
+        let mut p = params();
+        p.min_p = 0.5;
+        let mut sampler = Sampler::new(p);
+        let mut logits = [2.0, 0.0, 0.0];
+        assert_eq!(sampler.sample(&mut logits, &[], 0), 0);
+    }
+
+    #[test]
+    fn ignore_eos_will_not_pick_that_id() {
+        let mut p = params();
+        p.ignore_eos = true;
+        let mut sampler = Sampler::new(p);
+        let mut logits = [0.0, 3.0, 1.0];
+        assert_eq!(sampler.sample(&mut logits, &[], 1), 2);
+    }
+
+    #[test]
+    fn a_seed_replays_and_a_different_seed_does_not() {
+        let draw = |seed| {
+            let mut p = params();
+            p.temperature = 1.0;
+            p.seed = Some(seed);
+            let mut sampler = Sampler::new(p);
+            let mut out = Vec::new();
+            for _ in 0..24 {
+                let mut logits = [0.0, 0.4, 0.8];
+                out.push(sampler.sample(&mut logits, &[], 0));
+            }
+            out
+        };
+        let a = draw(7);
+        let b = draw(7);
+        let c = draw(8);
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn reasoning_budget_forces_the_closer_once_and_then_stops() {
+        assert_eq!(reasoning_force(&[], Some(0), Some(9)), Some(9));
+        assert_eq!(reasoning_force(&[1, 2], Some(2), Some(9)), Some(9));
+        assert_eq!(reasoning_force(&[1], Some(2), Some(9)), None);
+        assert_eq!(reasoning_force(&[9], Some(0), Some(9)), None);
+        assert_eq!(reasoning_force(&[1], None, Some(9)), None);
+    }
+}

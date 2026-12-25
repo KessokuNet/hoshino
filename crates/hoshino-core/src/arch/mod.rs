@@ -55,7 +55,8 @@ pub trait ModelArch: Send {
     fn name(&self) -> &'static str;
     /// Number of transformer layers.
     fn n_layers(&self) -> usize;
-    /// Run greedy generation for a tokenized prompt.
+    /// Run generation for a tokenized prompt. Sampling follows
+    /// [`crate::GenerateOptions`]; the CLI passes a greedy one.
     fn generate(
         &mut self,
         prompt_ids: &[u32],
@@ -68,7 +69,7 @@ pub trait ModelArch: Send {
     fn generate_stream(
         &mut self,
         prompt_ids: &[u32],
-        max_tokens: usize,
+        options: &crate::GenerateOptions,
         quiet: bool,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<GenReport, String>;

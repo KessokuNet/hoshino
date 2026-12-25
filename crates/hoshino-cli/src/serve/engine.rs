@@ -8,6 +8,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use hoshino_core::GenerateOptions;
 use hoshino_core::ModelArch;
 use hoshino_core::StopReason;
 use tokio::sync::mpsc;
@@ -32,14 +33,14 @@ pub trait GenerationHandle: Send + Sync {
     fn submit(
         &self,
         prompt_ids: Vec<u32>,
-        max_tokens: usize,
+        options: GenerateOptions,
         cancel: Arc<AtomicBool>,
     ) -> Result<mpsc::UnboundedReceiver<TokenEvent>, String>;
 }
 
 struct GenerationJob {
     prompt_ids: Vec<u32>,
-    max_tokens: usize,
+    options: GenerateOptions,
     token_tx: mpsc::UnboundedSender<TokenEvent>,
     cancel: Arc<AtomicBool>,
 }
@@ -60,7 +61,7 @@ impl Engine {
                     let cancel = job.cancel.clone();
                     let tx = job.token_tx.clone();
                     let result =
-                        arch.generate_stream(&job.prompt_ids, job.max_tokens, true, &mut |tok| {
+                        arch.generate_stream(&job.prompt_ids, &job.options, true, &mut |tok| {
                             if cancel.load(Ordering::Relaxed) {
                                 false
                             } else {
@@ -88,13 +89,13 @@ impl GenerationHandle for Engine {
     fn submit(
         &self,
         prompt_ids: Vec<u32>,
-        max_tokens: usize,
+        options: GenerateOptions,
         cancel: Arc<AtomicBool>,
     ) -> Result<mpsc::UnboundedReceiver<TokenEvent>, String> {
         let (token_tx, token_rx) = mpsc::unbounded_channel();
         let job = GenerationJob {
             prompt_ids,
-            max_tokens,
+            options,
             token_tx,
             cancel,
         };
