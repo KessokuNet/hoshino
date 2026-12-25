@@ -724,8 +724,20 @@ fn grid(n: usize) -> (CubeCount, CubeDim) {
     )
 }
 
-fn arg(handle: &Handle, len: usize) -> BufferArg {
-    unsafe { BufferArg::from_raw_parts(handle.clone(), len) }
+fn arg(handle: &Handle, _len: usize) -> BufferArg {
+    // cubecl 0.12's `BufferBinding::from(TensorBinding)` sets
+    // `BufferExtent::Handle`, which derives the kernel-visible length from the
+    // handle's byte size and the kernel's element size. One `arg()` therefore
+    // works for f32, u32, Vector<u32,4> and Vector<i32,4> bindings alike; every
+    // kernel here bounds its reads by runtime arguments, not by slice length.
+    BufferArg::Handle {
+        handle: cubecl::frontend::BufferBinding::from(cubecl::frontend::TensorBinding {
+            handle: handle.clone().binding(),
+            strides: cubecl_zspace::Strides::new(&[1]),
+            shape: cubecl_zspace::Shape::new([1]),
+            tiling: cubecl_zspace::Tiling::UNTILED,
+        }),
+    }
 }
 
 fn launch_matvec(
@@ -766,7 +778,7 @@ fn launch_matvec(
                 count,
                 dim,
                 arg(w, words),
-                arg(y, in_dim / 4),
+                arg(y, in_dim),
                 arg(ys, in_dim / 32),
                 arg(out, out_dim),
                 out_dim,
@@ -777,7 +789,7 @@ fn launch_matvec(
                 count,
                 dim,
                 arg(w, words),
-                arg(y, in_dim / 4),
+                arg(y, in_dim),
                 arg(ys, in_dim / 32),
                 arg(out, out_dim),
                 out_dim,
@@ -788,7 +800,7 @@ fn launch_matvec(
                 count,
                 dim,
                 arg(w, vectors),
-                arg(y, in_dim / 4),
+                arg(y, in_dim),
                 arg(ys, in_dim / 32),
                 arg(out, out_dim),
                 out_dim,
@@ -799,7 +811,7 @@ fn launch_matvec(
                 count,
                 dim,
                 arg(w, vectors),
-                arg(y, in_dim / 4),
+                arg(y, in_dim),
                 arg(ys, in_dim / 32),
                 arg(out, out_dim),
                 out_dim,
@@ -810,7 +822,7 @@ fn launch_matvec(
                 count,
                 dim,
                 arg(w, words),
-                arg(y, in_dim / 4),
+                arg(y, in_dim),
                 arg(ys, in_dim / 32),
                 arg(out, out_dim),
                 out_dim,
@@ -851,7 +863,7 @@ impl Ops {
                 count,
                 block,
                 arg(x, n),
-                arg(y, n),
+                arg(y, n / 4),
                 arg(ys, n / 32),
                 n,
             );
