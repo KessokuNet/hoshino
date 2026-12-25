@@ -118,9 +118,46 @@ fn silu(x: f32) -> f32 {
     x / (1.0f32 + (-x).exp())
 }
 
+/// Sum of a `vec4`. The K reduction keeps four partials so the FMAs in one
+/// step do not depend on each other.
+#[cube]
+fn hsum4(v: Vector<f32, Const<4>>) -> f32 {
+    v.extract(0usize) + v.extract(1usize) + v.extract(2usize) + v.extract(3usize)
+}
+
+#[cube]
+fn pack4(x0: f32, x1: f32, x2: f32, x3: f32) -> Vector<f32, Const<4>> {
+    let mut packed = Vector::<f32, Const<4>>::broadcast(0.0f32);
+    packed.insert(0usize, x0);
+    packed.insert(1usize, x1);
+    packed.insert(2usize, x2);
+    packed.insert(3usize, x3);
+    packed
+}
+
+#[cube]
+fn zero4() -> Vector<f32, Const<4>> {
+    Vector::<f32, Const<4>>::broadcast(0.0f32)
+}
+
+/// Raw sample `back` positions before `start`, or zero when that token was
+/// never written. `back` is 1, 2 or 3.
+#[cube]
+fn ring_at(ring: &mut [f32], off: usize, channels: usize, start: usize, back: usize) -> f32 {
+    if start >= back {
+        ring[((start - back) & 3usize) * channels + off]
+    } else {
+        0.0f32
+    }
+}
+
 /// Depthwise conv of width 4 and SiLU, one workgroup per value head. Q and K
 /// are shared by a pair of value heads, so only the lower head writes them and
 /// their ring slots.
+///
+/// The ring is a 4-deep history per channel. Reading it back from global memory
+/// on every token made the 256-step loop wait on its own stores; the history
+/// stays in registers and the ring is written once, after the chunk.
 #[cube(launch)]
 fn gdn_conv(
     qkv: &[f32],
@@ -144,49 +181,147 @@ fn gdn_conv(
         let q_off = qh * DIM + d;
         let k_off = key_dim + qh * DIM + d;
         let v_off = key_dim * 2usize + hv * DIM + d;
+        let vw0 = wconv[v_off * 4usize];
+        let vw1 = wconv[v_off * 4usize + 1usize];
+        let vw2 = wconv[v_off * 4usize + 2usize];
+        let vw3 = wconv[v_off * 4usize + 3usize];
+        let mut vh1 = ring_at(ring, v_off, channels, start, 1usize);
+        let mut vh2 = ring_at(ring, v_off, channels, start, 2usize);
+        let mut vh3 = ring_at(ring, v_off, channels, start, 3usize);
+        let mut vh4 = 0.0f32;
+        let mut qh1 = 0.0f32;
+        let mut qh2 = 0.0f32;
+        let mut qh3 = 0.0f32;
+        let mut qh4 = 0.0f32;
+        let mut kh1 = 0.0f32;
+        let mut kh2 = 0.0f32;
+        let mut kh3 = 0.0f32;
+        let mut kh4 = 0.0f32;
+        let mut wq0 = 0.0f32;
+        let mut wq1 = 0.0f32;
+        let mut wq2 = 0.0f32;
+        let mut wq3 = 0.0f32;
+        let mut wk0 = 0.0f32;
+        let mut wk1 = 0.0f32;
+        let mut wk2 = 0.0f32;
+        let mut wk3 = 0.0f32;
+        if write_k {
+            wq0 = wconv[q_off * 4usize];
+            wq1 = wconv[q_off * 4usize + 1usize];
+            wq2 = wconv[q_off * 4usize + 2usize];
+            wq3 = wconv[q_off * 4usize + 3usize];
+            wk0 = wconv[k_off * 4usize];
+            wk1 = wconv[k_off * 4usize + 1usize];
+            wk2 = wconv[k_off * 4usize + 2usize];
+            wk3 = wconv[k_off * 4usize + 3usize];
+            qh1 = ring_at(ring, q_off, channels, start, 1usize);
+            qh2 = ring_at(ring, q_off, channels, start, 2usize);
+            qh3 = ring_at(ring, q_off, channels, start, 3usize);
+            kh1 = ring_at(ring, k_off, channels, start, 1usize);
+            kh2 = ring_at(ring, k_off, channels, start, 2usize);
+            kh3 = ring_at(ring, k_off, channels, start, 3usize);
+        }
         for t in 0..count {
-            let pos = start + t;
             let src = t * channels;
             let cv = qkv[src + v_off];
-            let mut sv = 0.0f32;
-            for tap in 0..4usize {
-                let wv = wconv[v_off * 4usize + tap];
-                if tap == 3usize {
-                    sv += wv * cv;
-                } else if pos >= 3usize - tap {
-                    let slot = (pos - (3usize - tap)) & 3usize;
-                    sv += wv * ring[slot * channels + v_off];
-                }
-            }
-            // The paired value head owns the same Q/K channels. Reading them
-            // here would race its ring writes.
+            let sv = vw3 * cv + vw2 * vh1 + vw1 * vh2 + vw0 * vh3;
+            vh4 = vh3;
+            vh3 = vh2;
+            vh2 = vh1;
+            vh1 = cv;
+            v[t * n_v_heads * DIM + hv * DIM + d] = silu(sv);
             if write_k {
                 let cq = qkv[src + q_off];
                 let ck = qkv[src + k_off];
-                let mut sq = 0.0f32;
-                let mut sk = 0.0f32;
-                for tap in 0..4usize {
-                    let wq = wconv[q_off * 4usize + tap];
-                    let wk = wconv[k_off * 4usize + tap];
-                    if tap == 3usize {
-                        sq += wq * cq;
-                        sk += wk * ck;
-                    } else if pos >= 3usize - tap {
-                        let slot = (pos - (3usize - tap)) & 3usize;
-                        let base = slot * channels;
-                        sq += wq * ring[base + q_off];
-                        sk += wk * ring[base + k_off];
-                    }
-                }
-                let base = (pos & 3usize) * channels;
-                ring[base + q_off] = cq;
-                ring[base + k_off] = ck;
+                let sq = wq3 * cq + wq2 * qh1 + wq1 * qh2 + wq0 * qh3;
+                let sk = wk3 * ck + wk2 * kh1 + wk1 * kh2 + wk0 * kh3;
+                qh4 = qh3;
+                qh3 = qh2;
+                qh2 = qh1;
+                qh1 = cq;
+                kh4 = kh3;
+                kh3 = kh2;
+                kh2 = kh1;
+                kh1 = ck;
                 q[t * key_dim + q_off] = silu(sq);
                 k[t * key_dim + q_off] = silu(sk);
             }
-            let base = (pos & 3usize) * channels;
-            ring[base + v_off] = cv;
-            v[t * n_v_heads * DIM + hv * DIM + d] = silu(sv);
+        }
+        let last = start + count - 1usize;
+        if count >= 1usize {
+            ring[(last & 3usize) * channels + v_off] = vh1;
+        }
+        if count >= 2usize {
+            ring[((last - 1usize) & 3usize) * channels + v_off] = vh2;
+        }
+        if count >= 3usize {
+            ring[((last - 2usize) & 3usize) * channels + v_off] = vh3;
+        }
+        if count >= 4usize {
+            ring[((last - 3usize) & 3usize) * channels + v_off] = vh4;
+        }
+        if write_k {
+            if count >= 1usize {
+                let slot1 = (last & 3usize) * channels;
+                ring[slot1 + q_off] = qh1;
+                ring[slot1 + k_off] = kh1;
+            }
+            if count >= 2usize {
+                let slot2 = ((last - 1usize) & 3usize) * channels;
+                ring[slot2 + q_off] = qh2;
+                ring[slot2 + k_off] = kh2;
+            }
+            if count >= 3usize {
+                let slot3 = ((last - 2usize) & 3usize) * channels;
+                ring[slot3 + q_off] = qh3;
+                ring[slot3 + k_off] = kh3;
+            }
+            if count >= 4usize {
+                let slot4 = ((last - 3usize) & 3usize) * channels;
+                ring[slot4 + q_off] = qh4;
+                ring[slot4 + k_off] = kh4;
+            }
+        }
+    }
+}
+
+/// Stage one 16-wide K tile of normalized q and k. 128 vec4s, so the low
+/// 128 lanes each write one. Raw global values are scaled here; the tile is
+/// the only copy that later steps read.
+#[cube]
+fn load_kq_tile(
+    k: &[Vector<f32, Const<4>>],
+    q: &[Vector<f32, Const<4>>],
+    kn: &mut Shared<[Vector<f32, Const<4>>]>,
+    qn: &mut Shared<[Vector<f32, Const<4>>]>,
+    knrm: &Shared<[f32]>,
+    qnrm: &Shared<[f32]>,
+    t: usize,
+    base: usize,
+    tile: usize,
+    c: usize,
+    n_k: usize,
+    khid: usize,
+) {
+    if t < 128usize {
+        let local = t / CHUNK;
+        let tok = t % CHUNK;
+        let dst = local * CHUNK + tok;
+        if tok < c {
+            let src = ((base + tok) * n_k + khid) * 32usize + tile * 4usize + local;
+            kn[dst] = fma(
+                k[src],
+                Vector::<f32, Const<4>>::broadcast(knrm[tok]),
+                zero4(),
+            );
+            qn[dst] = fma(
+                q[src],
+                Vector::<f32, Const<4>>::broadcast(qnrm[tok]),
+                zero4(),
+            );
+        } else {
+            kn[dst] = zero4();
+            qn[dst] = zero4();
         }
     }
 }
@@ -194,10 +329,17 @@ fn gdn_conv(
 /// One workgroup owns one value head and 32 state columns, and walks the chunk
 /// in blocks of 32 tokens. Columns of Δ are independent, so the `[32, 32]`
 /// products are repeated per column block.
+///
+/// K is staged 16 elements at a time, and the same slice of the state tile
+/// is staged with it. A full chunk of q and k plus the Gram scratch is one
+/// workgroup on a 64KB GCN CU, which leaves every load exposed; unrolling
+/// that loop also blew past the instruction cache. Each thread owns one
+/// column and four token rows and keeps the dot as four partials. Bindings
+/// are not shadowed: cubecl merges them.
 #[cube(launch)]
 fn gdn_solve(
-    q: &[f32],
-    k: &[f32],
+    q: &[Vector<f32, Const<4>>],
+    k: &[Vector<f32, Const<4>>],
     v: &[f32],
     beta_in: &[f32],
     alpha_in: &[f32],
@@ -218,17 +360,29 @@ fn gdn_solve(
     let d0 = blk * COLS;
     let khid = h % n_k;
     let sbase = h * DIM * DIM;
+    let d2 = t % COLS;
+    let jb = t / COLS;
+    let col = d0 + d2;
+    let row0 = jb;
+    let row1 = jb + 8usize;
+    let row2 = jb + 16usize;
+    let row3 = jb + 24usize;
 
-    let mut kn = Shared::<[f32]>::new_slice(CHUNK * DIM);
-    let mut qn = Shared::<[f32]>::new_slice(CHUNK * DIM);
+    // 4 K-groups × 32 tokens. A group is four consecutive K.
+    let mut kn = Shared::<[Vector<f32, Const<4>>]>::new_slice(4usize * CHUNK);
+    let mut qn = Shared::<[Vector<f32, Const<4>>]>::new_slice(4usize * CHUNK);
     let mut aa = Shared::<[f32]>::new_slice(CHUNK * CHUNK);
     let mut dl = Shared::<[f32]>::new_slice(CHUNK * COLS);
     let mut gg = Shared::<[f32]>::new_slice(CHUNK);
     let mut bb = Shared::<[f32]>::new_slice(CHUNK);
     let mut gt = Shared::<[f32]>::new_slice(CHUNK);
     let mut wj = Shared::<[f32]>::new_slice(CHUNK);
-    let mut nrm = Shared::<[f32]>::new_slice(CHUNK);
+    let mut knrm = Shared::<[f32]>::new_slice(CHUNK);
+    let mut qnrm = Shared::<[f32]>::new_slice(CHUNK);
     let mut red = Shared::<[f32]>::new_slice(256usize);
+    // 16 K × 32 columns. Strided global loads of this slice were the latency
+    // the waves could not cover; once staged, a column is four shared reads.
+    let mut st = Shared::<[f32]>::new_slice(16usize * COLS);
 
     let nchunk = (rows + CHUNK - 1usize) / CHUNK;
     for chunk in 0..nchunk {
@@ -239,184 +393,328 @@ fn gdn_solve(
             rows - base
         };
 
-        // Names stay unique across the kernel: cubecl reuses a binding that
-        // shadows another, and the token index was getting mixed with the
-        // column index.
-        let mut load_at = t;
-        while load_at < c * DIM {
-            let src_tok = load_at / DIM;
-            let src_kd = load_at % DIM;
-            let src = (base + src_tok) * n_k * DIM + khid * DIM + src_kd;
-            kn[src_tok * DIM + src_kd] = k[src];
-            qn[src_tok * DIM + src_kd] = q[src];
-            load_at += 256usize;
-        }
-        sync_cube();
-
-        let tok = t / 8usize;
-        let lane = t % 8usize;
-        let mut ks = 0.0f32;
-        if tok < c {
-            let mut k_kd = lane;
-            while k_kd < DIM {
-                let x = kn[tok * DIM + k_kd];
-                ks += x * x;
-                k_kd += 8usize;
+        let ntok = t / 8usize;
+        let nlane = t % 8usize;
+        let mut ksq = 0.0f32;
+        let mut qsq = 0.0f32;
+        if ntok < c {
+            #[unroll]
+            for part in 0..4usize {
+                let gk4 = nlane + part * 8usize;
+                let srcn = ((base + ntok) * n_k + khid) * 32usize + gk4;
+                let kvn = k[srcn];
+                let qvn = q[srcn];
+                ksq += hsum4(fma(kvn, kvn, zero4()));
+                qsq += hsum4(fma(qvn, qvn, zero4()));
             }
         }
-        red[t] = ks;
+        red[t] = ksq;
         sync_cube();
-        if lane == 0usize && tok < c {
+        if nlane == 0usize && ntok < c {
             let mut ksum = 0.0f32;
-            for kpart in 0..8usize {
-                ksum += red[tok * 8usize + kpart];
+            #[unroll]
+            for kslot in 0..8usize {
+                ksum += red[ntok * 8usize + kslot];
             }
-            nrm[tok] = f32::sqrt(ksum + eps);
+            knrm[ntok] = 1.0f32 / f32::sqrt(ksum + eps);
         }
         sync_cube();
-        let kinv = if tok < c { 1.0f32 / nrm[tok] } else { 0.0f32 };
-        let mut qs = 0.0f32;
-        if tok < c {
-            let mut q_kd = lane;
-            while q_kd < DIM {
-                let x = qn[tok * DIM + q_kd];
-                qs += x * x;
-                q_kd += 8usize;
-            }
-        }
-        red[t] = qs;
+        red[t] = qsq;
         sync_cube();
-        if lane == 0usize && tok < c {
+        if nlane == 0usize && ntok < c {
             let mut qsum = 0.0f32;
-            for qpart in 0..8usize {
-                qsum += red[tok * 8usize + qpart];
+            #[unroll]
+            for qslot in 0..8usize {
+                qsum += red[ntok * 8usize + qslot];
             }
-            nrm[tok] = f32::sqrt(qsum + eps);
-        }
-        sync_cube();
-        if tok < c {
-            let qinv = qscale / nrm[tok];
-            let mut n_kd = lane;
-            while n_kd < DIM {
-                kn[tok * DIM + n_kd] = kn[tok * DIM + n_kd] * kinv;
-                qn[tok * DIM + n_kd] = qn[tok * DIM + n_kd] * qinv;
-                n_kd += 8usize;
-            }
+            qnrm[ntok] = qscale / f32::sqrt(qsum + eps);
         }
         sync_cube();
 
         if t < c {
             let ga = (base + t) * n_v + h;
-            let b = beta_in[ga];
-            bb[t] = 1.0f32 / (1.0f32 + (-b).exp());
-            let x = alpha_in[ga] + dt_bias[h];
-            let sp = if x > 0.0f32 {
-                x + (1.0f32 + (-x).exp()).ln()
+            let beta = beta_in[ga];
+            bb[t] = 1.0f32 / (1.0f32 + (-beta).exp());
+            let alpha = alpha_in[ga] + dt_bias[h];
+            let soft = if alpha > 0.0f32 {
+                alpha + (1.0f32 + (-alpha).exp()).ln()
             } else {
-                (1.0f32 + x.exp()).ln()
+                (1.0f32 + alpha.exp()).ln()
             };
-            gt[t] = a[h] * sp;
+            gt[t] = a[h] * soft;
         }
         sync_cube();
         if t == 0usize {
-            let mut run = 0.0f32;
-            for step in 0..c {
-                run += gt[step];
-                gg[step] = run;
+            let mut grun = 0.0f32;
+            for gstep in 0..c {
+                grun += gt[gstep];
+                gg[gstep] = grun;
             }
         }
         sync_cube();
 
-        let mut dot_at = t;
-        while dot_at < c * COLS {
-            let r_row = dot_at / COLS;
-            let r_d2 = dot_at % COLS;
-            let r_col = d0 + r_d2;
-            let mut ks0 = 0.0f32;
-            let mut qs0 = 0.0f32;
-            for r_kd in 0..DIM {
-                let sv = state[sbase + r_kd * DIM + r_col];
-                ks0 += kn[r_row * DIM + r_kd] * sv;
-                qs0 += qn[r_row * DIM + r_kd] * sv;
-            }
-            let eg = gg[r_row].exp();
-            let ob = (base + r_row) * n_v * DIM + h * DIM + r_col;
-            dl[r_row * COLS + r_d2] = bb[r_row] * (v[ob] - eg * ks0);
-            out[ob] = eg * qs0;
-            dot_at += 256usize;
+        // One pass owns every dot. Splitting the rows into extra K sweeps
+        // quadrupled occupancy and then spent it on the repeated loads.
+        let mut rk0 = zero4();
+        let mut rq0 = zero4();
+        let mut ak0 = zero4();
+        let mut wk0 = zero4();
+        let mut rk1 = zero4();
+        let mut rq1 = zero4();
+        let mut ak1 = zero4();
+        let mut wk1 = zero4();
+        let mut rk2 = zero4();
+        let mut rq2 = zero4();
+        let mut ak2 = zero4();
+        let mut wk2 = zero4();
+        let mut rk3 = zero4();
+        let mut rq3 = zero4();
+        let mut ak3 = zero4();
+        let mut wk3 = zero4();
+        // Runtime trip count: a literal `0..8` is unrolled into a shader
+        // larger than the instruction cache, and the extra fetches ate the
+        // occupancy win.
+        if t == 0usize {
+            red[0] = 8.0f32;
         }
-
-        let mut a_at = t;
-        while a_at < CHUNK * CHUNK {
-            let a_row = a_at / CHUNK;
-            let a_col = a_at % CHUNK;
-            if a_row < c && a_col < a_row {
-                let mut adot = 0.0f32;
-                for a_kd in 0..DIM {
-                    adot += kn[a_row * DIM + a_kd] * kn[a_col * DIM + a_kd];
-                }
-                aa[a_row * CHUNK + a_col] = bb[a_row] * (gg[a_row] - gg[a_col]).exp() * adot;
+        sync_cube();
+        let ntiles = usize::cast_from(red[0]);
+        for tile in 0..ntiles {
+            load_kq_tile(
+                k, q, &mut kn, &mut qn, &knrm, &qnrm, t, base, tile, c, n_k, khid,
+            );
+            let se0 = t;
+            let se1 = t + 256usize;
+            let sk0 = se0 / COLS;
+            let sc0 = se0 % COLS;
+            let sk1 = se1 / COLS;
+            let sc1 = se1 % COLS;
+            st[sk0 * COLS + sc0] = state[sbase + (tile * 16usize + sk0) * DIM + d0 + sc0];
+            st[sk1 * COLS + sc1] = state[sbase + (tile * 16usize + sk1) * DIM + d0 + sc1];
+            sync_cube();
+            #[unroll]
+            for local in 0..4usize {
+                let sv = pack4(
+                    st[(local * 4usize) * COLS + d2],
+                    st[(local * 4usize + 1usize) * COLS + d2],
+                    st[(local * 4usize + 2usize) * COLS + d2],
+                    st[(local * 4usize + 3usize) * COLS + d2],
+                );
+                let kb = kn[local * CHUNK + d2];
+                let kv0 = kn[local * CHUNK + row0];
+                let qv0 = qn[local * CHUNK + row0];
+                rk0 = fma(kv0, sv, rk0);
+                rq0 = fma(qv0, sv, rq0);
+                ak0 = fma(kv0, kb, ak0);
+                wk0 = fma(qv0, kb, wk0);
+                let kv1 = kn[local * CHUNK + row1];
+                let qv1 = qn[local * CHUNK + row1];
+                rk1 = fma(kv1, sv, rk1);
+                rq1 = fma(qv1, sv, rq1);
+                ak1 = fma(kv1, kb, ak1);
+                wk1 = fma(qv1, kb, wk1);
+                let kv2 = kn[local * CHUNK + row2];
+                let qv2 = qn[local * CHUNK + row2];
+                rk2 = fma(kv2, sv, rk2);
+                rq2 = fma(qv2, sv, rq2);
+                ak2 = fma(kv2, kb, ak2);
+                wk2 = fma(qv2, kb, wk2);
+                let kv3 = kn[local * CHUNK + row3];
+                let qv3 = qn[local * CHUNK + row3];
+                rk3 = fma(kv3, sv, rk3);
+                rq3 = fma(qv3, sv, rq3);
+                ak3 = fma(kv3, kb, ak3);
+                wk3 = fma(qv3, kb, wk3);
             }
-            a_at += 256usize;
+            sync_cube();
+        }
+        if row0 < c {
+            let eg0 = gg[row0].exp();
+            let ob0 = (base + row0) * n_v * DIM + h * DIM + col;
+            dl[row0 * COLS + d2] = bb[row0] * (v[ob0] - eg0 * hsum4(rk0));
+            out[ob0] = eg0 * hsum4(rq0);
+            if d2 < row0 {
+                aa[row0 * CHUNK + d2] = bb[row0] * (gg[row0] - gg[d2]).exp() * hsum4(ak0);
+            }
+        } else {
+            dl[row0 * COLS + d2] = 0.0f32;
+        }
+        if row1 < c {
+            let eg1 = gg[row1].exp();
+            let ob1 = (base + row1) * n_v * DIM + h * DIM + col;
+            dl[row1 * COLS + d2] = bb[row1] * (v[ob1] - eg1 * hsum4(rk1));
+            out[ob1] = eg1 * hsum4(rq1);
+            if d2 < row1 {
+                aa[row1 * CHUNK + d2] = bb[row1] * (gg[row1] - gg[d2]).exp() * hsum4(ak1);
+            }
+        } else {
+            dl[row1 * COLS + d2] = 0.0f32;
+        }
+        if row2 < c {
+            let eg2 = gg[row2].exp();
+            let ob2 = (base + row2) * n_v * DIM + h * DIM + col;
+            dl[row2 * COLS + d2] = bb[row2] * (v[ob2] - eg2 * hsum4(rk2));
+            out[ob2] = eg2 * hsum4(rq2);
+            if d2 < row2 {
+                aa[row2 * CHUNK + d2] = bb[row2] * (gg[row2] - gg[d2]).exp() * hsum4(ak2);
+            }
+        } else {
+            dl[row2 * COLS + d2] = 0.0f32;
+        }
+        if row3 < c {
+            let eg3 = gg[row3].exp();
+            let ob3 = (base + row3) * n_v * DIM + h * DIM + col;
+            dl[row3 * COLS + d2] = bb[row3] * (v[ob3] - eg3 * hsum4(rk3));
+            out[ob3] = eg3 * hsum4(rq3);
+            if d2 < row3 {
+                aa[row3 * CHUNK + d2] = bb[row3] * (gg[row3] - gg[d2]).exp() * hsum4(ak3);
+            }
+        } else {
+            dl[row3 * COLS + d2] = 0.0f32;
         }
         sync_cube();
 
         for solve_row in 1..c {
             if t < COLS {
-                let mut sacc = dl[solve_row * COLS + t];
-                for prev in 0..solve_row {
-                    sacc -= aa[solve_row * CHUNK + prev] * dl[prev * COLS + t];
+                let mut solve_acc = dl[solve_row * COLS + t];
+                for solve_prev in 0..solve_row {
+                    solve_acc -= aa[solve_row * CHUNK + solve_prev] * dl[solve_prev * COLS + t];
                 }
-                dl[solve_row * COLS + t] = sacc;
+                dl[solve_row * COLS + t] = solve_acc;
             }
             sync_cube();
         }
 
-        let mut w_at = t;
-        while w_at < CHUNK * CHUNK {
-            let w_row = w_at / CHUNK;
-            let w_col = w_at % CHUNK;
-            if w_row < c && w_col <= w_row {
-                let mut wdot = 0.0f32;
-                for w_kd in 0..DIM {
-                    wdot += qn[w_row * DIM + w_kd] * kn[w_col * DIM + w_kd];
-                }
-                aa[w_row * CHUNK + w_col] = (gg[w_row] - gg[w_col]).exp() * wdot;
+        if t < CHUNK {
+            if t < c {
+                wj[t] = (gg[c - 1usize] - gg[t]).exp();
+            } else {
+                wj[t] = 0.0f32;
             }
-            w_at += 256usize;
         }
-        if t < c {
-            wj[t] = (gg[c - 1usize] - gg[t]).exp();
+        if row0 < c && d2 <= row0 {
+            aa[row0 * CHUNK + d2] = (gg[row0] - gg[d2]).exp() * hsum4(wk0);
+        }
+        if row1 < c && d2 <= row1 {
+            aa[row1 * CHUNK + d2] = (gg[row1] - gg[d2]).exp() * hsum4(wk1);
+        }
+        if row2 < c && d2 <= row2 {
+            aa[row2 * CHUNK + d2] = (gg[row2] - gg[d2]).exp() * hsum4(wk2);
+        }
+        if row3 < c && d2 <= row3 {
+            aa[row3 * CHUNK + d2] = (gg[row3] - gg[d2]).exp() * hsum4(wk3);
         }
         sync_cube();
 
-        let mut y_at = t;
-        while y_at < c * COLS {
-            let y_row = y_at / COLS;
-            let y_d2 = y_at % COLS;
-            let y_col = d0 + y_d2;
-            let mut yacc = 0.0f32;
-            for prev in 0..y_row + 1usize {
-                yacc += aa[y_row * CHUNK + prev] * dl[prev * COLS + y_d2];
+        if row0 < c {
+            let mut yacc0 = 0.0f32;
+            for yj0 in 0..row0 + 1usize {
+                yacc0 += aa[row0 * CHUNK + yj0] * dl[yj0 * COLS + d2];
             }
-            let yob = (base + y_row) * n_v * DIM + h * DIM + y_col;
-            out[yob] += yacc;
-            y_at += 256usize;
+            out[(base + row0) * n_v * DIM + h * DIM + col] += yacc0;
+        }
+        if row1 < c {
+            let mut yacc1 = 0.0f32;
+            for yj1 in 0..row1 + 1usize {
+                yacc1 += aa[row1 * CHUNK + yj1] * dl[yj1 * COLS + d2];
+            }
+            out[(base + row1) * n_v * DIM + h * DIM + col] += yacc1;
+        }
+        if row2 < c {
+            let mut yacc2 = 0.0f32;
+            for yj2 in 0..row2 + 1usize {
+                yacc2 += aa[row2 * CHUNK + yj2] * dl[yj2 * COLS + d2];
+            }
+            out[(base + row2) * n_v * DIM + h * DIM + col] += yacc2;
+        }
+        if row3 < c {
+            let mut yacc3 = 0.0f32;
+            for yj3 in 0..row3 + 1usize {
+                yacc3 += aa[row3 * CHUNK + yj3] * dl[yj3 * COLS + d2];
+            }
+            out[(base + row3) * n_v * DIM + h * DIM + col] += yacc3;
         }
 
         let egl = gg[c - 1usize].exp();
-        let mut s_at = t;
-        while s_at < DIM * COLS {
-            let s_kd = s_at / COLS;
-            let s_d2 = s_at % COLS;
-            let s_col = d0 + s_d2;
-            let mut sacc = egl * state[sbase + s_kd * DIM + s_col];
-            for step in 0..c {
-                sacc += wj[step] * kn[step * DIM + s_kd] * dl[step * COLS + s_d2];
+        let k4a = jb;
+        let k4b = jb + 8usize;
+        let k4c = jb + 16usize;
+        let k4d = jb + 24usize;
+        let mut su_a = pack4(
+            state[sbase + (k4a * 4usize) * DIM + col] * egl,
+            state[sbase + (k4a * 4usize + 1usize) * DIM + col] * egl,
+            state[sbase + (k4a * 4usize + 2usize) * DIM + col] * egl,
+            state[sbase + (k4a * 4usize + 3usize) * DIM + col] * egl,
+        );
+        let mut su_b = pack4(
+            state[sbase + (k4b * 4usize) * DIM + col] * egl,
+            state[sbase + (k4b * 4usize + 1usize) * DIM + col] * egl,
+            state[sbase + (k4b * 4usize + 2usize) * DIM + col] * egl,
+            state[sbase + (k4b * 4usize + 3usize) * DIM + col] * egl,
+        );
+        let mut su_c = pack4(
+            state[sbase + (k4c * 4usize) * DIM + col] * egl,
+            state[sbase + (k4c * 4usize + 1usize) * DIM + col] * egl,
+            state[sbase + (k4c * 4usize + 2usize) * DIM + col] * egl,
+            state[sbase + (k4c * 4usize + 3usize) * DIM + col] * egl,
+        );
+        let mut su_d = pack4(
+            state[sbase + (k4d * 4usize) * DIM + col] * egl,
+            state[sbase + (k4d * 4usize + 1usize) * DIM + col] * egl,
+            state[sbase + (k4d * 4usize + 2usize) * DIM + col] * egl,
+            state[sbase + (k4d * 4usize + 3usize) * DIM + col] * egl,
+        );
+        for stile in 0..ntiles {
+            load_kq_tile(
+                k, q, &mut kn, &mut qn, &knrm, &qnrm, t, base, stile, c, n_k, khid,
+            );
+            sync_cube();
+            for slocal in 0..4usize {
+                let sgk = stile * 4usize + slocal;
+                if sgk == k4a {
+                    for sja in 0..c {
+                        let scale_a =
+                            Vector::<f32, Const<4>>::broadcast(wj[sja] * dl[sja * COLS + d2]);
+                        su_a = fma(kn[slocal * CHUNK + sja], scale_a, su_a);
+                    }
+                } else if sgk == k4b {
+                    for sjb in 0..c {
+                        let scale_b =
+                            Vector::<f32, Const<4>>::broadcast(wj[sjb] * dl[sjb * COLS + d2]);
+                        su_b = fma(kn[slocal * CHUNK + sjb], scale_b, su_b);
+                    }
+                } else if sgk == k4c {
+                    for sjc in 0..c {
+                        let scale_c =
+                            Vector::<f32, Const<4>>::broadcast(wj[sjc] * dl[sjc * COLS + d2]);
+                        su_c = fma(kn[slocal * CHUNK + sjc], scale_c, su_c);
+                    }
+                } else if sgk == k4d {
+                    for sjd in 0..c {
+                        let scale_d =
+                            Vector::<f32, Const<4>>::broadcast(wj[sjd] * dl[sjd * COLS + d2]);
+                        su_d = fma(kn[slocal * CHUNK + sjd], scale_d, su_d);
+                    }
+                }
             }
-            state[sbase + s_kd * DIM + s_col] = sacc;
-            s_at += 256usize;
+            sync_cube();
         }
+        state[sbase + (k4a * 4usize) * DIM + col] = su_a.extract(0usize);
+        state[sbase + (k4a * 4usize + 1usize) * DIM + col] = su_a.extract(1usize);
+        state[sbase + (k4a * 4usize + 2usize) * DIM + col] = su_a.extract(2usize);
+        state[sbase + (k4a * 4usize + 3usize) * DIM + col] = su_a.extract(3usize);
+        state[sbase + (k4b * 4usize) * DIM + col] = su_b.extract(0usize);
+        state[sbase + (k4b * 4usize + 1usize) * DIM + col] = su_b.extract(1usize);
+        state[sbase + (k4b * 4usize + 2usize) * DIM + col] = su_b.extract(2usize);
+        state[sbase + (k4b * 4usize + 3usize) * DIM + col] = su_b.extract(3usize);
+        state[sbase + (k4c * 4usize) * DIM + col] = su_c.extract(0usize);
+        state[sbase + (k4c * 4usize + 1usize) * DIM + col] = su_c.extract(1usize);
+        state[sbase + (k4c * 4usize + 2usize) * DIM + col] = su_c.extract(2usize);
+        state[sbase + (k4c * 4usize + 3usize) * DIM + col] = su_c.extract(3usize);
+        state[sbase + (k4d * 4usize) * DIM + col] = su_d.extract(0usize);
+        state[sbase + (k4d * 4usize + 1usize) * DIM + col] = su_d.extract(1usize);
+        state[sbase + (k4d * 4usize + 2usize) * DIM + col] = su_d.extract(2usize);
+        state[sbase + (k4d * 4usize + 3usize) * DIM + col] = su_d.extract(3usize);
         sync_cube();
     }
 }
