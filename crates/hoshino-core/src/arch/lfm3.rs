@@ -245,6 +245,12 @@ impl Inference {
         if ctx == 0 {
             return Err("context length must be at least 1".into());
         }
+        if gguf.metadata.contains_key("prism.hadamard.version") {
+            return Err(
+                "weights are stored in a folded Hadamard basis (prism.hadamard); the PQ2_0 kernel does not apply that activation transform yet"
+                    .into(),
+            );
+        }
         let client = Rt::client(&cubecl::wgpu::WgpuDevice::default());
         let file = std::fs::File::open(&gguf.path)
             .map_err(|e| format!("open {}: {e}", gguf.path.display()))?;
@@ -292,6 +298,12 @@ impl Inference {
             }
             let fmt = QuantFormat::from_kind(t.kind)
                 .ok_or_else(|| format!("tensor {} has unsupported kind {}", t.name, t.kind))?;
+            if fmt == QuantFormat::PQ2_0 {
+                return Err(format!(
+                    "tensor {} is PQ2_0, which this architecture does not run",
+                    t.name
+                ));
+            }
             if matvec_format(fmt) && (fmt == QuantFormat::F32 || in_dim % 32 == 0) {
                 let mut padded = bytes.to_vec();
                 padded.extend_from_slice(&[0u8; 4]);

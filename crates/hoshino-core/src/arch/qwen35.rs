@@ -225,6 +225,12 @@ pub fn vram_used_mb() -> f64 {
 
 impl Inference {
     pub fn load(path: &Path, gguf: &GgufFile, ctx: usize, eos_id: u32) -> Result<Self, String> {
+        if gguf.metadata.contains_key("prism.hadamard.version") {
+            return Err(
+                "weights are stored in a folded Hadamard basis (prism.hadamard); the PQ2_0 kernel does not apply that activation transform yet"
+                    .into(),
+            );
+        }
         let client = Rt::client(&cubecl::wgpu::WgpuDevice::default());
         let file =
             std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
@@ -554,6 +560,16 @@ impl Inference {
             | QuantFormat::Q4_0 => {
                 Ops::quantize_q8(c, act, q, qs, count * in_dim);
                 Ops::matmul(c, fmt, &handle, q, qs, out, out_dim, in_dim, count);
+            }
+            QuantFormat::PQ2_0 => {
+                // No tiled GEMM for this codec yet, and the activation buffer
+                // holds one token. Decode is the same call with count == 1.
+                for t in 0..count {
+                    Ops::copy_f32(c, act, t * in_dim, &self.mid, 0, in_dim);
+                    Ops::quantize_q8(c, &self.mid, q, qs, in_dim);
+                    Ops::matvec(c, fmt, &handle, q, qs, &self.gate, out_dim, in_dim);
+                    Ops::copy_f32(c, &self.gate, 0, out, t * out_dim, out_dim);
+                }
             }
             QuantFormat::F32 => {
                 for t in 0..count {

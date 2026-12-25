@@ -11,8 +11,8 @@
 //! tile-quant schemes that library implements.
 
 use crate::blocks::{
-    Q4_0_BLOCK_BYTES, Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK_K,
-    QK4_0, QK8_0, ggml,
+    PQ2_0_BLOCK_BYTES, Q4_0_BLOCK_BYTES, Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES,
+    Q8_0_BLOCK_BYTES, QK_K, QK_PQ2_0, QK4_0, QK8_0, ggml,
 };
 
 /// A packed weight format: `ggml_type` id, name, and its block geometry.
@@ -37,6 +37,7 @@ impl QuantFormat {
     pub const Q4_K: Self = Self::new(ggml::Q4_K, "Q4_K", QK_K, Q4_K_BLOCK_BYTES);
     pub const Q5_K: Self = Self::new(ggml::Q5_K, "Q5_K", QK_K, Q5_K_BLOCK_BYTES);
     pub const Q6_K: Self = Self::new(ggml::Q6_K, "Q6_K", QK_K, Q6_K_BLOCK_BYTES);
+    pub const PQ2_0: Self = Self::new(ggml::PQ2_0, "PQ2_0", QK_PQ2_0, PQ2_0_BLOCK_BYTES);
 
     pub const fn new(
         kind: u32,
@@ -63,6 +64,7 @@ impl QuantFormat {
             ggml::Q4_K => Some(Self::Q4_K),
             ggml::Q5_K => Some(Self::Q5_K),
             ggml::Q6_K => Some(Self::Q6_K),
+            ggml::PQ2_0 => Some(Self::PQ2_0),
             _ => None,
         }
     }
@@ -107,6 +109,8 @@ mod tests {
         assert_eq!(QuantFormat::Q4_K.row_vectors(2560), 90);
         assert_eq!(QuantFormat::Q6_K.row_vectors(2560), 131); // 2100 B floors to 131
         assert_eq!(QuantFormat::F32.row_bytes(2560), 10_240);
+        assert_eq!(QuantFormat::PQ2_0.row_bytes(2560), 20 * 34);
+        assert_eq!(QuantFormat::PQ2_0.block_elems, 128);
         assert!(!QuantFormat::F16.is_block());
         assert!(QuantFormat::Q8_0.is_block());
     }
@@ -122,6 +126,7 @@ mod tests {
             QuantFormat::Q4_K,
             QuantFormat::Q5_K,
             QuantFormat::Q6_K,
+            QuantFormat::PQ2_0,
         ] {
             assert_eq!(QuantFormat::from_kind(fmt.kind), Some(fmt));
         }

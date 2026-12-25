@@ -101,6 +101,12 @@ pub fn validate_qwen35_q4_k_m(file: &GgufFile) -> Result<(), String> {
             "unsupported model architecture '{family}', expected qwen35"
         ));
     }
+    if file.metadata.contains_key("prism.hadamard.version") {
+        return Err(
+            "weights are stored in a folded Hadamard basis (prism.hadamard); the PQ2_0 kernel does not apply that activation transform yet"
+                .into(),
+        );
+    }
     let file_type = metadata_u64(&file.metadata, "general.file_type")
         .ok_or("GGUF is missing general.file_type")?;
     if file_type != 15 {

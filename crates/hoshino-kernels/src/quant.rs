@@ -112,6 +112,61 @@ mod tests {
         eprintln!("cube-vs-oracle got={} want={want} abs={abs}", got[0]);
     }
 
+    /// PQ2_0 bit-plane dot against the scalar `(code - 1) * d` oracle.
+    /// Includes code 11 (`+2`), which a pos/neg mask without the both-bits
+    /// term gets wrong, and code 00 in the untouched bytes.
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn cube_matvec_pq2_0_matches_num_oracle_on_vulkan() {
+        let client = crate::probe_client();
+
+        let mut rows = Vec::new();
+        for (scale, mark) in [(0.5f32, 0xE4u8), (1.0f32, 0x55u8)] {
+            let mut blk = vec![0u8; hoshino_num::PQ2_0_BLOCK_BYTES];
+            blk[0..2].copy_from_slice(&hoshino_num::f32_to_f16(scale).to_le_bytes());
+            blk[2] = mark;
+            rows.extend_from_slice(&blk);
+        }
+        rows.extend_from_slice(&[0u8; 4]);
+        let x: Vec<f32> = (0..128).map(|i| (i as f32) * 0.02 - 0.7).collect();
+        let xbytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let w = client.create_from_slice(&rows);
+        let xh = client.create_from_slice(&xbytes);
+        let y = client.empty(128 * 4);
+        let ys = client.empty(4 * 4);
+        let out = client.empty(2 * 4);
+        crate::ops::Ops::quantize_q8(&client, &xh, &y, &ys, 128);
+        crate::ops::Ops::matvec(
+            &client,
+            hoshino_num::QuantFormat::PQ2_0,
+            &w,
+            &y,
+            &ys,
+            &out,
+            2,
+            128,
+        );
+        let got: Vec<u8> = client.read_one(out).expect("read out").to_vec();
+        let got: Vec<f32> = got
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+
+        for (r, g) in got.iter().enumerate() {
+            let blk =
+                &rows[r * hoshino_num::PQ2_0_BLOCK_BYTES..(r + 1) * hoshino_num::PQ2_0_BLOCK_BYTES];
+            let row = hoshino_num::dequant_row(hoshino_num::ggml::PQ2_0, blk, 128).unwrap();
+            let abs: f32 = row.iter().zip(&x).map(|(w, v)| (w * v).abs()).sum();
+            let want: f32 = row.iter().zip(&x).map(|(w, v)| w * v).sum();
+            assert!(
+                (g - want).abs() <= 2e-3 * abs,
+                "row {r}: cube Vulkan {g} vs oracle {want} (abs dot {abs})"
+            );
+            eprintln!("pq2 row {r}: got={g} want={want} abs={abs}");
+        }
+    }
+
     /// Tiled prefill matmul against one GEMV per token, including a tail tile
     /// (`m` is not a multiple of the token tile).
     #[test]

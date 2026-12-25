@@ -6,7 +6,8 @@ use cubecl_runtime::client::Client;
 use cubecl_runtime::server::Handle;
 
 use hoshino_num::{
-    QuantFormat, load_q4_0_word, load_q4k_chunk, load_q5k_chunk, load_q6k_word, load_q8_0_word,
+    QuantFormat, load_pq2_slice, load_q4_0_word, load_q4k_chunk, load_q5k_chunk, load_q6k_word,
+    load_q8_0_word,
 };
 
 /// Rows a single matvec workgroup computes: one 64-lane plane per row, four
@@ -240,6 +241,48 @@ pub fn matvec_q4_0(
             let blk_off = b * 18usize;
             acc0 += load_q4_0_word(w, base0 + blk_off, wi0).dot_q8(y, ys, b * 32usize, b);
             acc1 += load_q4_0_word(w, base1 + blk_off, wi0).dot_q8(y, ys, b * 32usize, b);
+            wi += 64usize;
+        }
+        let s0 = plane_sum(acc0);
+        let s1 = plane_sum(acc1);
+        if lane == 0usize {
+            out[row] = s0;
+            out[row2] = s1;
+        }
+    }
+}
+
+#[cube(launch)]
+pub fn matvec_pq2_0(
+    w: &[u32],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+        * ROWS_PER_GROUP
+        + tid / 64usize)
+        * ROWS_PER_LANE;
+    if row < out_dim {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        // 128 codes per block, four 32-code slices. The slice index, not a
+        // dequantized weight, is what a lane walks.
+        let nb = in_dim / 128usize;
+        let base0 = row * nb * 34usize;
+        let base1 = row2 * nb * 34usize;
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut wi = lane;
+        while wi < nb * 4usize {
+            let b = wi / 4usize;
+            let si = wi % 4usize;
+            let blk = b * 34usize;
+            acc0 += load_pq2_slice(w, base0 + blk, si).dot_q8(y, ys, b * 128usize, b * 4usize + si);
+            acc1 += load_pq2_slice(w, base1 + blk, si).dot_q8(y, ys, b * 128usize, b * 4usize + si);
             wi += 64usize;
         }
         let s0 = plane_sum(acc0);
@@ -1422,6 +1465,17 @@ fn launch_matvec(
                 in_dim,
             ),
             QuantFormat::Q4_0 => matvec_q4_0::launch(
+                client,
+                count,
+                dim,
+                arg(w, words),
+                arg(y, in_dim),
+                arg(ys, in_dim / 32),
+                arg(out, out_dim),
+                out_dim,
+                in_dim,
+            ),
+            QuantFormat::PQ2_0 => matvec_pq2_0::launch(
                 client,
                 count,
                 dim,

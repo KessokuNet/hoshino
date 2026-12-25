@@ -3,18 +3,20 @@
 //! word type the device kernels read through.
 //!
 //! Each format lives in its own module (`q4_k`, `q5_k`, `q6_k`, `q8_0`,
-//! `q4_0`) holding its block size and offsets, its host `dequant_*` oracle
-//! and its device `*Word` view. Constants are shared with the kernels, so
-//! the layout table exists once.
+//! `q4_0`, `pq2_0`) holding its block size and offsets, its host `dequant_*`
+//! oracle and its device `*Word` view. Constants are shared with the kernels,
+//! so the layout table exists once.
 
 use crate::floats::{bf16_at, f16_at, f32_at};
 
+pub mod pq2_0;
 pub mod q4_0;
 pub mod q4_k;
 pub mod q5_k;
 pub mod q6_k;
 pub mod q8_0;
 
+pub use pq2_0::*;
 pub use q4_0::*;
 pub use q4_k::*;
 pub use q5_k::*;
@@ -33,6 +35,8 @@ pub mod ggml {
     pub const Q5_K: u32 = 13;
     pub const Q6_K: u32 = 14;
     pub const BF16: u32 = 30;
+    /// Prism PQ2_0. Not upstream Q2_0 (group 64); the published files use 142.
+    pub const PQ2_0: u32 = 142;
 }
 
 /// Elements per block for a GGML type id; `None` for scalar types (kind 0/1/30,
@@ -41,6 +45,7 @@ pub fn elems_per_block(kind: u32) -> Option<usize> {
     match kind {
         ggml::Q4_0 => Some(QK4_0),
         ggml::Q8_0 => Some(QK8_0),
+        ggml::PQ2_0 => Some(QK_PQ2_0),
         ggml::Q4_K | ggml::Q5_K | ggml::Q6_K => Some(QK_K),
         _ => None,
     }
@@ -54,6 +59,7 @@ pub fn block_bytes(kind: u32) -> Option<usize> {
         ggml::F16 | ggml::BF16 => Some(2),
         ggml::Q4_0 => Some(Q4_0_BLOCK_BYTES),
         ggml::Q8_0 => Some(Q8_0_BLOCK_BYTES),
+        ggml::PQ2_0 => Some(PQ2_0_BLOCK_BYTES),
         ggml::Q4_K => Some(Q4_K_BLOCK_BYTES),
         ggml::Q5_K => Some(Q5_K_BLOCK_BYTES),
         ggml::Q6_K => Some(Q6_K_BLOCK_BYTES),
@@ -122,6 +128,11 @@ pub fn dequant_row(kind: u32, bytes: &[u8], in_dim: usize) -> Result<Vec<f32>, S
         ggml::Q8_0 => {
             for (i, c) in bytes[..need].chunks_exact(Q8_0_BLOCK_BYTES).enumerate() {
                 dequant_q8_0(c, &mut out[i * QK8_0..(i + 1) * QK8_0]);
+            }
+        }
+        ggml::PQ2_0 => {
+            for (i, c) in bytes[..need].chunks_exact(PQ2_0_BLOCK_BYTES).enumerate() {
+                dequant_pq2_0(c, &mut out[i * QK_PQ2_0..(i + 1) * QK_PQ2_0]);
             }
         }
         ggml::Q4_K => {
@@ -312,6 +323,22 @@ mod tests {
         assert_eq!(out[1], -2.0);
         assert_eq!(out[2], -64.0);
         assert_eq!(out[3], 0.0);
+    }
+
+    #[test]
+    fn pq2_0_known_values() {
+        let mut b = vec![0u8; PQ2_0_BLOCK_BYTES];
+        b[0..2].copy_from_slice(&f32_to_f16(0.5).to_le_bytes());
+        // slots 0..3 = codes 0, 1, 2, 3 -> -1, 0, +1, +2, times d
+        b[2] = (0) | (1 << 2) | (2 << 4) | (3 << 6);
+        let mut out = [0.0f32; QK_PQ2_0];
+        dequant_pq2_0(&b, &mut out);
+        assert_eq!(out[0], -0.5);
+        assert_eq!(out[1], 0.0);
+        assert_eq!(out[2], 0.5);
+        assert_eq!(out[3], 1.0);
+        // a zero byte is four code-0 slots, not four zeros
+        assert_eq!(out[4], -0.5);
     }
 
     #[test]

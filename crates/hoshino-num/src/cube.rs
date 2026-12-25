@@ -5,7 +5,7 @@
 //! byte index into a storage buffer lowers to a scalar load plus shift per
 //! byte, and the decode path is bandwidth bound, so blocks are read as words.
 //! Q4_K (144 B) and Q5_K (176 B) block bases are word aligned by construction;
-//! Q6_K (210 B), Q8_0 (34 B) and Q4_0 (18 B) are not, so those formats use
+//! Q6_K (210 B), Q8_0 (34 B), Q4_0 (18 B) and PQ2_0 (34 B) are not, so those formats use
 //! [`word_at`]'s funnel shift and callers allocate one spare word past the
 //! tensor end.
 
