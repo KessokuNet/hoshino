@@ -7,14 +7,15 @@
 //! `attention.sliding_window_pattern`. The GGUF contract, matching llama.cpp
 //! and infr, is interleaved RoPE with `rope_freqs.weight` as per-pair divisors
 //! on the full layers. Sliding layers use `rope.freq_base_swa` and divisors of
-//! one. Prefill is one token at a time: the convolution history and the KV
-//! write are both position-serial.
+//! one. Prefill projects a chunk with one matmul per tensor. The convolution
+//! state and the KV cache advance inside one kernel per layer.
 
 use crate::{GenReport, ModelArch, StopReason};
 use cubecl_runtime::client::Client;
 use cubecl_runtime::runtime::Runtime as _;
 use cubecl_runtime::server::Handle;
 use hoshino_gguf::loader::{GgufFile, metadata_str};
+use hoshino_kernels::attention::DecodeScratch;
 use hoshino_kernels::ops::Ops;
 use hoshino_num::{QuantFormat, dequant_row, row_bytes};
 use serde_json::Value;
@@ -100,6 +101,28 @@ impl ModelArch for Lfm3Arch {
     }
 }
 
+const PREFILL_CHUNK: usize = 256;
+
+/// Token-major scratch for one prefill chunk. The convolution state and the
+/// KV write stay in token order; the projections do not.
+struct Batch {
+    bh: Handle,
+    bn: Handle,
+    bproj: Handle,
+    bmix: Handle,
+    bcx: Handle,
+    bo: Handle,
+    bo2: Handle,
+    bmid: Handle,
+    bq: Handle,
+    bk: Handle,
+    bv: Handle,
+    bgated: Handle,
+    blogits: Handle,
+    qact: Handle,
+    qscale: Handle,
+}
+
 struct Inference {
     client: Client,
     cfg: LfmConfig,
@@ -140,7 +163,10 @@ struct Inference {
     conv: std::collections::HashMap<usize, Handle>,
     rope_full: Option<Handle>,
     rope_swa: Option<Handle>,
+    attn_scratch: DecodeScratch,
     tokens: Vec<u32>,
+    ids: Handle,
+    batch: Batch,
     kv_ops: u64,
     chunks: usize,
 }
@@ -350,6 +376,30 @@ impl Inference {
         let chunks = vocab.min(256);
         let n_heads = cfg.n_heads;
         let c = &client;
+        if ffn % 32 != 0 {
+            return Err(format!(
+                "ffn {ffn} is not a multiple of 32, so a chunk cannot be Q8-quantized"
+            ));
+        }
+        let chunk = PREFILL_CHUNK;
+        let batch = Batch {
+            bh: alloc_f32(c, chunk * h),
+            bn: alloc_f32(c, chunk * h),
+            bproj: alloc_f32(c, chunk * h),
+            bmix: alloc_f32(c, chunk * h),
+            bcx: alloc_f32(c, chunk * 3 * h),
+            bo: alloc_f32(c, chunk * ffn),
+            bo2: alloc_f32(c, chunk * ffn),
+            bmid: alloc_f32(c, chunk * ffn),
+            bq: alloc_f32(c, chunk * q_len),
+            bk: alloc_f32(c, chunk * kv_row),
+            bv: alloc_f32(c, chunk * kv_row),
+            bgated: alloc_f32(c, chunk * q_len),
+            blogits: alloc_f32(c, chunk * n_heads),
+            qact: alloc_f32(c, chunk * ffn),
+            qscale: alloc_f32(c, chunk * (ffn / 32)),
+        };
+        let ids = client.empty(ctx * 4);
         tracing::info!(
             layers = cfg.n_layer,
             hidden = h,
@@ -402,7 +452,10 @@ impl Inference {
             conv,
             rope_full,
             rope_swa,
+            attn_scratch: DecodeScratch::new(),
             tokens: Vec::new(),
+            ids,
+            batch,
             kv_ops: 0,
             chunks,
         })
@@ -462,6 +515,363 @@ impl Inference {
             .ok_or_else(|| format!("missing tensor {name}"))?;
         Ops::rms_norm_heads(&self.client, x, w, out, 1, n, n, self.cfg.eps);
         Ok(())
+    }
+
+    fn rms_rows(
+        &self,
+        x: &Handle,
+        name: &str,
+        out: &Handle,
+        rows: usize,
+        dim: usize,
+    ) -> Result<(), String> {
+        let w = self
+            .f32w
+            .get(name)
+            .ok_or_else(|| format!("missing tensor {name}"))?;
+        Ops::rms_norm_heads(&self.client, x, w, out, rows, dim, dim, self.cfg.eps);
+        Ok(())
+    }
+
+    /// One projection for `count` token-major activations. Q4_K, Q5_K and Q6_K
+    /// use the shared tile; the packed matrix stays in VRAM.
+    fn project(&self, name: &str, act: &Handle, out: &Handle, count: usize) -> Result<(), String> {
+        let (fmt, handle, out_dim, in_dim) = {
+            let w = self
+                .weights
+                .get(name)
+                .ok_or_else(|| format!("missing tensor {name}"))?;
+            (w.format, w.handle.clone(), w.out_dim, w.in_dim)
+        };
+        let c = &self.client;
+        match fmt {
+            QuantFormat::Q4_K | QuantFormat::Q5_K | QuantFormat::Q6_K
+                if Ops::prefill_gemm_covers(out_dim, in_dim, count) =>
+            {
+                Ops::kq_fma(c, fmt, &handle, act, out, out_dim, in_dim, count);
+            }
+            QuantFormat::Q4_K
+            | QuantFormat::Q5_K
+            | QuantFormat::Q6_K
+            | QuantFormat::Q8_0
+            | QuantFormat::Q4_0 => {
+                Ops::quantize_q8(c, act, &self.batch.qact, &self.batch.qscale, count * in_dim);
+                Ops::matmul(
+                    c,
+                    fmt,
+                    &handle,
+                    &self.batch.qact,
+                    &self.batch.qscale,
+                    out,
+                    out_dim,
+                    in_dim,
+                    count,
+                );
+            }
+            QuantFormat::F32 => {
+                for t in 0..count {
+                    Ops::copy_f32(c, act, t * in_dim, &self.mix, 0, in_dim);
+                    Ops::matvec(
+                        c,
+                        fmt,
+                        &handle,
+                        &self.mix,
+                        &self.qscale,
+                        &self.proj,
+                        out_dim,
+                        in_dim,
+                    );
+                    Ops::copy_f32(c, &self.proj, 0, out, t * out_dim, out_dim);
+                }
+            }
+            other => return Err(format!("{name}: no prefill matmul for {}", other.name)),
+        }
+        Ok(())
+    }
+
+    fn set_ids(&mut self, ids: &[u32]) {
+        let mut bytes = Vec::with_capacity(self.ctx * 4);
+        for id in ids {
+            bytes.extend_from_slice(&id.to_le_bytes());
+        }
+        bytes.resize(self.ctx * 4, 0);
+        self.ids = self.client.create_from_slice(&bytes);
+    }
+
+    /// Layer-major prefill. Projections are one matmul per tensor. The short
+    /// convolution and the attention cache still advance one token at a time,
+    /// because each step reads the state the previous step wrote.
+    fn forward_chunk(&mut self, start: usize, count: usize) -> Result<(), String> {
+        if count == 0 || count > PREFILL_CHUNK {
+            return Err(format!("prefill chunk {count} outside 1..={PREFILL_CHUNK}"));
+        }
+        let c = self.client.clone();
+        let h = self.cfg.hidden;
+        let bh = self.batch.bh.clone();
+        let bn = self.batch.bn.clone();
+        let bproj = self.batch.bproj.clone();
+        let (emb_fmt, emb_handle, emb_in, emb_out) = {
+            let emb = self
+                .weights
+                .get("token_embd.weight")
+                .ok_or("missing tensor token_embd.weight")?;
+            (emb.format, emb.handle.clone(), emb.in_dim, emb.out_dim)
+        };
+        if emb_fmt == QuantFormat::Q6_K {
+            let words = emb_fmt.row_bytes(emb_in) * emb_out / 4;
+            for t in 0..count {
+                Ops::embed_q6k(
+                    &c,
+                    &self.ids,
+                    self.ctx,
+                    start + t,
+                    &emb_handle,
+                    words,
+                    &self.hidden,
+                    h,
+                );
+                Ops::copy_f32(&c, &self.hidden, 0, &bh, t * h, h);
+            }
+        } else {
+            for t in 0..count {
+                let id = *self
+                    .tokens
+                    .get(start + t)
+                    .ok_or_else(|| format!("no token at position {}", start + t))?;
+                self.embed(id)?;
+                Ops::copy_f32(&c, &self.hidden, 0, &bh, t * h, h);
+            }
+        }
+
+        let n_layer = self.cfg.n_layer;
+        for il in 0..n_layer {
+            let kind = self.cfg.layers[il];
+            self.rms_rows(&bh, &format!("blk.{il}.attn_norm.weight"), &bn, count, h)?;
+            match kind {
+                Mixer::Conv => self.prefill_conv(il, count)?,
+                Mixer::Full | Mixer::Window => self.prefill_attn(il, start, count, kind)?,
+            }
+            if self.sandwich {
+                self.rms_rows(
+                    &bproj,
+                    &format!("blk.{il}.post_attention_norm.weight"),
+                    &bn,
+                    count,
+                    h,
+                )?;
+                Ops::copy_f32(&c, &bn, 0, &bproj, 0, count * h);
+            }
+            Ops::add_inplace(&c, &bh, &bproj, count * h);
+
+            self.rms_rows(&bh, &format!("blk.{il}.ffn_norm.weight"), &bn, count, h)?;
+            let bo = self.batch.bo.clone();
+            let bo2 = self.batch.bo2.clone();
+            let bmid = self.batch.bmid.clone();
+            self.project(&format!("blk.{il}.ffn_gate.weight"), &bn, &bo, count)?;
+            self.project(&format!("blk.{il}.ffn_up.weight"), &bn, &bo2, count)?;
+            Ops::swiglu(&c, &bo, &bo2, &bmid, count * self.cfg.ffn);
+            self.project(&format!("blk.{il}.ffn_down.weight"), &bmid, &bproj, count)?;
+            if self.sandwich {
+                self.rms_rows(
+                    &bproj,
+                    &format!("blk.{il}.post_ffw_norm.weight"),
+                    &bn,
+                    count,
+                    h,
+                )?;
+                Ops::copy_f32(&c, &bn, 0, &bproj, 0, count * h);
+            }
+            Ops::add_inplace(&c, &bh, &bproj, count * h);
+        }
+        Ops::copy_f32(&c, &bh, (count - 1) * h, &self.hidden, 0, h);
+        self.rms(&self.hidden, "output_norm.weight", &self.norm, h)?;
+        let head = self.head.clone();
+        self.linear(&head, &self.norm, &self.logits)?;
+        Ops::argmax(
+            &c,
+            &self.logits,
+            &self.argmax_vals,
+            &self.argmax_idxs,
+            &self.tok_out,
+            self.vocab,
+            self.chunks,
+        );
+        Ok(())
+    }
+
+    fn prefill_conv(&mut self, il: usize, count: usize) -> Result<(), String> {
+        let c = self.client.clone();
+        let h = self.cfg.hidden;
+        let bn = self.batch.bn.clone();
+        let bcx = self.batch.bcx.clone();
+        let bmix = self.batch.bmix.clone();
+        let bproj = self.batch.bproj.clone();
+        self.project(
+            &format!("blk.{il}.shortconv.in_proj.weight"),
+            &bn,
+            &bcx,
+            count,
+        )?;
+        let state = self
+            .conv
+            .get(&il)
+            .ok_or_else(|| format!("missing conv state for layer {il}"))?
+            .clone();
+        let conv = self
+            .f32w
+            .get(&format!("blk.{il}.shortconv.conv.weight"))
+            .ok_or_else(|| format!("missing conv kernel for layer {il}"))?
+            .clone();
+        Ops::short_conv_chunk(&c, &bcx, &state, &conv, &bmix, h, self.cfg.l_cache, count);
+        self.project(
+            &format!("blk.{il}.shortconv.out_proj.weight"),
+            &bmix,
+            &bproj,
+            count,
+        )
+    }
+
+    fn prefill_attn(
+        &mut self,
+        il: usize,
+        start: usize,
+        count: usize,
+        kind: Mixer,
+    ) -> Result<(), String> {
+        let c = self.client.clone();
+        let cfg = self.cfg.clone();
+        let bn = self.batch.bn.clone();
+        let bq = self.batch.bq.clone();
+        let bk = self.batch.bk.clone();
+        let bv = self.batch.bv.clone();
+        let bgated = self.batch.bgated.clone();
+        let blogits = self.batch.blogits.clone();
+        let bproj = self.batch.bproj.clone();
+        self.project(&format!("blk.{il}.attn_q.weight"), &bn, &bq, count)?;
+        self.project(&format!("blk.{il}.attn_k.weight"), &bn, &bk, count)?;
+        self.project(&format!("blk.{il}.attn_v.weight"), &bn, &bv, count)?;
+        self.project(&format!("blk.{il}.attn_gate.weight"), &bn, &blogits, count)?;
+
+        let qn = self
+            .f32w
+            .get(&format!("blk.{il}.attn_q_norm.weight"))
+            .ok_or_else(|| format!("missing q norm for layer {il}"))?
+            .clone();
+        let kn = self
+            .f32w
+            .get(&format!("blk.{il}.attn_k_norm.weight"))
+            .ok_or_else(|| format!("missing k norm for layer {il}"))?
+            .clone();
+        let (freq, theta) = match kind {
+            Mixer::Full => (
+                self.rope_full
+                    .as_ref()
+                    .ok_or("missing rope_freqs.weight")?
+                    .clone(),
+                cfg.rope_base,
+            ),
+            Mixer::Window => (
+                self.rope_swa
+                    .as_ref()
+                    .ok_or("missing sliding-window rope divisors")?
+                    .clone(),
+                cfg.rope_base_swa,
+            ),
+            Mixer::Conv => return Err("conv layer routed to attention".into()),
+        };
+        let (kcache, vcache) = self
+            .kv
+            .get(&il)
+            .ok_or_else(|| format!("missing kv cache for layer {il}"))?
+            .clone();
+        let scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
+        Ops::rms_rope_batch(
+            &c,
+            &bq,
+            &qn,
+            &freq,
+            count,
+            cfg.n_heads,
+            cfg.head_dim,
+            cfg.rope_dim,
+            start,
+            theta,
+            cfg.eps,
+        );
+        Ops::rms_rope_batch(
+            &c,
+            &bk,
+            &kn,
+            &freq,
+            count,
+            cfg.n_kv,
+            cfg.head_dim,
+            cfg.rope_dim,
+            start,
+            theta,
+            cfg.eps,
+        );
+        let cache_len = self.ctx * cfg.n_kv * cfg.head_dim;
+        Ops::kv_store_batch(
+            &c,
+            &bk,
+            &bv,
+            &kcache,
+            &vcache,
+            count,
+            cfg.n_kv,
+            cfg.head_dim,
+            start,
+            cache_len,
+        );
+        self.kv_ops += count as u64;
+        if kind == Mixer::Window {
+            Ops::window_attn(
+                &c,
+                &bq,
+                &kcache,
+                &vcache,
+                &bgated,
+                count,
+                cfg.n_heads,
+                cfg.n_kv,
+                cfg.head_dim,
+                start,
+                cfg.window,
+                scale,
+                cache_len,
+            );
+        } else {
+            Ops::attn_cubek_prefill(
+                &c,
+                &bq,
+                &kcache,
+                &vcache,
+                &bgated,
+                cfg.n_heads,
+                cfg.n_kv,
+                cfg.head_dim,
+                count,
+                start + count,
+                scale,
+                &mut self.attn_scratch,
+            )?;
+        }
+        Ops::head_sigmoid_batch(
+            &c,
+            &bgated,
+            &blogits,
+            &bgated,
+            count,
+            cfg.n_heads,
+            cfg.head_dim,
+        );
+        self.project(
+            &format!("blk.{il}.attn_output.weight"),
+            &bgated,
+            &bproj,
+            count,
+        )
     }
 
     fn embed(&self, id: u32) -> Result<(), String> {
@@ -749,21 +1159,26 @@ impl Inference {
         }
         self.reset_state();
         self.tokens = prompt_ids.to_vec();
+        self.set_ids(prompt_ids);
         let prompt_len = prompt_ids.len();
         let prefill_start = Instant::now();
-        for pos in 0..prompt_len {
-            self.forward(pos)?;
-            if !quiet && (pos + 1) % 32 == 0 {
-                println!("prefill {}/{prompt_len}", pos + 1);
+        let mut prefilled = 0usize;
+        let mut chunk_idx = 0usize;
+        while prefilled < prompt_len {
+            let count = PREFILL_CHUNK.min(prompt_len - prefilled);
+            let t0 = Instant::now();
+            self.forward_chunk(prefilled, count)?;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if !quiet {
+                println!(
+                    "prefill chunk={chunk_idx} tokens={count} ms={ms:.2} tok_s={:.2}",
+                    count as f64 / (ms / 1000.0)
+                );
             }
+            prefilled += count;
+            chunk_idx += 1;
         }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
-        if !quiet {
-            println!(
-                "prefill tokens={prompt_len} ms={prefill_ms:.2} tok_s={:.2}",
-                prompt_len as f64 / (prefill_ms / 1000.0)
-            );
-        }
         let mut vram_peak_mb = crate::arch::qwen35::vram_used_mb();
         let mut generated = Vec::with_capacity(max_tokens);
         let mut last = self.read_tok();

@@ -1983,6 +1983,92 @@ impl Ops {
         crate::lfm3::launch_short_conv(client, bcx, state, conv, out, channels, kk);
     }
 
+    /// Gated short convolution for a whole chunk. See [`crate::lfm3::short_conv_chunk`].
+    pub fn short_conv_chunk(
+        client: &Client,
+        bcx: &Handle,
+        state: &Handle,
+        conv: &Handle,
+        out: &Handle,
+        channels: usize,
+        kk: usize,
+        count: usize,
+    ) {
+        crate::lfm3::launch_short_conv_chunk(client, bcx, state, conv, out, channels, kk, count);
+    }
+
+    /// In-place RMS and interleaved RoPE over a token-major chunk.
+    pub fn rms_rope_batch(
+        client: &Client,
+        x: &Handle,
+        w: &Handle,
+        freq: &Handle,
+        count: usize,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        start: usize,
+        theta: f32,
+        eps: f32,
+    ) {
+        crate::lfm3::launch_rms_rope_batch(
+            client, x, w, freq, count, n_heads, head_dim, rope_dim, start, theta, eps,
+        );
+    }
+
+    /// Store one chunk of K and V at `start`.
+    pub fn kv_store_batch(
+        client: &Client,
+        k: &Handle,
+        v: &Handle,
+        kcache: &Handle,
+        vcache: &Handle,
+        count: usize,
+        n_kv: usize,
+        head_dim: usize,
+        start: usize,
+        cache_len: usize,
+    ) {
+        crate::lfm3::launch_kv_store_batch(
+            client, k, v, kcache, vcache, count, n_kv, head_dim, start, cache_len,
+        );
+    }
+
+    /// Per-head sigmoid over a token-major chunk. `attn` and `out` may alias.
+    pub fn head_sigmoid_batch(
+        client: &Client,
+        attn: &Handle,
+        logit: &Handle,
+        out: &Handle,
+        count: usize,
+        n_heads: usize,
+        head_dim: usize,
+    ) {
+        crate::lfm3::launch_head_gate_batch(client, attn, logit, out, count, n_heads, head_dim);
+    }
+
+    /// Sliding-window attention for a chunk. `head_dim` must be at most 128.
+    pub fn window_attn(
+        client: &Client,
+        q: &Handle,
+        kcache: &Handle,
+        vcache: &Handle,
+        out: &Handle,
+        count: usize,
+        n_heads: usize,
+        n_kv: usize,
+        head_dim: usize,
+        start: usize,
+        window: usize,
+        scale: f32,
+        cache_len: usize,
+    ) {
+        crate::lfm3::launch_window_attn(
+            client, q, kcache, vcache, out, count, n_heads, n_kv, head_dim, start, window, scale,
+            cache_len,
+        );
+    }
+
     /// Interleaved RoPE with a per-pair divisor. See [`crate::lfm3`].
     pub fn rope_norm(
         client: &Client,
