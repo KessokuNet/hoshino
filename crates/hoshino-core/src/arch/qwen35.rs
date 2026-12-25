@@ -1260,8 +1260,15 @@ impl Inference {
             N_HEADS,
             HEAD_DIM,
         );
-        self.quantize_act(&self.attn_gated, N_HEADS * HEAD_DIM);
-        self.matvec(&format!("blk.{il}.attn_output.weight"), &self.proj_out)
+        // Same fold the chunk applies: this projection is on the Hadamard
+        // list, and skipping it is what made layer 3 disagree with prefill.
+        let out_name = format!("blk.{il}.attn_output.weight");
+        let attn_dim = N_HEADS * HEAD_DIM;
+        if self.wants_fold(&out_name) {
+            self.fold_rows(&self.attn_gated, 1, attn_dim)?;
+        }
+        self.quantize_act(&self.attn_gated, attn_dim);
+        self.matvec(&out_name, &self.proj_out)
     }
 
     fn embed_at(&self, c: &Client, idx: usize) -> Result<(), String> {
