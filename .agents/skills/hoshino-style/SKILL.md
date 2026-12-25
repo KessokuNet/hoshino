@@ -20,7 +20,7 @@ change to the split, not a shortcut. The current boundaries:
 | `hoshino-hub` | the model store: resolving a model spec and downloading through the HF Hub client and its cache/env contract. |
 | `hoshino-text` | turning text into token ids (the BPE tokenizer built from GGUF vocab metadata). |
 | `hoshino-chat` | turning messages into prompt text (GGUF chat templates via minijinja). |
-| `hoshino-num` | number types and quantized block formats, host oracle + `#[cube]` word types. |
+| `hoshino-num` | number types, quantized block formats (per-format modules), the `QuantFormat` descriptor, host oracle + `#[cube]` word types. |
 | `hoshino-kernels` | the `#[cube]` kernels and their launch wrappers. |
 | `hoshino-core` | the model architectures, forward pass, buffer discipline. |
 | `hoshino-cli` | the binary: `run`, `serve`, HTTP API. |
@@ -34,6 +34,7 @@ knows what a tensor is.
 - Workspace crates live under `crates/hoshino-*`. Model architectures are
   modules inside `hoshino-core` (`crates/hoshino-core/src/arch/qwen35.rs`,
   `gemma4.rs`), not separate crates.
+- A tensor's format is a `hoshino_num::QuantFormat` value, not a bare `ggml_type` number: it carries the block geometry (`block_elems`, `block_bytes`, `row_bytes`, `row_words`, `row_vectors`) so kernels and launch code never re-derive sizes from magic constants. Add a format by adding a `QuantFormat` constant and its block module.
 - One module per concept: a quantized block format is
   `crates/hoshino-num/src/blocks/<format>.rs` holding its layout constants,
   the plain-Rust `dequant_*` oracle and the `#[derive(CubeType)]` device word

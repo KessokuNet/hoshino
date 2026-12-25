@@ -1,0 +1,125 @@
+//! One descriptor per GGML weight format.
+//!
+//! Kernels used to take a bare `ggml_type` number and re-derive the block size,
+//! the words per block and the bytes per row from local constants (and callers
+//! re-derived them a second time for launch lengths). [`QuantFormat`] names all
+//! of that once: a tensor carries its format, and everything downstream asks it
+//! instead of matching on magic numbers.
+//!
+//! The same idea as CubeK's `QuantScheme`, except the axis is GGML's own block
+//! layouts (super-block scales/mins, 144/176/210-byte blocks) rather than the
+//! tile-quant schemes that library implements.
+
+use crate::blocks::{
+    Q4_0_BLOCK_BYTES, Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK4_0,
+    QK8_0, QK_K, ggml,
+};
+
+/// A packed weight format: `ggml_type` id, name, and its block geometry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuantFormat {
+    /// `ggml_type` id as stored in the GGUF tensor table.
+    pub kind: u32,
+    /// Name GGUF and `ggml_type_name` use (`Q4_K`).
+    pub name: &'static str,
+    /// Elements per block; 1 for the scalar formats.
+    pub block_elems: usize,
+    /// Packed bytes per block; bytes per element for the scalar formats.
+    pub block_bytes: usize,
+}
+
+impl QuantFormat {
+    pub const F32: Self = Self::new(ggml::F32, "F32", 1, 4);
+    pub const F16: Self = Self::new(ggml::F16, "F16", 1, 2);
+    pub const BF16: Self = Self::new(ggml::BF16, "BF16", 1, 2);
+    pub const Q4_0: Self = Self::new(ggml::Q4_0, "Q4_0", QK4_0, Q4_0_BLOCK_BYTES);
+    pub const Q8_0: Self = Self::new(ggml::Q8_0, "Q8_0", QK8_0, Q8_0_BLOCK_BYTES);
+    pub const Q4_K: Self = Self::new(ggml::Q4_K, "Q4_K", QK_K, Q4_K_BLOCK_BYTES);
+    pub const Q5_K: Self = Self::new(ggml::Q5_K, "Q5_K", QK_K, Q5_K_BLOCK_BYTES);
+    pub const Q6_K: Self = Self::new(ggml::Q6_K, "Q6_K", QK_K, Q6_K_BLOCK_BYTES);
+
+    pub const fn new(kind: u32, name: &'static str, block_elems: usize, block_bytes: usize) -> Self {
+        Self {
+            kind,
+            name,
+            block_elems,
+            block_bytes,
+        }
+    }
+
+    /// The format for a `ggml_type` id understood by the kernels.
+    pub const fn from_kind(kind: u32) -> Option<Self> {
+        match kind {
+            ggml::F32 => Some(Self::F32),
+            ggml::F16 => Some(Self::F16),
+            ggml::BF16 => Some(Self::BF16),
+            ggml::Q4_0 => Some(Self::Q4_0),
+            ggml::Q8_0 => Some(Self::Q8_0),
+            ggml::Q4_K => Some(Self::Q4_K),
+            ggml::Q5_K => Some(Self::Q5_K),
+            ggml::Q6_K => Some(Self::Q6_K),
+            _ => None,
+        }
+    }
+
+    /// Whether the format packs several elements into a block.
+    pub const fn is_block(&self) -> bool {
+        self.block_elems > 1
+    }
+
+    /// Blocks (or elements, for scalar formats) in one output row.
+    pub const fn blocks_per_row(&self, in_dim: usize) -> usize {
+        in_dim / self.block_elems
+    }
+
+    /// Packed bytes in one output row.
+    pub const fn row_bytes(&self, in_dim: usize) -> usize {
+        self.blocks_per_row(in_dim) * self.block_bytes
+    }
+
+    /// 32-bit words in one output row: the kernels read weights a word at a time.
+    pub const fn row_words(&self, in_dim: usize) -> usize {
+        self.row_bytes(in_dim).div_ceil(4)
+    }
+
+    /// 16-byte vectors in one output row, for formats whose blocks are aligned.
+    pub const fn row_vectors(&self, in_dim: usize) -> usize {
+        self.row_bytes(in_dim) / 16
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn geometry_matches_the_block_layouts() {
+        assert_eq!(QuantFormat::Q4_K.row_bytes(2560), 10 * 144);
+        assert_eq!(QuantFormat::Q5_K.row_bytes(2560), 10 * 176);
+        assert_eq!(QuantFormat::Q6_K.row_bytes(2560), 10 * 210);
+        assert_eq!(QuantFormat::Q4_K.row_words(2560), 360);
+        assert_eq!(QuantFormat::Q6_K.row_words(2560), 525);
+        assert_eq!(QuantFormat::Q4_K.row_vectors(2560), 90);
+        assert_eq!(QuantFormat::Q6_K.row_vectors(2560), 131); // 2100 B floors to 131
+        assert_eq!(QuantFormat::F32.row_bytes(2560), 10_240);
+        assert!(!QuantFormat::F16.is_block());
+        assert!(QuantFormat::Q8_0.is_block());
+    }
+
+    #[test]
+    fn kinds_round_trip() {
+        for fmt in [
+            QuantFormat::F32,
+            QuantFormat::F16,
+            QuantFormat::BF16,
+            QuantFormat::Q4_0,
+            QuantFormat::Q8_0,
+            QuantFormat::Q4_K,
+            QuantFormat::Q5_K,
+            QuantFormat::Q6_K,
+        ] {
+            assert_eq!(QuantFormat::from_kind(fmt.kind), Some(fmt));
+        }
+        assert_eq!(QuantFormat::from_kind(99), None);
+    }
+}

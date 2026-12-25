@@ -2681,6 +2681,7 @@ dependencies = [
  "cubecl-runtime",
  "hoshino-gguf",
  "hoshino-kernels",
+ "hoshino-num",
  "hoshino-text",
  "memmap2",
  "serde_json",

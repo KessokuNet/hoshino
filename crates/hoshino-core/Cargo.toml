@@ -8,6 +8,7 @@ cubecl = { workspace = true }
 cubecl-runtime = { workspace = true }
 hoshino-gguf = { path = "../hoshino-gguf" }
 hoshino-text = { path = "../hoshino-text" }
+hoshino-num = { path = "../hoshino-num" }
 hoshino-kernels = { path = "../hoshino-kernels" }
 memmap2 = { workspace = true }
 serde_json = { workspace = true }

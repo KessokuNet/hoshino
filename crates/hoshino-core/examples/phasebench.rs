@@ -3,6 +3,7 @@
 //! multiplied by its per-token call count.
 //! `cargo run --release -p hoshino-core --example phasebench -- <ctx>`.
 use hoshino_kernels::{ops::Ops, probe_client};
+use hoshino_num::QuantFormat;
 use std::time::Instant;
 
 const HIDDEN: usize = 2560;
@@ -80,14 +81,8 @@ fn main() {
 
     // ---- weight matvecs (dummy buffers of the real kind and shape) ----
     let mut mv = |kind: u32, out_dim: usize, in_dim: usize, n: usize| -> f64 {
-        let (elems, block) = match kind {
-            8 => (32usize, 34usize),
-            12 => (256, 144),
-            13 => (256, 176),
-            14 => (256, 210),
-            _ => (1, 4),
-        };
-        let bytes = out_dim * (in_dim / elems) * block;
+        let fmt = QuantFormat::from_kind(kind).expect("known format");
+        let bytes = out_dim * fmt.row_bytes(in_dim);
         let mut w = vec![0u8; bytes + 4];
         // Non-zero header so no denormal shortcuts: repeat a small pattern.
         for i in (0..w.len()).step_by(7) {
@@ -97,11 +92,11 @@ fn main() {
         let y = f(in_dim);
         let ys = f(in_dim / 32);
         let out = f(out_dim);
-        Ops::matvec(&c, kind, &wh, &y, &ys, &out, out_dim, in_dim);
+        Ops::matvec(&c, fmt, &wh, &y, &ys, &out, out_dim, in_dim);
         let _ = c.read_one(out.clone());
         let t0 = Instant::now();
         for _ in 0..n {
-            Ops::matvec(&c, kind, &wh, &y, &ys, &out, out_dim, in_dim);
+            Ops::matvec(&c, fmt, &wh, &y, &ys, &out, out_dim, in_dim);
         }
         let _ = c.read_one(out.clone());
         t0.elapsed().as_secs_f64() * 1000.0 / n as f64

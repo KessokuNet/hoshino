@@ -1,6 +1,7 @@
 use hoshino_gguf::loader::{GgufFile, metadata_u64};
 use crate::ModelArch;
 use hoshino_kernels::ops::Ops;
+use hoshino_num::QuantFormat;
 use hoshino_kernels::quant;
 use cubecl::prelude::*;
 use cubecl_runtime::client::Client;
@@ -38,7 +39,7 @@ pub fn test_client() -> Client {
 #[derive(Clone)]
 pub struct Weight {
     pub handle: Handle,
-    pub kind: u32,
+    pub format: QuantFormat,
     pub in_dim: usize,
     pub out_dim: usize,
     pub bytes: usize,
@@ -214,7 +215,8 @@ impl Inference {
                 t.name.clone(),
                 Weight {
                     handle,
-                    kind: t.kind,
+                    format: QuantFormat::from_kind(t.kind)
+                        .ok_or_else(|| format!("tensor {} has unsupported kind {}", t.name, t.kind))?,
                     in_dim,
                     out_dim,
                     bytes: t.size as usize,
@@ -315,7 +317,7 @@ impl Inference {
         let w = self.weight(name)?;
         Ops::matvec(
             &self.client,
-            w.kind,
+            w.format,
             &w.handle,
             &self.qact,
             &self.qact_scale,
@@ -435,7 +437,7 @@ impl Inference {
         let head = self.weight("token_embd.weight")?;
         Ops::matvec(
             c,
-            head.kind,
+            head.format,
             &head.handle,
             &self.qact,
             &self.qact_scale,

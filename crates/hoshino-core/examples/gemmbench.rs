@@ -3,6 +3,7 @@
 //! per weight tensor, and the decode-relevant matrices first.
 use hoshino_gguf::loader;
 use hoshino_kernels::{ops::Ops, probe_client};
+use hoshino_num::QuantFormat;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -40,21 +41,22 @@ fn main() {
         // Warm the card out of its idle DPM state before timing anything:
         // the first kernels of a run pay for the clock ramp.
         let warm = if name == "token_embd.weight" { 20 } else { 300 };
+        let fmt = QuantFormat::from_kind(t.kind).unwrap();
         for _ in 0..warm {
-            Ops::matvec(&c, t.kind, &w, &yh, &ysh, &oh, out_dim, in_dim);
+            Ops::matvec(&c, fmt, &w, &yh, &ysh, &oh, out_dim, in_dim);
         }
         c.read_one(oh.clone()).expect("matvec read");
         let n = if name == "token_embd.weight" { 5 } else { 40 };
         let t0 = Instant::now();
         for _ in 0..n {
-            Ops::matvec(&c, t.kind, &w, &yh, &ysh, &oh, out_dim, in_dim);
+            Ops::matvec(&c, fmt, &w, &yh, &ysh, &oh, out_dim, in_dim);
         }
         c.read_one(oh.clone()).expect("matvec read");
         let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
         let gb = bytes.len() as f64 / 1e9;
         println!(
-            "{name} kind={} out={} in={} {:.2}ms/launch eff_bw={:.1}GB/s",
-            t.kind,
+            "{name} {} out={} in={} {:.2}ms/launch eff_bw={:.1}GB/s",
+            fmt.name,
             out_dim,
             in_dim,
             ms,

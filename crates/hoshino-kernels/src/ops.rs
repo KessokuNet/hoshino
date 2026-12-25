@@ -7,7 +7,8 @@ use cubecl_runtime::runtime::Runtime as _;
 use cubecl_runtime::server::Handle;
 
 use hoshino_num::{
-    load_q4_0_word, load_q4k_chunk, load_q5k_chunk, load_q6k_word, load_q8_0_word,
+    QuantFormat, load_q4_0_word, load_q4k_chunk, load_q5k_chunk, load_q6k_word,
+    load_q8_0_word,
 };
 
 /// Rows a single matvec workgroup computes: one 64-lane plane per row, four
@@ -729,7 +730,7 @@ fn arg(handle: &Handle, len: usize) -> BufferArg {
 
 fn launch_matvec(
     client: &Client,
-    kind: u32,
+    fmt: QuantFormat,
     w: &Handle,
     y: &Handle,
     ys: &Handle,
@@ -746,12 +747,11 @@ fn launch_matvec(
     let dim = CubeDim::new_1d(64 * ROWS_PER_GROUP as u32);
     // Weight buffers are padded one word past the tensor end (see the
     // `hoshino_num` word loaders), so the length is the byte length rounded up.
-    let words = |nb_elems: usize, block: usize| -> usize {
-        (out_dim * (in_dim / nb_elems) * block).div_ceil(4)
-    };
+    let words = out_dim * fmt.row_words(in_dim);
+    let vectors = out_dim * fmt.row_vectors(in_dim);
     unsafe {
-        match kind {
-            0 => matvec_f32::launch(
+        match fmt {
+            QuantFormat::F32 => matvec_f32::launch(
                 client,
                 count,
                 dim,
@@ -761,62 +761,62 @@ fn launch_matvec(
                 out_dim,
                 in_dim,
             ),
-            2 => matvec_q4_0::launch(
+            QuantFormat::Q4_0 => matvec_q4_0::launch(
                 client,
                 count,
                 dim,
-                arg(w, words(32, 18)),
+                arg(w, words),
                 arg(y, in_dim / 4),
                 arg(ys, in_dim / 32),
                 arg(out, out_dim),
                 out_dim,
                 in_dim,
             ),
-            8 => matvec_q8_0::launch(
+            QuantFormat::Q8_0 => matvec_q8_0::launch(
                 client,
                 count,
                 dim,
-                arg(w, words(32, 34)),
+                arg(w, words),
                 arg(y, in_dim / 4),
                 arg(ys, in_dim / 32),
                 arg(out, out_dim),
                 out_dim,
                 in_dim,
             ),
-            12 => matvec_q4k::launch(
+            QuantFormat::Q4_K => matvec_q4k::launch(
                 client,
                 count,
                 dim,
-                arg(w, words(256, 144) / 4),
+                arg(w, vectors),
                 arg(y, in_dim / 4),
                 arg(ys, in_dim / 32),
                 arg(out, out_dim),
                 out_dim,
                 in_dim,
             ),
-            13 => matvec_q5k::launch(
+            QuantFormat::Q5_K => matvec_q5k::launch(
                 client,
                 count,
                 dim,
-                arg(w, words(256, 176) / 4),
+                arg(w, vectors),
                 arg(y, in_dim / 4),
                 arg(ys, in_dim / 32),
                 arg(out, out_dim),
                 out_dim,
                 in_dim,
             ),
-            14 => matvec_q6k::launch(
+            QuantFormat::Q6_K => matvec_q6k::launch(
                 client,
                 count,
                 dim,
-                arg(w, words(256, 210)),
+                arg(w, words),
                 arg(y, in_dim / 4),
                 arg(ys, in_dim / 32),
                 arg(out, out_dim),
                 out_dim,
                 in_dim,
             ),
-            other => panic!("unsupported weight kind {other}"),
+            other => panic!("unsupported weight format {}", other.name),
         }
     }
 }
@@ -826,11 +826,11 @@ pub struct Ops;
 impl Ops {
     /// Quantized matvec: `out[r] = dot(dequant(w row r), y)`, where `y` is the
     /// Q8-quantized activation vector and `ys` its per-32-element block
-    /// scales (`Ops::quantize_q8`). Kind 0 is unquantized F32 weights and
-    /// takes the F32 activation vector in `y`.
+    /// scales (`Ops::quantize_q8`). `QuantFormat::F32` takes the unquantized
+    /// activation vector in `y` instead.
     pub fn matvec(
         client: &Client,
-        kind: u32,
+        fmt: QuantFormat,
         w: &Handle,
         y: &Handle,
         ys: &Handle,
@@ -838,7 +838,7 @@ impl Ops {
         out_dim: usize,
         in_dim: usize,
     ) {
-        launch_matvec(client, kind, w, y, ys, out, out_dim, in_dim);
+        launch_matvec(client, fmt, w, y, ys, out, out_dim, in_dim);
     }
 
     /// Q8-quantize `n` activation values (a multiple of 32) into `y` (int8 in

@@ -78,7 +78,7 @@ mod tests {
         let ys = client.empty(8 * 4);
         let out = client.empty(2 * 4);
         crate::ops::Ops::quantize_q8(&client, &xh, &y, &ys, 256);
-        crate::ops::Ops::matvec(&client, 12, &w, &y, &ys, &out, 2, 256);
+        crate::ops::Ops::matvec(&client, hoshino_num::QuantFormat::Q4_K, &w, &y, &ys, &out, 2, 256);
         let got: Vec<u8> = client.read_one(out).expect("read out").to_vec();
         let got: Vec<f32> = got.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
         assert_eq!(got.len(), 2, "cube Vulkan matvec produced {} values", got.len());

@@ -19,6 +19,7 @@
 
 pub mod blocks;
 pub mod cube;
+pub mod format;
 pub mod floats;
 
 pub use blocks::{
@@ -33,6 +34,7 @@ pub use blocks::{
     Q4KChunk, Q5KChunk,
 };
 pub use cube::*;
+pub use format::QuantFormat;
 pub use floats::{
     BF16, F16, F8E4M3, F8E5M2, bf16_at, bf16_to_f32, f16_at, f16_to_f32, f32_at, f32_to_bf16,
     f32_to_f16, f32_to_f8e4m3, f32_to_f8e5m2, f8e4m3_to_f32, f8e5m2_to_f32,
