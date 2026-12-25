@@ -1,6 +1,7 @@
 use super::hadamard::Hadamard;
 use crate::ModelArch;
 use cubecl::prelude::*;
+use cubecl_common::bytes::Bytes;
 use cubecl_runtime::client::Client;
 use cubecl_runtime::runtime::Runtime as _;
 use cubecl_runtime::server::Handle;
@@ -203,6 +204,7 @@ pub struct Inference {
     n_vocab: usize,
     output_name: String,
     hadamard: Option<Hadamard>,
+    prefix: Option<crate::prefix::Cache>,
 }
 
 fn alloc_f32(client: &Client, n: usize) -> Handle {
@@ -333,6 +335,11 @@ impl Inference {
         let n_vocab = weights.get(output_name).map(|w| w.out_dim).unwrap_or(VOCAB);
         let hadamard =
             Hadamard::from_gguf(gguf, &client, N_LAYER, (VALUE_DIM, N_V_HEADS, N_K_HEADS))?;
+        let hadamard_v = metadata_u64(&gguf.metadata, "prism.hadamard.version").unwrap_or(0);
+        let arch = format!(
+            "qwen35 embd={n_embd} ff={n_ff} vocab={n_vocab} layers={N_LAYER} heads={N_HEADS} kv={N_KV} hd={HEAD_DIM} kh={N_K_HEADS} vh={N_V_HEADS} gdn={GDN_DIM} conv={CONV_CHANNELS} full={FULL_ATTN_INTERVAL} hadamard={hadamard_v}"
+        );
+        let prefix = crate::prefix::Cache::from_env(path, gguf, &arch);
         let inf = Self {
             client: client.clone(),
             ctx,
@@ -401,6 +408,7 @@ impl Inference {
             n_vocab,
             output_name: output_name.to_string(),
             hadamard,
+            prefix,
         };
         Ok(inf)
     }
@@ -517,6 +525,138 @@ impl Inference {
         }
         self.kv_ops = 0;
         self.sampler_calls = 0;
+    }
+
+    /// Longest grid hit, written over the zeros from [`Self::reset_state`].
+    /// A bad snapshot is dropped and the zeros stand, so prefill starts cold.
+    fn restore_prefix(&mut self, ids: &[u32]) -> usize {
+        let Some(cache) = self.prefix.as_mut() else {
+            return 0;
+        };
+        let Some((n, snap)) = cache.longest(ids) else {
+            return 0;
+        };
+        if let Err(e) = self.write_snapshot(&snap) {
+            tracing::warn!(error = %e, "prefix restore failed");
+            self.reset_state();
+            return 0;
+        }
+        tracing::info!(tokens = n, "prefix cache hit");
+        n
+    }
+
+    fn store_prefix(&mut self, ids: &[u32], n_tokens: usize) {
+        if self.prefix.is_none() {
+            return;
+        }
+        let capture = match self.capture_prefix(n_tokens) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "prefix capture failed");
+                return;
+            }
+        };
+        if let Some(cache) = self.prefix.as_mut() {
+            cache.store_capture(ids, &capture);
+        }
+    }
+
+    fn capture_prefix(&self, n_tokens: usize) -> Result<crate::prefix::Capture, String> {
+        let k_elems = n_tokens * N_KV * HEAD_DIM;
+        let mut kv_layers: Vec<usize> = self.kv_cache.keys().copied().collect();
+        kv_layers.sort();
+        let mut kv_k = Vec::with_capacity(kv_layers.len());
+        let mut kv_v = Vec::with_capacity(kv_layers.len());
+        for il in kv_layers {
+            let (k, v) = &self.kv_cache[&il];
+            kv_k.push((il, self.read_f32(k, k_elems)?));
+            kv_v.push((il, self.read_f32(v, k_elems)?));
+        }
+        let mut linear: Vec<usize> = self.gdn_state.keys().copied().collect();
+        linear.sort();
+        let gdn_n = N_V_HEADS * GDN_DIM * GDN_DIM;
+        let conv_n = 4 * CONV_CHANNELS;
+        let mut gdn = Vec::with_capacity(linear.len());
+        let mut conv = Vec::with_capacity(linear.len());
+        for il in linear {
+            gdn.push((il, self.read_f32(&self.gdn_state[&il], gdn_n)?));
+            conv.push((il, self.read_f32(&self.conv_ring[&il], conv_n)?));
+        }
+        Ok(crate::prefix::Capture {
+            n_tokens,
+            kv_k,
+            kv_v,
+            gdn,
+            conv,
+            token: self.read_tok(),
+        })
+    }
+
+    fn write_snapshot(&mut self, snap: &crate::prefix::Snapshot) -> Result<(), String> {
+        // `reset_state` only queued the clears. Finish them before the copy, or
+        // a clear can land on top of the restored prefix.
+        let _ = self.client.read_one(self.tok_out.clone());
+        let expect = snap.n_tokens as usize * N_KV * HEAD_DIM;
+        let mut kv_layers: Vec<usize> = self.kv_cache.keys().copied().collect();
+        kv_layers.sort();
+        for il in kv_layers {
+            let k = snap.kv_k(il)?;
+            let v = snap.kv_v(il)?;
+            if k.len() != expect || v.len() != expect {
+                return Err(format!("kv layer {il} length"));
+            }
+            let (kh, vh) = {
+                let (k, v) = &self.kv_cache[&il];
+                (k.clone(), v.clone())
+            };
+            self.write_f32(&kh, &k);
+            self.write_f32(&vh, &v);
+        }
+        let gdn_n = N_V_HEADS * GDN_DIM * GDN_DIM;
+        let conv_n = 4 * CONV_CHANNELS;
+        let mut linear: Vec<usize> = self.gdn_state.keys().copied().collect();
+        linear.sort();
+        for il in linear {
+            let state = snap.gdn(il)?;
+            let ring = snap.conv(il)?;
+            if state.len() != gdn_n || ring.len() != conv_n {
+                return Err(format!("gdn layer {il} length"));
+            }
+            let (sh, rh) = (self.gdn_state[&il].clone(), self.conv_ring[&il].clone());
+            self.write_f32(&sh, &state);
+            self.write_f32(&rh, &ring);
+        }
+        let tok = snap.token()?.to_le_bytes();
+        self.client
+            .write(&self.tok_out, Bytes::from_elems(tok.to_vec()));
+        Ok(())
+    }
+
+    fn read_f32(&self, handle: &Handle, n: usize) -> Result<Vec<f32>, String> {
+        let bytes: Vec<u8> = self
+            .client
+            .read_one(handle.clone())
+            .map(|b| b.to_vec())
+            .unwrap_or_default();
+        let need = n * 4;
+        if bytes.len() < need {
+            return Err(format!(
+                "device buffer has {} bytes, need {need}",
+                bytes.len()
+            ));
+        }
+        Ok(bytes[..need]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
+    fn write_f32(&self, handle: &Handle, vals: &[f32]) {
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        for v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.client.write(handle, Bytes::from_elems(bytes));
     }
 
     pub fn set_ids(&mut self, ids: &[u32]) {
@@ -1334,10 +1474,11 @@ impl Inference {
         }
         self.reset_state();
         self.set_ids(prompt_ids);
+        let resume = self.restore_prefix(prompt_ids);
 
         let prefill_start = Instant::now();
         let prompt_len = prompt_ids.len();
-        let mut prefilled = 0usize;
+        let mut prefilled = resume;
         let chunk = PREFILL_CHUNK;
         let mut chunk_idx = 0usize;
         while prefilled < prompt_len {
@@ -1361,6 +1502,12 @@ impl Inference {
             }
             prefilled += count;
             chunk_idx += 1;
+            // The device state is consistent at a chunk end. A grid boundary
+            // there is the next request's resume point, including a prompt
+            // that ends on the grid.
+            if prefilled.is_multiple_of(crate::prefix::GRID) {
+                self.store_prefix(prompt_ids, prefilled);
+            }
         }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
         let mut vram_peak_mb = vram_used_mb();
@@ -1448,6 +1595,7 @@ impl Inference {
             decode_tok_s,
             kv_ops: self.kv_ops,
             sampler_calls: self.sampler_calls,
+            prefix_cached: resume,
             vram_peak_mb,
             stop_reason: stop,
         })

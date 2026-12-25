@@ -13,3 +13,5 @@ hoshino-kernels = { path = "../hoshino-kernels" }
 memmap2 = { workspace = true }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+blake3 = { workspace = true }
+cubecl-common = { workspace = true }

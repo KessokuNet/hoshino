@@ -1280,6 +1280,7 @@ impl Inference {
             decode_tok_s,
             kv_ops: self.kv_ops,
             sampler_calls: 0,
+            prefix_cached: 0,
             vram_peak_mb,
             stop_reason: stop,
         })

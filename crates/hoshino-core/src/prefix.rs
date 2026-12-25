@@ -1,0 +1,684 @@
+//! Prefix cache for hybrid decode: full-attention KV plus the recurrent state
+//! a KV-only snapshot cannot rebuild.
+//!
+//! A hit is a 256-token grid boundary. The key is blake3 over the model stamp
+//! (file name, length, tensor table, arch dims) and the exact token-id prefix,
+//! so a chat template is part of the key when the caller already rendered it.
+//! The value is every layer's KV up to that boundary, every linear layer's
+//! DeltaNet state and conv ring, and the greedy token the boundary predicted.
+//! Recurrent bytes stay f32. Quantizing them drifts the next step off the cold
+//! trajectory. KV may be f32 or PQ2_0M.
+//!
+//! f32 restore writes the captured device bytes back. PQ2_0M restore is the
+//! codec round-trip: lossy, and not a promise of the same greedy tokens.
+//! `HOSHINO_PREFIX_KV=f32` selects the exact payload. The default is `pq2_0m`.
+//!
+//! Set `HOSHINO_PREFIX_CACHE` to a directory to turn the cache on. The store
+//! creates it mode 0700 and writes files mode 0600, via a temp name and rename.
+//! Unset, qwen35 prefills from scratch. Other architectures do not read it.
+
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use hoshino_gguf::loader::GgufFile;
+use hoshino_num::{dequant_pq2_0m_row, ggml, quantize_pq2_0m};
+
+/// Tokens between snapshots. Also the prefill chunk: the device state is only
+/// observable at a chunk boundary, so a finer grid could not be saved.
+pub const GRID: usize = 256;
+const MAGIC: &[u8; 4] = b"HPFX";
+const VERSION: u32 = 1;
+const SECTION_CAP: u64 = 1 << 30;
+
+const KIND_KV_K: u32 = 1;
+const KIND_KV_V: u32 = 2;
+const KIND_GDN: u32 = 3;
+const KIND_CONV: u32 = 4;
+const KIND_TOKEN: u32 = 5;
+
+/// How full-attention KV is stored. Recurrent sections ignore this and stay f32.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvDtype {
+    F32 = 0,
+    Pq2_0m = 1,
+}
+
+impl KvDtype {
+    fn from_u32(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(Self::F32),
+            1 => Some(Self::Pq2_0m),
+            _ => None,
+        }
+    }
+
+    fn ggml(self) -> u32 {
+        match self {
+            Self::F32 => ggml::F32,
+            Self::Pq2_0m => ggml::PQ2_0M,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Section {
+    kind: u32,
+    layer: u32,
+    dtype: u32,
+    bytes: Vec<u8>,
+}
+
+/// One grid boundary, ready to write back onto the device.
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub n_tokens: u32,
+    pub kv_dtype: KvDtype,
+    sections: Vec<Section>,
+}
+
+impl Snapshot {
+    pub fn kv_k(&self, layer: usize) -> Result<Vec<f32>, String> {
+        self.f32_section(KIND_KV_K, layer)
+    }
+
+    pub fn kv_v(&self, layer: usize) -> Result<Vec<f32>, String> {
+        self.f32_section(KIND_KV_V, layer)
+    }
+
+    pub fn gdn(&self, layer: usize) -> Result<Vec<f32>, String> {
+        self.f32_section(KIND_GDN, layer)
+    }
+
+    pub fn conv(&self, layer: usize) -> Result<Vec<f32>, String> {
+        self.f32_section(KIND_CONV, layer)
+    }
+
+    pub fn token(&self) -> Result<u32, String> {
+        let s = self
+            .sections
+            .iter()
+            .find(|s| s.kind == KIND_TOKEN)
+            .ok_or("prefix snapshot has no token")?;
+        if s.bytes.len() != 4 {
+            return Err(format!("prefix token is {} bytes", s.bytes.len()));
+        }
+        Ok(u32::from_le_bytes(s.bytes[..4].try_into().unwrap()))
+    }
+
+    fn f32_section(&self, kind: u32, layer: usize) -> Result<Vec<f32>, String> {
+        let s = self
+            .sections
+            .iter()
+            .find(|s| s.kind == kind && s.layer == layer as u32)
+            .ok_or_else(|| format!("prefix snapshot missing kind {kind} layer {layer}"))?;
+        match s.dtype {
+            ggml::F32 => Ok(f32_from_bytes(&s.bytes)),
+            ggml::PQ2_0M => dequant_pq2_0m_row(&s.bytes, packed_elems(s.bytes.len())?),
+            other => Err(format!("prefix section dtype {other} is not f32 or pq2_0m")),
+        }
+    }
+}
+
+fn packed_elems(nbytes: usize) -> Result<usize, String> {
+    if nbytes % 36 != 0 {
+        return Err(format!(
+            "pq2_0m section is {nbytes} bytes, not a multiple of 36"
+        ));
+    }
+    Ok(nbytes / 36 * 128)
+}
+
+/// Host floats the device just held. KV is encoded with `kv`; GDN, the conv
+/// ring and the greedy token stay f32 / raw.
+pub struct Capture {
+    pub n_tokens: usize,
+    pub kv_k: Vec<(usize, Vec<f32>)>,
+    pub kv_v: Vec<(usize, Vec<f32>)>,
+    pub gdn: Vec<(usize, Vec<f32>)>,
+    pub conv: Vec<(usize, Vec<f32>)>,
+    pub token: u32,
+}
+
+impl Capture {
+    pub fn snapshot(&self, kv: KvDtype) -> Result<Snapshot, String> {
+        let mut sections = Vec::new();
+        for (layer, vals) in &self.kv_k {
+            sections.push(pack_kv(KIND_KV_K, *layer, vals, kv)?);
+        }
+        for (layer, vals) in &self.kv_v {
+            sections.push(pack_kv(KIND_KV_V, *layer, vals, kv)?);
+        }
+        for (layer, vals) in &self.gdn {
+            sections.push(pack_f32(KIND_GDN, *layer, vals));
+        }
+        for (layer, vals) in &self.conv {
+            sections.push(pack_f32(KIND_CONV, *layer, vals));
+        }
+        sections.push(Section {
+            kind: KIND_TOKEN,
+            layer: 0,
+            dtype: ggml::F32,
+            bytes: self.token.to_le_bytes().to_vec(),
+        });
+        sections.sort_by_key(|s| (s.kind, s.layer));
+        Ok(Snapshot {
+            n_tokens: self.n_tokens as u32,
+            kv_dtype: kv,
+            sections,
+        })
+    }
+}
+
+fn pack_f32(kind: u32, layer: usize, vals: &[f32]) -> Section {
+    Section {
+        kind,
+        layer: layer as u32,
+        dtype: ggml::F32,
+        bytes: f32_to_bytes(vals),
+    }
+}
+
+fn pack_kv(kind: u32, layer: usize, vals: &[f32], kv: KvDtype) -> Result<Section, String> {
+    let bytes = match kv {
+        KvDtype::F32 => f32_to_bytes(vals),
+        KvDtype::Pq2_0m => quantize_pq2_0m(vals)?,
+    };
+    Ok(Section {
+        kind,
+        layer: layer as u32,
+        dtype: kv.ggml(),
+        bytes,
+    })
+}
+
+fn f32_to_bytes(vals: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(vals.len() * 4);
+    for v in vals {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn f32_from_bytes(bytes: &[u8]) -> Vec<f32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+pub fn encode(snap: &Snapshot) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(MAGIC);
+    push_u32(&mut out, VERSION);
+    push_u32(&mut out, snap.n_tokens);
+    push_u32(&mut out, snap.kv_dtype as u32);
+    push_u32(&mut out, snap.sections.len() as u32);
+    for s in &snap.sections {
+        push_u32(&mut out, s.kind);
+        push_u32(&mut out, s.layer);
+        push_u32(&mut out, s.dtype);
+        push_u64(&mut out, s.bytes.len() as u64);
+        out.extend_from_slice(&s.bytes);
+    }
+    out
+}
+
+pub fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
+    let mut c = Cur { b: bytes, i: 0 };
+    let magic = c.take(4)?;
+    if magic != MAGIC {
+        return Err("prefix file magic is not HPFX".into());
+    }
+    let version = c.u32()?;
+    if version != VERSION {
+        return Err(format!("prefix file version {version}"));
+    }
+    let n_tokens = c.u32()?;
+    let kv_dtype = KvDtype::from_u32(c.u32()?).ok_or("prefix file kv dtype")?;
+    let n = c.u32()? as usize;
+    let mut sections = Vec::with_capacity(n);
+    for _ in 0..n {
+        let kind = c.u32()?;
+        let layer = c.u32()?;
+        let dtype = c.u32()?;
+        let nbytes = c.u64()?;
+        if nbytes > SECTION_CAP {
+            return Err(format!("prefix section is {nbytes} bytes"));
+        }
+        let payload = c.take(nbytes as usize)?.to_vec();
+        if kind == KIND_GDN || kind == KIND_CONV {
+            if dtype != ggml::F32 {
+                return Err(format!(
+                    "prefix recurrent section layer {layer} is dtype {dtype}, not f32"
+                ));
+            }
+        }
+        sections.push(Section {
+            kind,
+            layer,
+            dtype,
+            bytes: payload,
+        });
+    }
+    if c.i != bytes.len() {
+        return Err("prefix file has trailing bytes".into());
+    }
+    Ok(Snapshot {
+        n_tokens,
+        kv_dtype,
+        sections,
+    })
+}
+
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+struct Cur<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl Cur<'_> {
+    fn take(&mut self, n: usize) -> Result<&[u8], String> {
+        let end = self
+            .i
+            .checked_add(n)
+            .filter(|e| *e <= self.b.len())
+            .ok_or("prefix file truncated")?;
+        let s = &self.b[self.i..end];
+        self.i = end;
+        Ok(s)
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes(b.try_into().unwrap()))
+    }
+
+    fn u64(&mut self) -> Result<u64, String> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes(b.try_into().unwrap()))
+    }
+}
+
+/// Bytes mixed into every key for one loaded file. Name, length and the tensor
+/// table, not the weight bytes: two different blobs with the same table collide.
+pub fn model_stamp(path: &Path, len: u64, gguf: &GgufFile, arch: &str) -> Vec<u8> {
+    let mut stamp = Vec::new();
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    stamp.extend_from_slice(name.as_bytes());
+    stamp.push(0);
+    stamp.extend_from_slice(&len.to_le_bytes());
+    stamp.extend_from_slice(arch.as_bytes());
+    stamp.push(0);
+    let mut tensors = gguf.tensors.clone();
+    tensors.sort_by(|a, b| a.name.cmp(&b.name));
+    for t in tensors {
+        stamp.extend_from_slice(t.name.as_bytes());
+        stamp.push(0);
+        stamp.extend_from_slice(&t.kind.to_le_bytes());
+        stamp.extend_from_slice(&(t.shape.len() as u32).to_le_bytes());
+        for d in t.shape {
+            stamp.extend_from_slice(&d.to_le_bytes());
+        }
+        stamp.extend_from_slice(&t.offset.to_le_bytes());
+        stamp.extend_from_slice(&t.size.to_le_bytes());
+    }
+    stamp
+}
+
+fn key_bytes(stamp: &[u8], kv: KvDtype, ids: &[u32]) -> blake3::Hash {
+    let mut h = blake3::Hasher::new();
+    h.update(stamp);
+    h.update(&(kv as u32).to_le_bytes());
+    h.update(&(ids.len() as u32).to_le_bytes());
+    for id in ids {
+        h.update(&id.to_le_bytes());
+    }
+    h.finalize()
+}
+
+fn key_hex(stamp: &[u8], kv: KvDtype, ids: &[u32]) -> String {
+    key_bytes(stamp, kv, ids).to_hex().to_string()
+}
+
+struct Ram {
+    cap: usize,
+    used: usize,
+    order: VecDeque<String>,
+    map: HashMap<String, Vec<u8>>,
+}
+
+impl Ram {
+    fn get(&mut self, key: &str) -> Option<Vec<u8>> {
+        let bytes = self.map.get(key)?.clone();
+        if let Some(i) = self.order.iter().position(|k| k == key) {
+            self.order.remove(i);
+        }
+        self.order.push_back(key.to_string());
+        Some(bytes)
+    }
+
+    fn put(&mut self, key: String, bytes: Vec<u8>) {
+        if bytes.len() > self.cap {
+            return;
+        }
+        if let Some(old) = self.map.remove(&key) {
+            self.used -= old.len();
+            if let Some(i) = self.order.iter().position(|k| k == &key) {
+                self.order.remove(i);
+            }
+        }
+        while self.used + bytes.len() > self.cap {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(prev) = self.map.remove(&old) {
+                self.used -= prev.len();
+            }
+        }
+        self.used += bytes.len();
+        self.order.push_back(key.clone());
+        self.map.insert(key, bytes);
+    }
+}
+
+/// RAM LRU in front of a directory of snapshot files.
+pub struct Store {
+    dir: PathBuf,
+    ram: Ram,
+    disk_cap: u64,
+}
+
+impl Store {
+    pub fn open(dir: PathBuf, ram_cap: usize, disk_cap: u64) -> Result<Self, String> {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|e| format!("prefix cache dir {}: {e}", dir.display()))?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+            .map_err(|e| format!("prefix cache dir mode: {e}"))?;
+        Ok(Self {
+            dir,
+            ram: Ram {
+                cap: ram_cap,
+                used: 0,
+                order: VecDeque::new(),
+                map: HashMap::new(),
+            },
+            disk_cap,
+        })
+    }
+
+    pub fn get(&mut self, key: &str) -> Option<Vec<u8>> {
+        if let Some(hit) = self.ram.get(key) {
+            return Some(hit);
+        }
+        let path = self.dir.join(format!("{key}.bin"));
+        let bytes = fs::read(&path).ok()?;
+        self.ram.put(key.to_string(), bytes.clone());
+        Some(bytes)
+    }
+
+    pub fn put(&mut self, key: &str, bytes: Vec<u8>) {
+        self.ram.put(key.to_string(), bytes.clone());
+        if bytes.len() as u64 > self.disk_cap {
+            return;
+        }
+        let final_path = self.dir.join(format!("{key}.bin"));
+        let tmp = self.dir.join(format!("{key}.{}.tmp", std::process::id()));
+        if let Err(e) = write_atomic(&tmp, &final_path, &bytes) {
+            tracing::warn!(error = %e, "prefix cache write failed");
+            let _ = fs::remove_file(&tmp);
+            return;
+        }
+        self.evict_disk();
+    }
+
+    fn evict_disk(&self) {
+        let mut files = Vec::new();
+        let Ok(rd) = fs::read_dir(&self.dir) else {
+            return;
+        };
+        for ent in rd.flatten() {
+            let path = ent.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("bin") {
+                continue;
+            }
+            let Ok(meta) = ent.metadata() else { continue };
+            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            files.push((modified, meta.len(), path));
+        }
+        files.sort_by_key(|(t, _, _)| *t);
+        let mut total: u64 = files.iter().map(|(_, n, _)| *n).sum();
+        for (_, n, path) in files {
+            if total <= self.disk_cap {
+                break;
+            }
+            if fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(n);
+            }
+        }
+    }
+}
+
+fn write_atomic(tmp: &Path, final_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(tmp)
+            .map_err(|e| format!("open {}: {e}", tmp.display()))?;
+        f.write_all(bytes)
+            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        f.sync_all()
+            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
+    }
+    fs::set_permissions(tmp, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("mode {}: {e}", tmp.display()))?;
+    fs::rename(tmp, final_path).map_err(|e| format!("rename {}: {e}", final_path.display()))
+}
+
+/// qwen35's view of the cache. `None` from [`Cache::from_env`] means prefill
+/// does not look anything up.
+pub struct Cache {
+    stamp: Vec<u8>,
+    kv: KvDtype,
+    store: Store,
+}
+
+impl Cache {
+    pub fn from_env(path: &Path, gguf: &GgufFile, arch: &str) -> Option<Self> {
+        let dir = std::env::var("HOSHINO_PREFIX_CACHE").ok()?;
+        if dir.is_empty() {
+            return None;
+        }
+        let kv = match std::env::var("HOSHINO_PREFIX_KV").ok().as_deref() {
+            Some("f32") => KvDtype::F32,
+            Some("pq2_0m") | None => KvDtype::Pq2_0m,
+            Some(other) => {
+                tracing::warn!(
+                    dtype = other,
+                    "HOSHINO_PREFIX_KV is not f32 or pq2_0m; cache off"
+                );
+                return None;
+            }
+        };
+        let ram = (env_mb("HOSHINO_PREFIX_RAM_MB", 512) * 1024 * 1024) as usize;
+        let disk = env_mb("HOSHINO_PREFIX_DISK_MB", 8192) * 1024 * 1024;
+        let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+        let store = match Store::open(PathBuf::from(dir), ram, disk) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "prefix cache disabled");
+                return None;
+            }
+        };
+        if kv == KvDtype::Pq2_0m {
+            tracing::warn!(
+                "prefix cache KV is pq2_0m; a restored continuation is not guaranteed token-identical"
+            );
+        }
+        Some(Self {
+            stamp: model_stamp(path, len, gguf, arch),
+            kv,
+            store,
+        })
+    }
+
+    pub fn kv_dtype(&self) -> KvDtype {
+        self.kv
+    }
+
+    /// Longest cached grid boundary of `ids`, if one is on disk or in RAM.
+    pub fn longest(&mut self, ids: &[u32]) -> Option<(usize, Snapshot)> {
+        let mut n = (ids.len() / GRID) * GRID;
+        while n >= GRID {
+            let key = key_hex(&self.stamp, self.kv, &ids[..n]);
+            if let Some(bytes) = self.store.get(&key) {
+                match decode(&bytes) {
+                    Ok(snap) if snap.n_tokens as usize == n => return Some((n, snap)),
+                    Ok(_) => tracing::warn!(tokens = n, "prefix snapshot length mismatch"),
+                    Err(e) => tracing::warn!(tokens = n, error = %e, "prefix snapshot rejected"),
+                }
+            }
+            n -= GRID;
+        }
+        None
+    }
+
+    pub fn store_capture(&mut self, ids: &[u32], capture: &Capture) {
+        if capture.n_tokens == 0 || capture.n_tokens % GRID != 0 || capture.n_tokens > ids.len() {
+            return;
+        }
+        let snap = match capture.snapshot(self.kv) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "prefix snapshot skipped");
+                return;
+            }
+        };
+        let key = key_hex(&self.stamp, self.kv, &ids[..capture.n_tokens]);
+        let bytes = encode(&snap);
+        tracing::info!(
+            tokens = capture.n_tokens,
+            bytes = bytes.len(),
+            kv = ?self.kv,
+            "prefix cache store"
+        );
+        self.store.put(&key, bytes);
+    }
+}
+
+fn env_mb(name: &str, default: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample(kv: KvDtype) -> Snapshot {
+        let vals: Vec<f32> = (0..256).map(|i| (i as f32) * 0.01 - 1.0).collect();
+        Capture {
+            n_tokens: 256,
+            kv_k: vec![(3, vals.clone())],
+            kv_v: vec![(3, vals.clone())],
+            gdn: vec![(0, vec![0.5, -0.25, 0.125, 1.0])],
+            conv: vec![(0, vec![1.0, 2.0, 3.0, 4.0])],
+            token: 42,
+        }
+        .snapshot(kv)
+        .unwrap()
+    }
+
+    #[test]
+    fn f32_round_trip_is_the_same_bytes() {
+        let snap = sample(KvDtype::F32);
+        let back = decode(&encode(&snap)).unwrap();
+        assert_eq!(back.token().unwrap(), 42);
+        assert_eq!(back.gdn(0).unwrap(), vec![0.5, -0.25, 0.125, 1.0]);
+        assert_eq!(back.kv_k(3).unwrap(), snap.kv_k(3).unwrap());
+        let gdn = back.sections.iter().find(|s| s.kind == KIND_GDN).unwrap();
+        assert_eq!(gdn.dtype, ggml::F32);
+    }
+
+    #[test]
+    fn pq2_0m_keeps_recurrent_f32_and_shrinks_kv() {
+        let f32_snap = sample(KvDtype::F32);
+        let q = sample(KvDtype::Pq2_0m);
+        let back = decode(&encode(&q)).unwrap();
+        assert_eq!(back.gdn(0).unwrap(), f32_snap.gdn(0).unwrap());
+        assert_eq!(back.conv(0).unwrap(), q.conv(0).unwrap());
+        let kv = back.sections.iter().find(|s| s.kind == KIND_KV_K).unwrap();
+        assert_eq!(kv.dtype, ggml::PQ2_0M);
+        assert!(kv.bytes.len() < f32_snap.kv_k(3).unwrap().len() * 4);
+        let restored = back.kv_k(3).unwrap();
+        let original = f32_snap.kv_k(3).unwrap();
+        assert_ne!(restored, original);
+        let err = restored
+            .iter()
+            .zip(&original)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        // One code is a third of the block range. The ramp is not on those levels.
+        assert!(err < 0.3, "pq2_0m error {err}");
+    }
+
+    #[test]
+    fn truncated_file_is_rejected() {
+        let bytes = encode(&sample(KvDtype::F32));
+        assert!(decode(&bytes[..20]).is_err());
+    }
+
+    #[test]
+    fn disk_round_trip_is_private_and_lru() {
+        let dir = std::env::temp_dir().join(format!("hoshino-prefix-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = Store::open(dir.clone(), 64, 10_000).unwrap();
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let snap = encode(&sample(KvDtype::F32));
+        store.put("abc", snap.clone());
+        let path = dir.join("abc.bin");
+        let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(file_mode, 0o600);
+        assert!(
+            dir.read_dir()
+                .unwrap()
+                .all(|e| { !e.unwrap().path().extension().is_some_and(|x| x == "tmp") })
+        );
+        assert_eq!(store.get("abc").unwrap(), snap);
+        assert!(store.get("missing").is_none());
+        // RAM cap 64 bytes: the snapshot is larger, so it lives on disk only.
+        drop(store);
+        let mut store = Store::open(dir.clone(), 64, 10_000).unwrap();
+        assert_eq!(store.get("abc").unwrap(), snap);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn different_prefixes_do_not_share_a_key() {
+        let stamp = b"model";
+        let a = key_hex(stamp, KvDtype::F32, &[1, 2, 3]);
+        let b = key_hex(stamp, KvDtype::F32, &[1, 2, 4]);
+        let c = key_hex(stamp, KvDtype::Pq2_0m, &[1, 2, 3]);
+        assert_ne!(a, b);
+        assert_ne!(a, c);
+    }
+}

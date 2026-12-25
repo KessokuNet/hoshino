@@ -11,8 +11,9 @@
 //! tile-quant schemes that library implements.
 
 use crate::blocks::{
-    PQ2_0_BLOCK_BYTES, Q2_0_BLOCK_BYTES, Q4_0_BLOCK_BYTES, Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES,
-    Q6_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK_K, QK_PQ2_0, QK2_0, QK4_0, QK8_0, ggml,
+    PQ2_0_BLOCK_BYTES, PQ2_0M_BLOCK_BYTES, Q2_0_BLOCK_BYTES, Q4_0_BLOCK_BYTES, Q4_K_BLOCK_BYTES,
+    Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK_K, QK_PQ2_0, QK_PQ2_0M, QK2_0, QK4_0,
+    QK8_0, ggml,
 };
 
 /// A packed weight format: `ggml_type` id, name, and its block geometry.
@@ -39,6 +40,9 @@ impl QuantFormat {
     pub const Q6_K: Self = Self::new(ggml::Q6_K, "Q6_K", QK_K, Q6_K_BLOCK_BYTES);
     pub const Q2_0: Self = Self::new(ggml::Q2_0, "Q2_0", QK2_0, Q2_0_BLOCK_BYTES);
     pub const PQ2_0: Self = Self::new(ggml::PQ2_0, "PQ2_0", QK_PQ2_0, PQ2_0_BLOCK_BYTES);
+    /// KV-cache codec. Absent from [`Self::from_kind`]: a model weight of this
+    /// type is not a matvec the kernels can run.
+    pub const PQ2_0M: Self = Self::new(ggml::PQ2_0M, "PQ2_0M", QK_PQ2_0M, PQ2_0M_BLOCK_BYTES);
 
     pub const fn new(
         kind: u32,
@@ -136,5 +140,7 @@ mod tests {
             assert_eq!(QuantFormat::from_kind(fmt.kind), Some(fmt));
         }
         assert_eq!(QuantFormat::from_kind(99), None);
+        // Type 145 is the KV-cache codec. A weight of that type must not load.
+        assert_eq!(QuantFormat::from_kind(QuantFormat::PQ2_0M.kind), None);
     }
 }

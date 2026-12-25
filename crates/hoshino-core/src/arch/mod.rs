@@ -38,6 +38,9 @@ pub struct GenReport {
     pub decode_tok_s: f64,
     pub kv_ops: u64,
     pub sampler_calls: u64,
+    /// Prompt tokens restored from the prefix cache before prefill ran.
+    /// Zero when the cache is off or the prompt is shorter than one grid step.
+    pub prefix_cached: usize,
     pub vram_peak_mb: f64,
     pub stop_reason: StopReason,
 }

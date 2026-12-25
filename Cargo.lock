@@ -2880,7 +2880,9 @@ dependencies = [
 name = "hoshino-core"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "cubecl",
+ "cubecl-common",
  "cubecl-runtime",
  "hoshino-gguf",
  "hoshino-kernels",

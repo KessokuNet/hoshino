@@ -334,6 +334,7 @@ fn run_once(args: RunArgs) {
                     "gen_tokens": report.gen_tokens,
                     "prefill_ms": report.prefill_ms,
                     "prefill_tok_s": report.prefill_tok_s,
+                    "prefix_cached": report.prefix_cached,
                     "decode_ms_per_tok": report.decode_ms_per_tok,
                     "decode_tok_s": report.decode_tok_s,
                     "vram_peak_mb": report.vram_peak_mb,
