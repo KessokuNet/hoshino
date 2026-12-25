@@ -15,6 +15,17 @@ use hoshino_num::{
 /// per CU at 16, which leaves a 64-lane workgroup at 40% occupancy).
 const ROWS_PER_GROUP: usize = 4;
 
+/// Output rows each lane accumulates at once.
+///
+/// The matvec is not limited by weight bandwidth (a weights-only kernel
+/// reaches the 218 GB/s roofline) but by the activation reads: one
+/// `dwordx4` activation load per wave touches 64 different cache lines and
+/// uses 16 bytes of each, so the activation stream costs ~21x the cache-line
+/// traffic of the weights. Reading each activation vector once and using it
+/// against two rows halves that; R=4 needs 64 VGPRs and starts hurting the
+/// 2560-input shapes, so two is the safe width.
+const ROWS_PER_LANE: usize = 2;
+
 // Every quantized weight tensor is addressed as 32-bit words (`&[u32]`): on
 // gfx803 a byte index into a storage buffer lowers to a scalar load plus shift
 // per byte, and the decode path is bandwidth bound. One 64-lane unit (a GCN
@@ -33,26 +44,33 @@ pub fn matvec_q4k(
 ) {
     let tid = UNIT_POS_X as usize;
     let lane = tid % 64usize;
-    let row = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
         * ROWS_PER_GROUP
-        + tid / 64usize;
+        + tid / 64usize)
+        * ROWS_PER_LANE;
     if row < out_dim {
+        // Clamp the second row so a trailing odd row reuses the last one
+        // instead of reading past the tensor.
+        let row2 = if row + 1usize < out_dim { row + 1usize } else { row };
         let nb = in_dim / 256usize;
-        let rowbase = row * nb * 9usize;
-        // Eight lanes per block, four q-words each: lane `l` reads chunk
-        // `l % 8` of block `l / 8`, so a wave still walks whole blocks in
-        // order and each chunk is one 16-byte vector load.
+        let base0 = row * nb * 9usize;
+        let base1 = row2 * nb * 9usize;
         let chunk = lane % 8usize;
-        let mut acc = 0.0f32;
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
         let mut b = lane / 8usize;
         while b < nb {
-            let wd = load_q4k_chunk(w, rowbase + b * 9usize, chunk);
-            acc += wd.dot_q8(y, ys, b * 256usize, b * 8usize);
+            let wd0 = load_q4k_chunk(w, base0 + b * 9usize, chunk);
+            let wd1 = load_q4k_chunk(w, base1 + b * 9usize, chunk);
+            acc0 += wd0.dot_q8(y, ys, b * 256usize, b * 8usize);
+            acc1 += wd1.dot_q8(y, ys, b * 256usize, b * 8usize);
             b += 8usize;
         }
-        let s = plane_sum(acc);
+        let s0 = plane_sum(acc0);
+        let s1 = plane_sum(acc1);
         if lane == 0usize {
-            out[row] = s;
+            out[row] = s0;
+            out[row2] = s1;
         }
     }
 }
@@ -68,26 +86,33 @@ pub fn matvec_q5k(
 ) {
     let tid = UNIT_POS_X as usize;
     let lane = tid % 64usize;
-    let row = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
         * ROWS_PER_GROUP
-        + tid / 64usize;
+        + tid / 64usize)
+        * ROWS_PER_LANE;
     if row < out_dim {
+        // Clamp the second row so a trailing odd row reuses the last one
+        // instead of reading past the tensor.
+        let row2 = if row + 1usize < out_dim { row + 1usize } else { row };
         let nb = in_dim / 256usize;
-        let rowbase = row * nb * 11usize;
-        // Eight lanes per block, four q-words each: lane `l` reads chunk
-        // `l % 8` of block `l / 8`, so a wave still walks whole blocks in
-        // order and each chunk is one 16-byte vector load.
+        let base0 = row * nb * 11usize;
+        let base1 = row2 * nb * 11usize;
         let chunk = lane % 8usize;
-        let mut acc = 0.0f32;
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
         let mut b = lane / 8usize;
         while b < nb {
-            let wd = load_q5k_chunk(w, rowbase + b * 11usize, chunk);
-            acc += wd.dot_q8(y, ys, b * 256usize, b * 8usize);
+            let wd0 = load_q5k_chunk(w, base0 + b * 11usize, chunk);
+            let wd1 = load_q5k_chunk(w, base1 + b * 11usize, chunk);
+            acc0 += wd0.dot_q8(y, ys, b * 256usize, b * 8usize);
+            acc1 += wd1.dot_q8(y, ys, b * 256usize, b * 8usize);
             b += 8usize;
         }
-        let s = plane_sum(acc);
+        let s0 = plane_sum(acc0);
+        let s1 = plane_sum(acc1);
         if lane == 0usize {
-            out[row] = s;
+            out[row] = s0;
+            out[row2] = s1;
         }
     }
 }
@@ -103,23 +128,31 @@ pub fn matvec_q6k(
 ) {
     let tid = UNIT_POS_X as usize;
     let lane = tid % 64usize;
-    let row = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
         * ROWS_PER_GROUP
-        + tid / 64usize;
+        + tid / 64usize)
+        * ROWS_PER_LANE;
     if row < out_dim {
+        let row2 = clamp_row(row + 1usize, out_dim);
         let nb = in_dim / 256usize;
-        let rowbase = row * nb * 210usize;
-        let mut acc = 0.0f32;
+        let base0 = row * nb * 210usize;
+        let base1 = row2 * nb * 210usize;
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
         let mut wi = lane;
         while wi < nb * 32usize {
-            let b = wi / 32usize;
-            let wd = load_q6k_word(w, rowbase + b * 210usize, wi % 32usize);
-            acc += wd.dot_q8(y, ys, b * 256usize, b * 8usize);
+            let blk = wi / 32usize;
+            let wi0 = wi % 32usize;
+            let blk_off = blk * 210usize;
+            acc0 += load_q6k_word(w, base0 + blk_off, wi0).dot_q8(y, ys, blk * 256usize, blk * 8usize);
+            acc1 += load_q6k_word(w, base1 + blk_off, wi0).dot_q8(y, ys, blk * 256usize, blk * 8usize);
             wi += 64usize;
         }
-        let s = plane_sum(acc);
+        let s0 = plane_sum(acc0);
+        let s1 = plane_sum(acc1);
         if lane == 0usize {
-            out[row] = s;
+            out[row] = s0;
+            out[row2] = s1;
         }
     }
 }
@@ -672,6 +705,17 @@ pub fn zero_fill(buf: &mut [f32], n: usize) {
 
 // ---- launch wrappers ----
 
+/// Keep a row index inside the tensor so trailing rows redo the last one
+/// instead of reading past the weights.
+#[cube]
+fn clamp_row(row: usize, out_dim: usize) -> usize {
+    if row < out_dim {
+        row
+    } else {
+        out_dim - 1usize
+    }
+}
+
 fn grid(n: usize) -> (CubeCount, CubeDim) {
     (
         CubeCount::Static(n.div_ceil(256) as u32, 1, 1),
@@ -696,7 +740,7 @@ fn launch_matvec(
     // A dispatch dimension is capped at 65535 workgroups and a 64-lane group
     // is one GCN wavefront, so one workgroup carries ROWS_PER_GROUP rows and
     // rows past the dispatch cap spill onto the grid's y axis.
-    let groups = out_dim.div_ceil(ROWS_PER_GROUP);
+    let groups = out_dim.div_ceil(ROWS_PER_GROUP * ROWS_PER_LANE);
     let gx = groups.min(65535);
     let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, 1);
     let dim = CubeDim::new_1d(64 * ROWS_PER_GROUP as u32);
