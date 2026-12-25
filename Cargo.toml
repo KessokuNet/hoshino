@@ -18,7 +18,7 @@ gguf-rs = { version = "0.1.8", features = ["mmap"] }
 hf-hub = { version = "1", default-features = false, features = ["blocking", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 minijinja = { version = "2", features = ["preserve_order", "fuel", "loop_controls", "json"] }
-cubek = { version = "=0.4.0-pre.4", default-features = false, features = ["std"] }
+cubek = { version = "=0.4.0-pre.4", default-features = false, features = ["std", "attention"] }
 minijinja-contrib = { version = "2", features = ["pycompat"] }
 serde_json = "1"
 tokenizers = "1.0"
