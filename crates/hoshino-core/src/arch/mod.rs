@@ -42,7 +42,11 @@ pub struct GenReport {
 }
 
 /// The only thing the front-end may know about a backend.
-pub trait ModelArch {
+///
+/// `serve` holds one of these. A new architecture is served as soon as it
+/// implements the trait and `load_arch` constructs it; the HTTP layer does
+/// not name architectures.
+pub trait ModelArch: Send {
     /// Unique name, e.g. "qwen35".
     fn name(&self) -> &'static str;
     /// Number of transformer layers.
@@ -53,5 +57,15 @@ pub trait ModelArch {
         prompt_ids: &[u32],
         max_tokens: usize,
         quiet: bool,
+    ) -> Result<GenReport, String>;
+    /// Same as [`generate`](Self::generate), calling `on_token` for each emitted
+    /// token. Returning `false` stops at the next token boundary and the report
+    /// says [`StopReason::Cancelled`].
+    fn generate_stream(
+        &mut self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        quiet: bool,
+        on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<GenReport, String>;
 }

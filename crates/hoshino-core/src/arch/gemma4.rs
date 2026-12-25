@@ -36,4 +36,14 @@ impl ModelArch for Gemma4Arch {
             .expect("gemma4 is a planned architecture")
             .unimplemented())
     }
+
+    fn generate_stream(
+        &mut self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        quiet: bool,
+        _on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<crate::GenReport, String> {
+        self.generate(prompt_ids, max_tokens, quiet)
+    }
 }

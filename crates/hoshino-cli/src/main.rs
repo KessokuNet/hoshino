@@ -347,7 +347,7 @@ fn run_once(args: RunArgs) {
     }
 }
 
-fn load_arch(
+pub(crate) fn load_arch(
     gguf: &hoshino_gguf::GgufFile,
     family: &str,
     ctx: usize,

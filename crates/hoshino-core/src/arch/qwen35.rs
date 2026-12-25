@@ -112,6 +112,17 @@ impl ModelArch for Qwen35Arch {
     ) -> Result<GenReport, String> {
         Qwen35Arch::generate(self, prompt_ids, max_tokens, quiet)
     }
+
+    fn generate_stream(
+        &mut self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        quiet: bool,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<GenReport, String> {
+        let inf = self.inf.as_mut().ok_or("arch not set up")?;
+        inf.generate_stream(prompt_ids, max_tokens, quiet, on_token)
+    }
 }
 
 pub struct Inference {

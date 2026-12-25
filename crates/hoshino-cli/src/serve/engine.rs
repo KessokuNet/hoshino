@@ -8,8 +8,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use hoshino_core::ModelArch;
 use hoshino_core::StopReason;
-use hoshino_core::arch::Qwen35Arch;
 use tokio::sync::mpsc;
 
 /// Progress events for one job.
@@ -51,7 +51,7 @@ pub struct Engine {
 
 impl Engine {
     /// Move `arch` onto its own thread and start serving jobs.
-    pub fn spawn(mut arch: Qwen35Arch, queue: usize) -> Self {
+    pub fn spawn(mut arch: Box<dyn ModelArch>, queue: usize) -> Self {
         let (tx, mut rx) = mpsc::channel::<GenerationJob>(queue.max(1));
         std::thread::Builder::new()
             .name("hoshino-engine".into())
@@ -60,7 +60,7 @@ impl Engine {
                     let cancel = job.cancel.clone();
                     let tx = job.token_tx.clone();
                     let result =
-                        arch.generate_stream(&job.prompt_ids, job.max_tokens, true, |tok| {
+                        arch.generate_stream(&job.prompt_ids, job.max_tokens, true, &mut |tok| {
                             if cancel.load(Ordering::Relaxed) {
                                 false
                             } else {

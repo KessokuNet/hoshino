@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use hoshino_chat::ChatTemplate;
-use hoshino_core::arch::Qwen35Arch;
+use hoshino_gguf::metadata_str;
 use hoshino_hub::{ModelSpec, ModelStore};
 use hoshino_text::PromptTokenizer;
 use tower_http::limit::RequestBodyLimitLayer;
@@ -39,15 +39,13 @@ pub async fn run(cfg: ServeConfig) -> Result<(), String> {
         "loading model"
     );
     let gguf = hoshino_gguf::open_gguf(&resolved.path)?;
-    hoshino_gguf::validate_qwen35_q4_k_m(&gguf)?;
+    let family = metadata_str(&gguf.metadata, "general.architecture").unwrap_or("");
     let tokenizer = Arc::new(PromptTokenizer::from_gguf(&gguf)?);
     let template = Arc::new(ChatTemplate::from_gguf(&gguf)?);
     let fim = fim_markers(&gguf);
-    let eos_id = gguf.eos_id().unwrap_or(248046);
     let model_id = resolved.id.clone();
 
-    let mut arch = Qwen35Arch::new(&gguf, eos_id);
-    arch.setup(&gguf, cfg.ctx)?;
+    let arch = crate::load_arch(&gguf, family, cfg.ctx)?;
     let engine = Arc::new(Engine::spawn(arch, cfg.queue));
     let ready = Arc::new(AtomicBool::new(false));
     let state = Arc::new(api::AppState {

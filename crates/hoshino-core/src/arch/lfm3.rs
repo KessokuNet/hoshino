@@ -99,6 +99,19 @@ impl ModelArch for Lfm3Arch {
             .ok_or("arch not set up")?
             .generate(prompt_ids, max_tokens, quiet)
     }
+
+    fn generate_stream(
+        &mut self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        quiet: bool,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<GenReport, String> {
+        self.inf
+            .as_mut()
+            .ok_or("arch not set up")?
+            .generate_stream(prompt_ids, max_tokens, quiet, on_token)
+    }
 }
 
 const PREFILL_CHUNK: usize = 256;
@@ -1144,6 +1157,16 @@ impl Inference {
         max_tokens: usize,
         quiet: bool,
     ) -> Result<GenReport, String> {
+        self.generate_stream(prompt_ids, max_tokens, quiet, &mut |_| true)
+    }
+
+    fn generate_stream(
+        &mut self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        quiet: bool,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<GenReport, String> {
         if prompt_ids.is_empty() {
             return Err("empty prompt".into());
         }
@@ -1184,13 +1207,15 @@ impl Inference {
         let mut last = self.read_tok();
         generated.push(last);
         let mut stop = StopReason::MaxTokens;
-        if last == self.eos_id {
+        if !on_token(last) {
+            stop = StopReason::Cancelled;
+        } else if last == self.eos_id {
             stop = StopReason::Eos;
         }
         let mut decode_total_ms = 0.0f64;
         let mut steps_timed = 0usize;
         for step in 0..max_tokens.saturating_sub(1) {
-            if stop == StopReason::Eos {
+            if stop == StopReason::Eos || stop == StopReason::Cancelled {
                 break;
             }
             let t0 = Instant::now();
@@ -1211,6 +1236,10 @@ impl Inference {
             generated.push(last);
             if last == self.eos_id {
                 stop = StopReason::Eos;
+                break;
+            }
+            if !on_token(last) {
+                stop = StopReason::Cancelled;
                 break;
             }
         }

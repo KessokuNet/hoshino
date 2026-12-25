@@ -10,8 +10,10 @@ Two architectures generate:
 
 | architecture | what runs |
 |---|---|
-| `qwen35` | dense Qwen3.5 / 3.6: gated DeltaNet hybrid, full attention every few layers. `serve` is this one only. |
+| `qwen35` | dense Qwen3.5 / 3.6: gated DeltaNet hybrid, full attention every few layers. |
 | `lfm3` | Liquid LFM3: gated short convolution or QK-norm attention (full or sliding window) per layer, interleaved RoPE, per-head sigmoid. |
+
+`hoshino` and `hoshino serve` both load through `load_arch`. An architecture is served as soon as that function returns it; a stub is refused there, before the listener binds.
 
 Everything else infr runs is a stub. Loading one fails with the reason in
 `crates/hoshino-core/src/arch/plan.rs` instead of as an unknown architecture.
