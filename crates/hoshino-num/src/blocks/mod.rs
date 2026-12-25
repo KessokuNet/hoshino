@@ -3,29 +3,34 @@
 //! word type the device kernels read through.
 //!
 //! Each format lives in its own module (`q4_k`, `q5_k`, `q6_k`, `q8_0`,
-//! `q4_0`, `q2_0`, `pq2_0`, `pq2_0m`) holding its block size and offsets, its host `dequant_*`
-//! oracle and, for the weight formats, its device word. `pq2_0m` is the KV-cache
-//! codec and has no device word. Constants are shared, so the layout table exists once.
+//! `q4_0`, `q2_0`, `pq2_0`, `pq2_0m`, `p5_1`, `t3_2`) holding its block size and
+//! offsets, its host `dequant_*` oracle and, for the weight formats, its device
+//! word. `pq2_0m` is the KV-cache codec and has no device word. Constants are
+//! shared, so the layout table exists once.
 
 use crate::floats::{bf16_at, f16_at, f32_at};
 
 pub mod pq2_0;
 pub mod pq2_0m;
+pub mod p5_1;
 pub mod q2_0;
 pub mod q4_0;
 pub mod q4_k;
 pub mod q5_k;
 pub mod q6_k;
 pub mod q8_0;
+pub mod t3_2;
 
 pub use pq2_0::*;
 pub use pq2_0m::*;
+pub use p5_1::*;
 pub use q2_0::*;
 pub use q4_0::*;
 pub use q4_k::*;
 pub use q5_k::*;
 pub use q6_k::*;
 pub use q8_0::*;
+pub use t3_2::*;
 
 pub const QK_K: usize = 256;
 
@@ -45,6 +50,10 @@ pub mod ggml {
     pub const PQ2_0: u32 = 142;
     /// Prism PQ2_0M. KV-cache only: range scale plus a minimum, group 128.
     pub const PQ2_0M: u32 = 145;
+    /// TernaryNet fork P5_1: five-level weights, routed experts only.
+    pub const P5_1: u32 = 64;
+    /// TernaryNet fork T3_2: ternary weights with a scale grid, routed experts only.
+    pub const T3_2: u32 = 67;
 }
 
 /// Elements per block for a GGML type id; `None` for scalar types (kind 0/1/30,
@@ -56,6 +65,8 @@ pub fn elems_per_block(kind: u32) -> Option<usize> {
         ggml::Q2_0 => Some(QK2_0),
         ggml::PQ2_0 => Some(QK_PQ2_0),
         ggml::PQ2_0M => Some(QK_PQ2_0M),
+        ggml::P5_1 => Some(QK_P5_1),
+        ggml::T3_2 => Some(QK_T3_2),
         ggml::Q4_K | ggml::Q5_K | ggml::Q6_K => Some(QK_K),
         _ => None,
     }
@@ -72,6 +83,8 @@ pub fn block_bytes(kind: u32) -> Option<usize> {
         ggml::Q2_0 => Some(Q2_0_BLOCK_BYTES),
         ggml::PQ2_0 => Some(PQ2_0_BLOCK_BYTES),
         ggml::PQ2_0M => Some(PQ2_0M_BLOCK_BYTES),
+        ggml::P5_1 => Some(P5_1_BLOCK_BYTES),
+        ggml::T3_2 => Some(T3_2_BLOCK_BYTES),
         ggml::Q4_K => Some(Q4_K_BLOCK_BYTES),
         ggml::Q5_K => Some(Q5_K_BLOCK_BYTES),
         ggml::Q6_K => Some(Q6_K_BLOCK_BYTES),
@@ -155,6 +168,16 @@ pub fn dequant_row(kind: u32, bytes: &[u8], in_dim: usize) -> Result<Vec<f32>, S
         ggml::PQ2_0M => {
             for (i, c) in bytes[..need].chunks_exact(PQ2_0M_BLOCK_BYTES).enumerate() {
                 dequant_pq2_0m(c, &mut out[i * QK_PQ2_0M..(i + 1) * QK_PQ2_0M]);
+            }
+        }
+        ggml::P5_1 => {
+            for (i, c) in bytes[..need].chunks_exact(P5_1_BLOCK_BYTES).enumerate() {
+                dequant_p5_1(c, &mut out[i * QK_P5_1..(i + 1) * QK_P5_1]);
+            }
+        }
+        ggml::T3_2 => {
+            for (i, c) in bytes[..need].chunks_exact(T3_2_BLOCK_BYTES).enumerate() {
+                dequant_t3_2(c, &mut out[i * QK_T3_2..(i + 1) * QK_T3_2]);
             }
         }
         ggml::Q4_K => {
