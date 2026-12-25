@@ -3,6 +3,8 @@ mod serve;
 use clap::{Args, Parser, Subcommand};
 use hoshino_core::ModelArch;
 use hoshino_core::arch::Qwen35Arch;
+use hoshino_kernels::probe_client;
+use hoshino_num::QuantFormat;
 use hoshino_hub::{ModelSpec, ModelStore};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -56,6 +58,31 @@ struct RunArgs {
 enum Command {
     /// Serve the model over HTTP (native + OpenAI-compatible endpoints)
     Serve(ServeArgs),
+    /// Run the on-GPU matvec / matmul benchmark against the resolved model's weights
+    Bench(BenchArgs),
+}
+
+#[derive(Args, Debug)]
+struct BenchArgs {
+    /// Explicit GGUF path inside HF_HUB_CACHE
+    #[arg(long)]
+    model: Option<PathBuf>,
+
+    /// Hugging Face repo id in the cache
+    #[arg(long)]
+    repo: Option<String>,
+
+    /// File name inside the repo
+    #[arg(long)]
+    file: Option<String>,
+
+    /// Batch size `m` for the matmul probe
+    #[arg(long, default_value_t = 256)]
+    m: usize,
+
+    /// Number of matvec launches per tensor
+    #[arg(long, default_value_t = 40)]
+    n: usize,
 }
 
 #[derive(Args, Debug)]
@@ -107,6 +134,12 @@ fn main() {
     init_tracing();
     let cli = Cli::parse();
     match cli.command {
+        Some(Command::Bench(args)) => {
+            if let Err(e) = run_bench(args) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
         Some(Command::Serve(args)) => {
             let cfg = serve::ServeConfig {
                 bind: args.bind,
@@ -126,6 +159,94 @@ fn main() {
         }
         None => run_once(cli.run),
     }
+}
+
+
+fn run_bench(args: BenchArgs) -> Result<(), String> {
+    let (path, model_id) = match resolve_model(args.model.as_deref(), args.repo.as_deref(), args.file.as_deref()) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    info!(path = %path.display(), model = %model_id, "resolved model");
+    let gguf = hoshino_gguf::open_gguf(&path).map_err(|e| e.to_string())?;
+    hoshino_gguf::validate_qwen35_q4_k_m(&gguf).map_err(|e| e.to_string())?;
+    let c = probe_client();
+    let m = args.m;
+    for name in [
+        "blk.0.attn_gate.weight",
+        "blk.0.ssm_out.weight",
+        "blk.0.ffn_gate.weight",
+        "blk.0.attn_qkv.weight",
+        "blk.0.ffn_down.weight",
+        "token_embd.weight",
+    ] {
+        let t = match gguf.tensor(name) {
+            Some(t) => t,
+            None => { println!("{name}: missing, skip"); continue; }
+        };
+        let bytes = match gguf.read_tensor_bytes_at(t) {
+            Ok(b) => b,
+            Err(e) => { println!("{name}: read err {e}"); continue; }
+        };
+        let in_dim = t.shape[0] as usize;
+        let out_dim = t.shape[1] as usize;
+        let mut padded = bytes.clone();
+        padded.extend_from_slice(&[0u8; 4]);
+        let w = c.create_from_slice(&padded);
+        let x: Vec<f32> = (0..in_dim).map(|i| ((i % 17) as f32 - 8.0) * 0.01).collect();
+        let xb: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let xh = c.create_from_slice(&xb);
+        let yh = c.empty(in_dim * 4);
+        let ysh = c.empty(in_dim / 32 * 4);
+        hoshino_kernels::ops::Ops::quantize_q8(&c, &xh, &yh, &ysh, in_dim);
+        let oh = c.empty(out_dim * 4);
+        let fmt = QuantFormat::from_kind(t.kind).unwrap();
+        let warm = 50usize;
+        for _ in 0..warm {
+            hoshino_kernels::ops::Ops::matvec(&c, fmt, &w, &yh, &ysh, &oh, out_dim, in_dim);
+        }
+        c.read_one(oh.clone()).expect("read");
+        let n = args.n;
+        let t0 = std::time::Instant::now();
+        for _ in 0..n {
+            hoshino_kernels::ops::Ops::matvec(&c, fmt, &w, &yh, &ysh, &oh, out_dim, in_dim);
+        }
+        c.read_one(oh.clone()).expect("read");
+        let ms = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        let gb = bytes.len() as f64 / 1e9;
+        println!(
+            "{name} {} out={} in={} matvec={:.3}ms/launch eff_bw={:.1}GB/s",
+            fmt.name, out_dim, in_dim, ms, gb / (ms / 1000.0)
+        );
+
+        // matmul batch
+        let xm: Vec<f32> = (0..in_dim * m).map(|i| ((i % 17) as f32 - 8.0) * 0.01).collect();
+        let xmb: Vec<u8> = xm.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let xmh = c.create_from_slice(&xmb);
+        let ymh = c.empty(in_dim * m * 4);
+        let ysmh = c.empty((in_dim / 32) * m * 4);
+        hoshino_kernels::ops::Ops::quantize_q8(&c, &xmh, &ymh, &ysmh, in_dim * m);
+        let omh = c.empty(out_dim * m * 4);
+        for _ in 0..10 { hoshino_kernels::ops::Ops::matmul(&c, fmt, &w, &ymh, &ysmh, &omh, out_dim, in_dim, m); }
+        c.read_one(omh.clone()).expect("read");
+        let t1 = std::time::Instant::now();
+        let nm = 3usize;
+        for _ in 0..nm {
+            hoshino_kernels::ops::Ops::matmul(&c, fmt, &w, &ymh, &ysmh, &omh, out_dim, in_dim, m);
+        }
+        c.read_one(omh.clone()).expect("read");
+        let msm = t1.elapsed().as_secs_f64() * 1000.0 / (nm as f64 * m as f64);
+        let gbm = (bytes.len() as f64 * m as f64) / 1e9;
+        let msm_total = t1.elapsed().as_secs_f64() * 1000.0 / nm as f64;
+        println!(
+            "          matmul  m={m}: {msm_total:.2}ms total, {msm:.3}ms/tok, eff_bw={:.1}GB/s",
+            gbm / (msm_total / 1000.0)
+        );
+    }
+    Ok(())
 }
 
 fn run_once(args: RunArgs) {
