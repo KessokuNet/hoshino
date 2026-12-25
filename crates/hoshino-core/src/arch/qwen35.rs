@@ -37,6 +37,11 @@ const PREFILL_CHUNK: usize = 256;
 /// many tokens the token-tile matmul is faster (5 tokens: 686 ms vs 574 ms
 /// on Bonsai-2-9B) and already matches decode.
 const Q2_TILE_MIN: usize = 32;
+/// Cache length at which the cubek decode launch beats the handrolled
+/// scores/softmax/output trio. Measured on Qwen3.5-4B geometry at 64-lane
+/// planes: the trio wins below 128 positions, cubek wins from 128 up and at
+/// 8192 it takes 1.9 ms against 17.7 ms.
+const CUBEK_DECODE_MIN: usize = 128;
 const ARGMAX_CHUNKS: usize = 256;
 
 type Rt = cubecl::wgpu::WgpuRuntime<cubecl::wgpu::AutoCompiler>;
@@ -1157,7 +1162,8 @@ impl Inference {
         }
         // One tiled launch for the chunk. Query t is cache position start+t,
         // so it attends 0..=start+t, the same window the per-token kernels used.
-        // Decode stays on those kernels: at q=1 the tiled launch was slower.
+        // Decode picks the same launch once the cache is long enough to pay
+        // for it (`CUBEK_DECODE_MIN`).
         let bqnorm = self.bqnorm.clone();
         let battn = self.battn.clone();
         Ops::attn_cubek_prefill(
@@ -1243,35 +1249,52 @@ impl Inference {
         self.kv_ops += 1;
 
         let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
-        // Handrolled attention stays on the decode path. cubek is standard
-        // causal softmax(q k^T) v; this score kernel is not, and it has not
-        // been checked against llama.cpp on the same prompt yet.
-        Ops::attn_scores(
-            c,
-            &self.qnorm,
-            &kcache,
-            &self.scores,
-            N_HEADS,
-            N_KV,
-            HEAD_DIM,
-            n,
-            self.ctx,
-            scale,
-            0,
-        );
-        Ops::attn_softmax(c, &self.scores, N_HEADS, n, self.ctx, 0);
-        Ops::attn_output(
-            c,
-            &self.scores,
-            &vcache,
-            &self.attn_raw,
-            N_HEADS,
-            N_KV,
-            HEAD_DIM,
-            n,
-            self.ctx,
-            0,
-        );
+        // Long-context decode goes through the cubek launch, which wins from
+        // 128 positions up. Below that the handrolled trio is faster. Both
+        // paths compute causal softmax(q k^T) v; the Q-gate is applied below
+        // in either case.
+        if n >= CUBEK_DECODE_MIN {
+            Ops::attn_cubek(
+                c,
+                &self.qnorm,
+                &kcache,
+                &vcache,
+                &self.attn_raw,
+                N_HEADS,
+                N_KV,
+                HEAD_DIM,
+                n,
+                scale,
+                &mut self.attn_scratch,
+            )?;
+        } else {
+            Ops::attn_scores(
+                c,
+                &self.qnorm,
+                &kcache,
+                &self.scores,
+                N_HEADS,
+                N_KV,
+                HEAD_DIM,
+                n,
+                self.ctx,
+                scale,
+                0,
+            );
+            Ops::attn_softmax(c, &self.scores, N_HEADS, n, self.ctx, 0);
+            Ops::attn_output(
+                c,
+                &self.scores,
+                &vcache,
+                &self.attn_raw,
+                N_HEADS,
+                N_KV,
+                HEAD_DIM,
+                n,
+                self.ctx,
+                0,
+            );
+        }
         Ops::attn_gate(
             c,
             &self.attn_raw,

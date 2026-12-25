@@ -6,7 +6,7 @@
 //! `cargo run --release -p hoshino-kernels --example attnbench`
 use cubecl_runtime::client::Client;
 use cubecl_runtime::server::Handle;
-use hoshino_kernels::attention::{DecodeScratch, prefill_attention};
+use hoshino_kernels::attention::{DecodeScratch, decode_attention, prefill_attention};
 use hoshino_kernels::ops::Ops;
 use hoshino_kernels::probe_client;
 use std::time::Instant;
@@ -49,6 +49,8 @@ fn main() {
     )
     .expect("warmup");
     let _ = c.read_one(out.clone());
+
+    decode_sweep(&c, &q, &hand, &mut scratch, scale);
 
     for &seq in &SEQS {
         let queries = seq.min(q_cap);
@@ -98,6 +100,55 @@ fn main() {
             "{{\"seq\":{seq},\"queries\":{queries},\"handrolled_ms\":{handrolled:.3},\"cubek_ms\":{cubek:.3},\"layers8_handrolled_ms\":{:.3},\"layers8_cubek_ms\":{:.3},\"max_abs\":{max_abs:.4e},\"cubek_wins\":{wins}}}",
             handrolled * FULL_LAYERS as f64,
             cubek * FULL_LAYERS as f64,
+        );
+    }
+}
+
+/// Qwen3.5 decode is one query against the whole cache. Compare the
+/// handrolled scores/softmax/output trio with the cubek decode launch.
+fn decode_sweep(c: &Client, q: &Handle, hand: &Handle, scratch: &mut DecodeScratch, scale: f32) {
+    let seqs = [8usize, 32, 128, 256, 512, 1024, 2048, 4096, 8192];
+    // The sweep needs caches past the prefill one's 1024 positions, and a
+    // score buffer for the longest cache.
+    let stride = *seqs.last().expect("nonempty sweep");
+    let k = fill(c, stride * N_KV * HEAD_DIM);
+    let v = fill(c, stride * N_KV * HEAD_DIM);
+    let cubed = c.empty(ROW * 4);
+    let q_one = c.empty(ROW * 4);
+    Ops::copy_f32(c, q, 0, &q_one, 0, ROW);
+    let scores = c.empty(N_HEADS * stride * 4);
+    for &seq in &seqs {
+        let handrolled = time(c, hand, || {
+            Ops::attn_scores(
+                c, &q_one, &k, &scores, N_HEADS, N_KV, HEAD_DIM, seq, stride, scale, 0,
+            );
+            Ops::attn_softmax(c, &scores, N_HEADS, seq, stride, 0);
+            Ops::attn_output(
+                c, &scores, &v, hand, N_HEADS, N_KV, HEAD_DIM, seq, stride, 0,
+            );
+        });
+        let cubed_ms = time(c, &cubed, || {
+            decode_attention(
+                c, &q_one, &k, &v, &cubed, N_HEADS, N_KV, HEAD_DIM, seq, scale, scratch,
+            )
+            .expect("cubek decode");
+        });
+        Ops::attn_scores(
+            c, &q_one, &k, &scores, N_HEADS, N_KV, HEAD_DIM, seq, stride, scale, 0,
+        );
+        Ops::attn_softmax(c, &scores, N_HEADS, seq, stride, 0);
+        Ops::attn_output(
+            c, &scores, &v, hand, N_HEADS, N_KV, HEAD_DIM, seq, stride, 0,
+        );
+        let hand_v = read_f32(c, hand, ROW);
+        let cubed_v = read_f32(c, &cubed, ROW);
+        let mut max_abs = 0.0f32;
+        for (g, e) in cubed_v.iter().zip(&hand_v) {
+            max_abs = max_abs.max((g - e).abs());
+        }
+        println!(
+            "{{\"decode_seq\":{seq},\"handrolled_ms\":{handrolled:.3},\"cubek_ms\":{cubed_ms:.3},\"max_abs\":{max_abs:.4e},\"cubek_wins\":{}}}",
+            cubed_ms < handrolled
         );
     }
 }
