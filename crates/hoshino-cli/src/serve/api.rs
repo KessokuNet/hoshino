@@ -56,8 +56,9 @@ impl AppState {
     fn start(
         &self,
         prompt_ids: Vec<u32>,
-        max_tokens: usize,
+        options: hoshino_core::GenerateOptions,
     ) -> Result<(mpsc::UnboundedReceiver<TokenEvent>, Arc<AtomicBool>), ApiError> {
+        let max_tokens = options.max_tokens;
         if prompt_ids.is_empty() {
             return Err(ApiError::invalid("prompt is empty"));
         }
@@ -75,13 +76,290 @@ impl AppState {
         let cancel = Arc::new(AtomicBool::new(false));
         let rx = self
             .engine
-            .submit(
-                prompt_ids,
-                hoshino_core::GenerateOptions::greedy(max_tokens),
-                cancel.clone(),
-            )
+            .submit(prompt_ids, options, cancel.clone())
             .map_err(|_| ApiError::busy())?;
         Ok((rx, cancel))
+    }
+}
+
+/// Sampling fields shared by the three generation routes. Omitted fields stay
+/// at the greedy identity: temperature 0, not OpenAI's 1 or llama.cpp's 0.8.
+#[derive(Deserialize, Default)]
+struct SamplingFields {
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<i64>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    typical_p: Option<f32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    frequency_penalty: Option<f32>,
+    #[serde(default)]
+    repeat_penalty: Option<f32>,
+    #[serde(default)]
+    repeat_last_n: Option<i64>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    logit_bias: Option<Value>,
+    #[serde(default)]
+    ignore_eos: Option<bool>,
+    #[serde(default)]
+    stop: Option<Value>,
+}
+
+#[derive(Deserialize, Default)]
+struct ReasoningBody {
+    #[serde(default)]
+    effort: Option<String>,
+}
+
+struct Prepared {
+    options: hoshino_core::GenerateOptions,
+    stops: Vec<String>,
+    /// Split `<think>`…`</think>` out of the completion.
+    thinking: bool,
+}
+
+fn prepare(
+    fields: &SamplingFields,
+    max_tokens: usize,
+    tokenizer: &PromptTokenizer,
+    thinking: bool,
+    budget: Option<u64>,
+) -> Result<Prepared, ApiError> {
+    let mut sample = hoshino_core::SampleParams::greedy();
+    // An omitted seed draws a fresh one. `greedy()` carries a fixed seed so
+    // unit tests replay; a request that did not ask for that should not.
+    sample.seed = fields.seed;
+    if let Some(t) = fields.temperature {
+        if !t.is_finite() || t < 0.0 {
+            return Err(ApiError::invalid("temperature must be >= 0"));
+        }
+        sample.temperature = t;
+    }
+    if let Some(p) = fields.top_p {
+        if !p.is_finite() || p <= 0.0 || p > 1.0 {
+            return Err(ApiError::invalid("top_p must be in (0, 1]"));
+        }
+        sample.top_p = p;
+    }
+    if let Some(k) = fields.top_k {
+        if k <= 0 {
+            sample.top_k = 0;
+        } else {
+            sample.top_k = u32::try_from(k).map_err(|_| ApiError::invalid("top_k is too large"))?;
+        }
+    }
+    if let Some(p) = fields.min_p {
+        if !p.is_finite() || !(0.0..=1.0).contains(&p) {
+            return Err(ApiError::invalid("min_p must be in [0, 1]"));
+        }
+        sample.min_p = p;
+    }
+    if let Some(p) = fields.typical_p {
+        if !p.is_finite() || p <= 0.0 || p > 1.0 {
+            return Err(ApiError::invalid("typical_p must be in (0, 1]"));
+        }
+        sample.typical_p = p;
+    }
+    if let Some(p) = fields.repeat_penalty {
+        if !p.is_finite() || p <= 0.0 {
+            return Err(ApiError::invalid("repeat_penalty must be > 0"));
+        }
+        sample.repeat_penalty = p;
+    }
+    if let Some(p) = fields.presence_penalty {
+        if !p.is_finite() {
+            return Err(ApiError::invalid("presence_penalty must be finite"));
+        }
+        sample.presence_penalty = p;
+    }
+    if let Some(p) = fields.frequency_penalty {
+        if !p.is_finite() {
+            return Err(ApiError::invalid("frequency_penalty must be finite"));
+        }
+        sample.frequency_penalty = p;
+    }
+    if let Some(n) = fields.repeat_last_n {
+        sample.repeat_last_n = i32::try_from(n).unwrap_or(i32::MAX);
+    }
+    if let Some(v) = &fields.logit_bias {
+        sample.logit_bias = parse_logit_bias(v, tokenizer)?;
+    }
+    sample.ignore_eos = fields.ignore_eos.unwrap_or(false);
+    let stops = parse_stops(fields.stop.as_ref())?;
+    let (budget, think_end) = think_budget(tokenizer, thinking, budget)?;
+    Ok(Prepared {
+        options: hoshino_core::GenerateOptions {
+            max_tokens,
+            sample,
+            reasoning_budget: budget,
+            think_end,
+        },
+        stops,
+        thinking,
+    })
+}
+
+/// `none` closes the think span. The other OpenAI efforts open it. An explicit
+/// `enable_thinking` wins over either.
+fn resolve_thinking(explicit: Option<bool>, effort: Option<&str>) -> Result<bool, ApiError> {
+    if let Some(v) = explicit {
+        return Ok(v);
+    }
+    match effort.map(|s| s.to_ascii_lowercase()).as_deref() {
+        None => Ok(false),
+        Some("none" | "off" | "false") => Ok(false),
+        Some("minimal" | "low" | "medium" | "high") => Ok(true),
+        Some(other) => Err(ApiError::invalid(format!(
+            "unknown reasoning_effort `{other}`"
+        ))),
+    }
+}
+
+fn think_budget(
+    tokenizer: &PromptTokenizer,
+    thinking: bool,
+    budget: Option<u64>,
+) -> Result<(Option<usize>, Option<u32>), ApiError> {
+    let Some(budget) = budget else {
+        return Ok((None, None));
+    };
+    if !thinking {
+        return Ok((None, None));
+    }
+    let budget =
+        usize::try_from(budget).map_err(|_| ApiError::invalid("reasoning_budget is too large"))?;
+    let ids = tokenizer
+        .encode("</think>")
+        .map_err(|e| ApiError::invalid(format!("cannot tokenize </think>: {e}")))?;
+    let [id] = ids.as_slice() else {
+        return Err(ApiError::invalid(
+            "reasoning_budget needs </think> to be one token in this vocabulary",
+        ));
+    };
+    Ok((Some(budget), Some(*id)))
+}
+
+fn parse_stops(value: Option<&Value>) -> Result<Vec<String>, ApiError> {
+    let stops = match value {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(items)) => {
+            let mut stops = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return Err(ApiError::invalid("stop entries must be strings"));
+                };
+                stops.push(s.to_string());
+            }
+            stops
+        }
+        Some(_) => {
+            return Err(ApiError::invalid(
+                "stop must be a string or an array of strings",
+            ));
+        }
+    };
+    if stops.iter().any(|s| s.is_empty()) {
+        return Err(ApiError::invalid("stop strings must not be empty"));
+    }
+    Ok(stops)
+}
+
+fn parse_logit_bias(
+    value: &Value,
+    tokenizer: &PromptTokenizer,
+) -> Result<Vec<(u32, f32)>, ApiError> {
+    let mut out = Vec::new();
+    match value {
+        Value::Null => {}
+        Value::Object(map) => {
+            for (key, bias) in map {
+                let bias = bias_value(bias)?;
+                for id in bias_tokens(key, tokenizer)? {
+                    out.push((id, bias));
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                let Value::Array(pair) = item else {
+                    return Err(ApiError::invalid("logit_bias pairs must be [token, bias]"));
+                };
+                if pair.len() != 2 {
+                    return Err(ApiError::invalid("logit_bias pairs must be [token, bias]"));
+                }
+                let bias = bias_value(&pair[1])?;
+                let ids = match &pair[0] {
+                    Value::Number(n) => vec![number_token(n)?],
+                    Value::String(s) => bias_tokens(s, tokenizer)?,
+                    _ => {
+                        return Err(ApiError::invalid(
+                            "logit_bias token must be an id or a string",
+                        ));
+                    }
+                };
+                for id in ids {
+                    out.push((id, bias));
+                }
+            }
+        }
+        _ => {
+            return Err(ApiError::invalid(
+                "logit_bias must be an object or an array of pairs",
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn bias_tokens(key: &str, tokenizer: &PromptTokenizer) -> Result<Vec<u32>, ApiError> {
+    if let Ok(id) = key.parse::<u32>() {
+        return Ok(vec![id]);
+    }
+    let ids = tokenizer
+        .encode(key)
+        .map_err(|e| ApiError::invalid(format!("logit_bias key `{key}`: {e}")))?;
+    if ids.is_empty() {
+        return Err(ApiError::invalid(format!(
+            "logit_bias key `{key}` tokenizes to nothing"
+        )));
+    }
+    Ok(ids)
+}
+
+fn number_token(n: &serde_json::Number) -> Result<u32, ApiError> {
+    let Some(v) = n.as_u64() else {
+        return Err(ApiError::invalid(
+            "logit_bias token id must be a non-negative integer",
+        ));
+    };
+    u32::try_from(v).map_err(|_| ApiError::invalid("logit_bias token id is too large"))
+}
+
+fn bias_value(value: &Value) -> Result<f32, ApiError> {
+    match value {
+        Value::Bool(false) => Ok(f32::NEG_INFINITY),
+        Value::Number(n) => {
+            let Some(v) = n.as_f64() else {
+                return Err(ApiError::invalid("logit_bias must be a finite number"));
+            };
+            if !v.is_finite() {
+                return Err(ApiError::invalid("logit_bias must be a finite number"));
+            }
+            Ok(v as f32)
+        }
+        _ => Err(ApiError::invalid(
+            "logit_bias must be a number, or false to ban the token",
+        )),
     }
 }
 
@@ -133,6 +411,8 @@ struct GenerateRequest {
     max_tokens: Option<usize>,
     #[serde(default)]
     stream: bool,
+    #[serde(flatten)]
+    sampling: SamplingFields,
 }
 
 async fn generate(
@@ -141,11 +421,17 @@ async fn generate(
 ) -> Result<Response, ApiError> {
     let ids = encode(&state, &req.prompt)?;
     let max_tokens = req.max_tokens.unwrap_or(64);
-    let (rx, cancel) = state.start(ids, max_tokens)?;
+    let prepared = prepare(&req.sampling, max_tokens, &state.tokenizer, false, None)?;
+    let (rx, cancel) = state.start(ids, prepared.options)?;
     if req.stream {
-        Ok(sse_response(native_stream(state, rx, cancel)))
+        Ok(sse_response(native_stream(
+            state,
+            rx,
+            cancel,
+            prepared.stops,
+        )))
     } else {
-        let out = collect(&state, rx, max_tokens).await?;
+        let out = collect(&state, rx, &cancel, &prepared.stops, false).await?;
         Ok(Json(json!({
             "text": out.text,
             "tokens": out.ids,
@@ -172,6 +458,18 @@ struct ChatRequest {
     stream: bool,
     #[serde(default)]
     enable_thinking: Option<bool>,
+    /// OpenAI. `none` closes thinking; `minimal`/`low`/`medium`/`high` open it.
+    #[serde(default)]
+    reasoning_effort: Option<String>,
+    /// OpenRouter's `{ "effort": "low" }`.
+    #[serde(default)]
+    reasoning: Option<ReasoningBody>,
+    #[serde(default)]
+    reasoning_budget: Option<u64>,
+    #[serde(default)]
+    thinking_budget: Option<u64>,
+    #[serde(flatten)]
+    sampling: SamplingFields,
 }
 
 async fn chat(
@@ -181,24 +479,43 @@ async fn chat(
     if let Some(model) = &req.model {
         state.check_model(model)?;
     }
+    let effort = req
+        .reasoning_effort
+        .clone()
+        .or_else(|| req.reasoning.as_ref().and_then(|r| r.effort.clone()));
+    let thinking = resolve_thinking(req.enable_thinking, effort.as_deref())?;
     let prompt = state
         .template
-        .render(&req.messages, true, req.enable_thinking.unwrap_or(false))
-        .map_err(|e| ApiError::invalid(e))?;
+        .render_with(&req.messages, true, thinking, effort.as_deref())
+        .map_err(ApiError::invalid)?;
     let ids = encode(&state, &prompt)?;
     let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(256);
-    let (rx, cancel) = state.start(ids, max_tokens)?;
+    let budget = req.reasoning_budget.or(req.thinking_budget);
+    let prepared = prepare(
+        &req.sampling,
+        max_tokens,
+        &state.tokenizer,
+        thinking,
+        budget,
+    )?;
+    let (rx, cancel) = state.start(ids, prepared.options)?;
     if req.stream {
-        Ok(sse_response(chat_stream(state, rx, cancel)))
+        Ok(sse_response(chat_stream(
+            state,
+            rx,
+            cancel,
+            prepared.stops,
+            prepared.thinking,
+        )))
     } else {
-        let out = collect(&state, rx, max_tokens).await?;
+        let out = collect(&state, rx, &cancel, &prepared.stops, prepared.thinking).await?;
         Ok(Json(json!({
             "id": "chatcmpl-hoshino",
             "object": "chat.completion",
             "model": state.model_id,
             "choices": [{
                 "index": 0,
-                "message": {"role": "assistant", "content": out.text},
+                "message": assistant_message(&out),
                 "finish_reason": stop_reason_str(out.stop),
             }],
             "usage": usage(out.prompt_tokens, out.gen_tokens),
@@ -220,6 +537,8 @@ struct CompletionRequest {
     max_tokens: Option<usize>,
     #[serde(default)]
     stream: bool,
+    #[serde(flatten)]
+    sampling: SamplingFields,
 }
 
 async fn completions(
@@ -244,11 +563,18 @@ async fn completions(
     };
     let ids = encode(&state, &text)?;
     let max_tokens = req.max_tokens.unwrap_or(64);
-    let (rx, cancel) = state.start(ids, max_tokens)?;
+    let prepared = prepare(&req.sampling, max_tokens, &state.tokenizer, false, None)?;
+    let (rx, cancel) = state.start(ids, prepared.options)?;
     if req.stream {
-        Ok(sse_response(chat_stream(state, rx, cancel)))
+        Ok(sse_response(chat_stream(
+            state,
+            rx,
+            cancel,
+            prepared.stops,
+            false,
+        )))
     } else {
-        let out = collect(&state, rx, max_tokens).await?;
+        let out = collect(&state, rx, &cancel, &prepared.stops, false).await?;
         Ok(Json(json!({
             "id": "cmpl-hoshino",
             "object": "text_completion",
@@ -289,39 +615,150 @@ fn usage(prompt_tokens: usize, gen_tokens: usize) -> Value {
 struct Collected {
     ids: Vec<u32>,
     text: String,
+    reasoning: Option<String>,
     stop: StopReason,
     prompt_tokens: usize,
     gen_tokens: usize,
 }
 
+fn assistant_message(out: &Collected) -> Value {
+    match &out.reasoning {
+        Some(reasoning) => json!({
+            "role": "assistant",
+            "content": out.text,
+            "reasoning_content": reasoning,
+        }),
+        None => json!({"role": "assistant", "content": out.text}),
+    }
+}
+
 async fn collect(
     state: &AppState,
     mut rx: mpsc::UnboundedReceiver<TokenEvent>,
-    _max_tokens: usize,
+    cancel: &AtomicBool,
+    stops: &[String],
+    thinking: bool,
 ) -> Result<Collected, ApiError> {
     let mut ids = Vec::new();
-    let _ = state;
+    let mut closed = false;
     while let Some(ev) = rx.recv().await {
         match ev {
-            TokenEvent::Token(t) => ids.push(t),
+            TokenEvent::Token(t) => {
+                if closed {
+                    continue;
+                }
+                ids.push(t);
+                let raw = state.tokenizer.decode(&ids);
+                if visible_parts(&raw, stops, thinking).stop {
+                    closed = true;
+                    cancel.store(true, Ordering::Relaxed);
+                }
+            }
             TokenEvent::Done {
                 stop,
                 prompt_tokens,
-                gen_tokens,
+                ..
             } => {
-                let text = state.tokenizer.decode(&ids);
+                let raw = state.tokenizer.decode(&ids);
+                let parts = visible_parts(&raw, stops, thinking);
+                let stop = if parts.stop { StopReason::Eos } else { stop };
+                let (text, reasoning) = if thinking {
+                    (parts.content, Some(parts.reasoning))
+                } else {
+                    (parts.content, None)
+                };
                 return Ok(Collected {
+                    gen_tokens: ids.len(),
                     ids,
                     text,
+                    reasoning,
                     stop,
                     prompt_tokens,
-                    gen_tokens,
                 });
             }
             TokenEvent::Failed(e) => return Err(ApiError::internal(e)),
         }
     }
     Err(ApiError::internal("engine closed the stream"))
+}
+
+struct Visible {
+    reasoning: String,
+    content: String,
+    stop: bool,
+}
+
+/// The part of `raw` that is safe to show. A stop match ends the text before
+/// the match. Until a stop or `</think>` is complete, a suffix that is still a
+/// prefix of one is held back so it is not emitted and then retracted.
+fn visible_parts(raw: &str, stops: &[String], thinking: bool) -> Visible {
+    let (safe, stop) = if let Some(at) = earliest_stop(raw, stops) {
+        (&raw[..at], true)
+    } else {
+        let hold = suffix_prefix(raw, stops);
+        (&raw[..raw.len() - hold], false)
+    };
+    if !thinking {
+        return Visible {
+            reasoning: String::new(),
+            content: safe.to_string(),
+            stop,
+        };
+    }
+    const END: &str = "</think>";
+    if let Some(i) = safe.find(END) {
+        let content = safe[i + END.len()..].trim_start_matches('\n').to_string();
+        return Visible {
+            reasoning: strip_open(&safe[..i]).to_string(),
+            content,
+            stop,
+        };
+    }
+    let hold = suffix_prefix(safe, &["</think>", "<think>"]);
+    let shown = &safe[..safe.len() - hold];
+    Visible {
+        reasoning: strip_open(shown).to_string(),
+        content: String::new(),
+        stop,
+    }
+}
+
+fn strip_open(text: &str) -> &str {
+    text.strip_prefix("<think>\n")
+        .or_else(|| text.strip_prefix("<think>"))
+        .unwrap_or(text)
+}
+
+fn earliest_stop(text: &str, stops: &[String]) -> Option<usize> {
+    stops.iter().filter_map(|s| text.find(s)).min()
+}
+
+/// Longest suffix of `text` that is a strict prefix of some needle.
+fn suffix_prefix(text: &str, needles: &[impl AsRef<str>]) -> usize {
+    let mut best = 0usize;
+    for needle in needles {
+        let needle = needle.as_ref();
+        if needle.is_empty() {
+            continue;
+        }
+        let max = needle.len().saturating_sub(1).min(text.len());
+        for len in (1..=max).rev() {
+            let start = text.len() - len;
+            if text.is_char_boundary(start) && needle.starts_with(&text[start..]) {
+                best = best.max(len);
+                break;
+            }
+        }
+    }
+    best
+}
+
+fn suffix_delta(prev: &str, next: &str) -> String {
+    if next.starts_with(prev) {
+        next[prev.len()..].to_string()
+    } else {
+        String::new()
+    }
 }
 
 fn sse_response(
@@ -332,49 +769,36 @@ fn sse_response(
         .into_response()
 }
 
-/// Decode incrementally: each token adds to the accumulated ids and only the
-/// new suffix is emitted, so a token boundary inside a multibyte character
-/// never produces invalid UTF-8.
-struct DeltaDecoder {
-    ids: Vec<u32>,
-    emitted: String,
-}
-
-impl DeltaDecoder {
-    fn new() -> Self {
-        Self {
-            ids: Vec::new(),
-            emitted: String::new(),
-        }
-    }
-
-    fn push(&mut self, tokenizer: &PromptTokenizer, id: u32) -> String {
-        self.ids.push(id);
-        let text = tokenizer.decode(&self.ids);
-        let delta = if text.len() > self.emitted.len() && text.starts_with(&self.emitted) {
-            text[self.emitted.len()..].to_string()
-        } else {
-            String::new()
-        };
-        self.emitted = text;
-        delta
-    }
-}
-
 fn native_stream(
     state: Arc<AppState>,
-    mut rx: mpsc::UnboundedReceiver<TokenEvent>,
+    rx: mpsc::UnboundedReceiver<TokenEvent>,
     cancel: Arc<AtomicBool>,
+    stops: Vec<String>,
 ) -> impl Stream<Item = Result<Event, axum::Error>> + Send + 'static {
     futures_util::stream::unfold(
-        (rx, state, cancel, false),
-        |(mut rx, state, cancel, done)| async move {
+        (rx, state, cancel, stops, Vec::<u32>::new(), false, false),
+        |(mut rx, state, cancel, stops, mut ids, mut closed, done)| async move {
             if done {
                 return None;
             }
-            let ev = rx.recv().await?;
+            let ev = loop {
+                let Some(ev) = rx.recv().await else {
+                    return None;
+                };
+                if matches!(ev, TokenEvent::Token(_)) && closed {
+                    continue;
+                }
+                break ev;
+            };
             let (event, done) = match ev {
                 TokenEvent::Token(t) => {
+                    ids.push(t);
+                    let raw = state.tokenizer.decode(&ids);
+                    let parts = visible_parts(&raw, &stops, false);
+                    closed = parts.stop;
+                    if closed {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
                     let text = state.tokenizer.decode(&[t]);
                     (
                         Event::default().data(json!({"token": t, "text": text}).to_string()),
@@ -385,89 +809,196 @@ fn native_stream(
                     stop,
                     prompt_tokens,
                     gen_tokens,
-                } => (
-                    Event::default().data(
-                        json!({
-                            "done": true,
-                            "stop_reason": stop_reason_str(stop),
-                            "prompt_tokens": prompt_tokens,
-                            "gen_tokens": gen_tokens,
-                        })
-                        .to_string(),
-                    ),
-                    true,
-                ),
+                } => {
+                    let stop = if closed { StopReason::Eos } else { stop };
+                    (
+                        Event::default().data(
+                            json!({
+                                "done": true,
+                                "stop_reason": stop_reason_str(stop),
+                                "prompt_tokens": prompt_tokens,
+                                "gen_tokens": gen_tokens,
+                            })
+                            .to_string(),
+                        ),
+                        true,
+                    )
+                }
                 TokenEvent::Failed(e) => {
                     (Event::default().data(json!({"error": e}).to_string()), true)
                 }
             };
-            let _ = cancel.load(Ordering::Relaxed);
-            Some((Ok(event), (rx, state, cancel, done)))
+            Some((Ok(event), (rx, state, cancel, stops, ids, closed, done)))
         },
     )
 }
 
+fn chat_delta(kind: &str, text: &str) -> Value {
+    json!({ kind: text })
+}
+
 fn chat_stream(
     state: Arc<AppState>,
-    mut rx: mpsc::UnboundedReceiver<TokenEvent>,
+    rx: mpsc::UnboundedReceiver<TokenEvent>,
     cancel: Arc<AtomicBool>,
+    stops: Vec<String>,
+    thinking: bool,
 ) -> impl Stream<Item = Result<Event, axum::Error>> + Send + 'static {
-    let decoder = DeltaDecoder::new();
-    // (receiver, state, cancel, decoder, finished, done-sentinel-sent)
+    let pending = std::collections::VecDeque::<Event>::new();
     futures_util::stream::unfold(
-        (rx, state, cancel, decoder, false, false),
-        |(mut rx, state, cancel, mut decoder, finished, sentinel)| async move {
-            if sentinel {
-                return None;
-            }
-            if finished {
-                return Some((
-                    Ok(Event::default().data("[DONE]")),
-                    (rx, state, cancel, decoder, true, true),
-                ));
-            }
-            let ev = rx.recv().await?;
-            let _ = cancel.load(Ordering::Relaxed);
-            match ev {
-                TokenEvent::Token(t) => {
-                    let delta = decoder.push(&state.tokenizer, t);
-                    let event = Event::default().data(
-                        json!({
-                            "id": "chatcmpl-hoshino",
-                            "object": "chat.completion.chunk",
-                            "model": state.model_id,
-                            "choices": [{
-                                "index": 0,
-                                "delta": {"content": delta},
-                                "finish_reason": null,
-                            }],
-                        })
-                        .to_string(),
-                    );
-                    Some((Ok(event), (rx, state, cancel, decoder, false, false)))
+        (
+            rx,
+            state,
+            cancel,
+            stops,
+            Vec::<u32>::new(),
+            String::new(),
+            String::new(),
+            false,
+            false,
+            false,
+            pending,
+            thinking,
+        ),
+        |(
+            mut rx,
+            state,
+            cancel,
+            stops,
+            mut ids,
+            mut sent_reasoning,
+            mut sent_content,
+            mut closed,
+            mut finished,
+            mut sentinel,
+            mut pending,
+            thinking,
+        )| async move {
+            loop {
+                if let Some(event) = pending.pop_front() {
+                    return Some((
+                        Ok(event),
+                        (
+                            rx,
+                            state,
+                            cancel,
+                            stops,
+                            ids,
+                            sent_reasoning,
+                            sent_content,
+                            closed,
+                            finished,
+                            sentinel,
+                            pending,
+                            thinking,
+                        ),
+                    ));
                 }
-                TokenEvent::Done { stop, .. } => {
-                    let event = Event::default().data(
-                        json!({
-                            "id": "chatcmpl-hoshino",
-                            "object": "chat.completion.chunk",
-                            "model": state.model_id,
-                            "choices": [{
-                                "index": 0,
-                                "delta": {},
-                                "finish_reason": stop_reason_str(stop),
-                            }],
-                        })
-                        .to_string(),
-                    );
-                    Some((Ok(event), (rx, state, cancel, decoder, true, false)))
+                if sentinel {
+                    return None;
                 }
-                TokenEvent::Failed(e) => Some((
-                    Ok(Event::default().data(json!({"error": {"message": e}}).to_string())),
-                    (rx, state, cancel, decoder, true, true),
-                )),
+                if finished {
+                    sentinel = true;
+                    return Some((
+                        Ok(Event::default().data("[DONE]")),
+                        (
+                            rx,
+                            state,
+                            cancel,
+                            stops,
+                            ids,
+                            sent_reasoning,
+                            sent_content,
+                            closed,
+                            true,
+                            true,
+                            pending,
+                            thinking,
+                        ),
+                    ));
+                }
+                let Some(ev) = rx.recv().await else {
+                    return None;
+                };
+                match ev {
+                    TokenEvent::Token(t) if closed => {
+                        let _ = t;
+                    }
+                    TokenEvent::Token(t) => {
+                        ids.push(t);
+                        let raw = state.tokenizer.decode(&ids);
+                        let parts = visible_parts(&raw, &stops, thinking);
+                        if parts.stop {
+                            closed = true;
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                        let reasoning = suffix_delta(&sent_reasoning, &parts.reasoning);
+                        let content = suffix_delta(&sent_content, &parts.content);
+                        sent_reasoning = parts.reasoning;
+                        sent_content = parts.content;
+                        if !reasoning.is_empty() {
+                            pending.push_back(chat_event(
+                                &state.model_id,
+                                &chat_delta("reasoning_content", &reasoning),
+                                None,
+                            ));
+                        }
+                        if !content.is_empty() {
+                            pending.push_back(chat_event(
+                                &state.model_id,
+                                &chat_delta("content", &content),
+                                None,
+                            ));
+                        }
+                    }
+                    TokenEvent::Done { stop, .. } => {
+                        let stop = if closed { StopReason::Eos } else { stop };
+                        pending.push_back(chat_event(
+                            &state.model_id,
+                            &json!({}),
+                            Some(stop_reason_str(stop)),
+                        ));
+                        finished = true;
+                    }
+                    TokenEvent::Failed(e) => {
+                        sentinel = true;
+                        return Some((
+                            Ok(Event::default().data(json!({"error": {"message": e}}).to_string())),
+                            (
+                                rx,
+                                state,
+                                cancel,
+                                stops,
+                                ids,
+                                sent_reasoning,
+                                sent_content,
+                                closed,
+                                true,
+                                true,
+                                pending,
+                                thinking,
+                            ),
+                        ));
+                    }
+                }
             }
         },
+    )
+}
+
+fn chat_event(model: &str, delta: &Value, finish: Option<&str>) -> Event {
+    Event::default().data(
+        json!({
+            "id": "chatcmpl-hoshino",
+            "object": "chat.completion.chunk",
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": delta,
+                "finish_reason": finish,
+            }],
+        })
+        .to_string(),
     )
 }
 
@@ -584,5 +1115,94 @@ mod tests {
             .unwrap();
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["error"]["code"], "model_not_found");
+    }
+
+    fn tiny_tok() -> PromptTokenizer {
+        PromptTokenizer::from_json(TINY_TOKENIZER).unwrap()
+    }
+
+    #[test]
+    fn omitted_sampling_stays_greedy() {
+        let prepared = prepare(&SamplingFields::default(), 8, &tiny_tok(), false, None).unwrap();
+        assert!(prepared.options.sample.is_greedy());
+        assert!(prepared.options.sample.seed.is_none());
+        assert!(prepared.stops.is_empty());
+    }
+
+    #[test]
+    fn sampling_fields_match_the_llama_cpp_chain() {
+        let fields: SamplingFields = serde_json::from_str(
+            r#"{
+                "temperature": 0.7,
+                "top_k": 10,
+                "top_p": 0.9,
+                "min_p": 0.05,
+                "repeat_penalty": 1.1,
+                "seed": 3,
+                "logit_bias": {"0": false, "1": -0.5},
+                "stop": ["\n\n", "END"]
+            }"#,
+        )
+        .unwrap();
+        let prepared = prepare(&fields, 16, &tiny_tok(), false, None).unwrap();
+        let sample = &prepared.options.sample;
+        assert_eq!(sample.temperature, 0.7);
+        assert_eq!(sample.top_k, 10);
+        assert_eq!(sample.top_p, 0.9);
+        assert_eq!(sample.min_p, 0.05);
+        assert_eq!(sample.repeat_penalty, 1.1);
+        assert_eq!(sample.seed, Some(3));
+        assert!(!sample.is_greedy());
+        let ban = sample.logit_bias.iter().find(|(id, _)| *id == 0).unwrap();
+        assert!(ban.1.is_infinite() && ban.1.is_sign_negative());
+        assert_eq!(prepared.stops, vec!["\n\n".to_string(), "END".to_string()]);
+
+        let pairs: SamplingFields =
+            serde_json::from_str(r#"{"logit_bias": [[1, 0.25], ["a", false]]}"#).unwrap();
+        let prepared = prepare(&pairs, 4, &tiny_tok(), false, None).unwrap();
+        assert_eq!(prepared.options.sample.logit_bias[0], (1, 0.25));
+        assert_eq!(prepared.options.sample.logit_bias[1].0, 0);
+
+        let bad: SamplingFields = serde_json::from_str(r#"{"temperature": -1}"#).unwrap();
+        assert!(prepare(&bad, 4, &tiny_tok(), false, None).is_err());
+    }
+
+    #[test]
+    fn reasoning_effort_opens_or_closes_thinking() {
+        assert!(!resolve_thinking(None, None).unwrap());
+        assert!(!resolve_thinking(None, Some("none")).unwrap());
+        assert!(resolve_thinking(None, Some("Low")).unwrap());
+        assert!(!resolve_thinking(Some(false), Some("high")).unwrap());
+        assert!(resolve_thinking(None, Some("banana")).is_err());
+    }
+
+    #[test]
+    fn visible_parts_holds_a_partial_stop_and_splits_thinking() {
+        let stops = vec!["STOP".to_string()];
+        let held = visible_parts("hello ST", &stops, false);
+        assert!(!held.stop);
+        assert_eq!(held.content, "hello ");
+        let cut = visible_parts("hello STOP more", &stops, false);
+        assert!(cut.stop);
+        assert_eq!(cut.content, "hello ");
+        let partial = visible_parts("abc</thi", &[], true);
+        assert_eq!(partial.reasoning, "abc");
+        assert!(partial.content.is_empty());
+        let done = visible_parts("<think>\nabc</think>\n\nok", &[], true);
+        assert_eq!(done.reasoning, "abc");
+        assert_eq!(done.content, "ok");
+    }
+
+    #[tokio::test]
+    async fn unknown_reasoning_effort_is_rejected() {
+        let app = router(test_state(true));
+        let resp = call(
+            app,
+            "/v1/chat/completions",
+            "POST",
+            r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"banana"}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), 400);
     }
 }

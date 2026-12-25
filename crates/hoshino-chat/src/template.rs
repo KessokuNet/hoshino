@@ -43,6 +43,10 @@ struct TemplateContext<'a> {
     add_generation_prompt: bool,
     add_vision_id: bool,
     enable_thinking: bool,
+    /// Omitted when the request did not set one, so a template that branches
+    /// on `reasoning_effort is defined` does not see a null.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
     tools: Option<Vec<()>>,
 }
 
@@ -116,12 +120,25 @@ impl ChatTemplate {
         add_generation_prompt: bool,
         enable_thinking: bool,
     ) -> Result<String, String> {
+        self.render_with(messages, add_generation_prompt, enable_thinking, None)
+    }
+
+    /// [`render`](Self::render) plus the OpenAI `reasoning_effort` string, when
+    /// the client sent one. `None` leaves the name undefined in the template.
+    pub fn render_with(
+        &self,
+        messages: &[ChatMessage],
+        add_generation_prompt: bool,
+        enable_thinking: bool,
+        reasoning_effort: Option<&str>,
+    ) -> Result<String, String> {
         let template = self.env.get_template("chat").map_err(|e| e.to_string())?;
         let ctx = TemplateContext {
             messages,
             add_generation_prompt,
             add_vision_id: false,
             enable_thinking,
+            reasoning_effort,
             tools: Option::<Vec<()>>::None,
         };
         template
@@ -146,6 +163,21 @@ mod tests {
         assert_eq!(
             out,
             "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+        );
+    }
+
+    #[test]
+    fn reasoning_effort_is_undefined_until_set() {
+        let t = ChatTemplate::new(
+            "{% if reasoning_effort is defined %}{{ reasoning_effort }}{% else %}unset{% endif %}-{{ enable_thinking }}".into(),
+        )
+        .unwrap();
+        let msgs = [ChatMessage::new("user", "hi")];
+        // pycompat renders bools the way Jinja does, `True`/`False`.
+        assert_eq!(t.render(&msgs, false, false).unwrap(), "unset-False");
+        assert_eq!(
+            t.render_with(&msgs, false, true, Some("low")).unwrap(),
+            "low-True"
         );
     }
 

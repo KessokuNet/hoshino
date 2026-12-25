@@ -82,6 +82,16 @@ One generation runs at a time; a bounded queue answers `503` when full, and
 dropping a stream cancels its job at the next token boundary. Errors share the
 OpenAI `{"error":{...}}` shape.
 
+Sampling accepts llama.cpp's OpenAI fields: `temperature`, `top_p`, `top_k`,
+`min_p`, `typical_p`, `presence_penalty`, `frequency_penalty`,
+`repeat_penalty`, `repeat_last_n`, `logit_bias` (object or `[token, bias]`
+pairs; `false` bans), `seed`, `ignore_eos`, and `stop`. Leaving them out stays
+greedy, which is what the prefix cache assumes. `reasoning_effort` (`none`,
+`minimal`, `low`, `medium`, `high`, also OpenRouter's `reasoning.effort`)
+turns the Qwen think span on or off, and `reasoning_budget` or
+`thinking_budget` caps it by forcing `</think>`. A closed span comes back as
+`reasoning_content` with the answer in `content`.
+
 ## Service units
 
 `systemd/hoshino.service` runs the CLI headless; `systemd/hoshino-serve.service`
