@@ -31,6 +31,11 @@ const BK: usize = 32;
 pub const FMT_Q4K: u32 = 0;
 pub const FMT_Q5K: u32 = 1;
 pub const FMT_Q6K: u32 = 2;
+/// Upstream Q2_0, group 64. Same tile as the K-quants: one scale, then the
+/// four 2-bit codes in a byte become `(code - 1) * d`.
+pub const FMT_Q2_0: u32 = 3;
+/// PQ2_0, group 128. Same code math as [`FMT_Q2_0`], different block length.
+pub const FMT_PQ2_0: u32 = 4;
 
 /// `true` when the tile grid covers the shape exactly. Ragged N or a K that is
 /// not a whole number of superblocks stays on the token-tile matmul.
@@ -51,7 +56,7 @@ pub fn launch(
     fmt: u32,
 ) {
     assert!(
-        covers(out_dim, in_dim) && m > 0 && fmt <= FMT_Q6K,
+        covers(out_dim, in_dim) && m > 0 && fmt <= FMT_PQ2_0,
         "kq_fma shape out={out_dim} in={in_dim} m={m} fmt={fmt}"
     );
     let tiles_n = (out_dim / BN) as u32;
@@ -133,7 +138,7 @@ pub fn short_launch(
     fmt: u32,
 ) {
     assert!(
-        short_covers(out_dim, in_dim, m) && fmt <= FMT_Q6K,
+        short_covers(out_dim, in_dim, m) && fmt <= FMT_PQ2_0,
         "short_row shape out={out_dim} in={in_dim} m={m} fmt={fmt}"
     );
     short_row::launch(
@@ -311,9 +316,34 @@ fn weight_at(w: &[u32], row: usize, e: usize, in_dim: usize, #[comptime] fmt: u3
         q4k_at(w, row, e, in_dim)
     } else if comptime!(fmt == FMT_Q5K) {
         q5k_at(w, row, e, in_dim)
+    } else if comptime!(fmt == FMT_Q2_0) {
+        q2_at(w, row, e, in_dim, 64usize, 18usize)
+    } else if comptime!(fmt == FMT_PQ2_0) {
+        q2_at(w, row, e, in_dim, 128usize, 34usize)
     } else {
         q6k_at(w, row, e, in_dim)
     }
+}
+
+/// One Q2_0 or PQ2_0 weight. The block scale sits on a 2-byte boundary
+/// (`18` and `34` are both `2 mod 4`), and the code is two bits.
+#[cube]
+fn q2_at(
+    w: &[u32],
+    row: usize,
+    e: usize,
+    in_dim: usize,
+    #[comptime] elems: usize,
+    #[comptime] block_bytes: usize,
+) -> f32 {
+    let nb = in_dim / elems;
+    let block = e / elems;
+    let ebase = e % elems;
+    let base = (row * nb + block) * block_bytes;
+    let d = f16_word_at(w, base);
+    let byte = u8_at(w, base + 2usize + ebase / 4usize);
+    let code = (byte >> u32::cast_from((ebase % 4usize) * 2usize)) & 3u32;
+    (f32::cast_from(code) - 1.0f32) * d
 }
 
 /// Stage 4×4 activation vec4s (four consecutive rows, four K) for this lane.
@@ -408,9 +438,39 @@ fn weight_four(
         q4k_four(w, row, e0, in_dim)
     } else if comptime!(fmt == FMT_Q5K) {
         q5k_four(w, row, e0, in_dim)
+    } else if comptime!(fmt == FMT_Q2_0) {
+        q2_four(w, row, e0, in_dim, 64usize, 18usize)
+    } else if comptime!(fmt == FMT_PQ2_0) {
+        q2_four(w, row, e0, in_dim, 128usize, 34usize)
     } else {
         q6k_four(w, row, e0, in_dim)
     }
+}
+
+/// Four Q2_0 or PQ2_0 weights. `e0` is a multiple of 4, so the four codes are
+/// one byte and the block scale is loaded once. Code `11` is `+2`, not zero.
+#[cube]
+fn q2_four(
+    w: &[u32],
+    row: usize,
+    e0: usize,
+    in_dim: usize,
+    #[comptime] elems: usize,
+    #[comptime] block_bytes: usize,
+) -> Vector<f32, Const<4>> {
+    let nb = in_dim / elems;
+    let block = e0 / elems;
+    let ebase = e0 % elems;
+    let base = (row * nb + block) * block_bytes;
+    let d = f16_word_at(w, base);
+    let byte = u8_at(w, base + 2usize + ebase / 4usize);
+    let mut out = Vector::<f32, Const<4>>::broadcast(0.0f32);
+    #[unroll]
+    for t in 0..4usize {
+        let code = (byte >> u32::cast_from(t * 2usize)) & 3u32;
+        out.insert(t, (f32::cast_from(code) - 1.0f32) * d);
+    }
+    out
 }
 
 #[cube]
@@ -819,6 +879,11 @@ mod tests {
         assert!(covers(2560, 9216));
         assert!(covers(8192, 2560));
         assert!(covers(4096, 2560));
+        // Bonsai 9B: qkv, both FFN mats, and the tied head.
+        assert!(covers(8192, 4096));
+        assert!(covers(12288, 4096));
+        assert!(covers(4096, 12288));
+        assert!(covers(248320, 4096));
         assert!(
             !covers(32, 2560),
             "32-wide rows use short_row, not the 64 tile"
@@ -1009,5 +1074,59 @@ mod tests {
         client.read_one(out6).expect("sync q6");
         let q6_ms = start.elapsed().as_secs_f64() * 1e3 / f64::from(reps);
         eprintln!("ffn_down {m}x{n2}x{k2}: kq_fma q6 {q6_ms:.2} ms");
+    }
+
+    fn q2_pattern(block_bytes: usize, elems: usize, out_dim: usize, in_dim: usize) -> Vec<u8> {
+        let nb = in_dim / elems;
+        // `word_at` reads the next word when a scale or code byte is unaligned.
+        let mut w = vec![0u8; out_dim * nb * block_bytes + 8];
+        for (i, b) in w.iter_mut().enumerate() {
+            *b = ((i * 17 + 3) % 251) as u8;
+        }
+        for b in 0..(out_dim * nb) {
+            let off = b * block_bytes;
+            w[off] = 0x00;
+            w[off + 1] = 0x3c;
+        }
+        w
+    }
+
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn kq_fma_q2_matches_f32_oracle() {
+        let client = crate::probe_client();
+        for (fmt, kind, bytes, elems) in [
+            (FMT_Q2_0, hoshino_num::ggml::Q2_0, 18usize, 64usize),
+            (FMT_PQ2_0, hoshino_num::ggml::PQ2_0, 34, 128),
+        ] {
+            for (m, n, k) in [
+                (5usize, 128usize, 256usize),
+                (128, 256, 512),
+                (130, 128, 2048),
+            ] {
+                let weights = q2_pattern(bytes, elems, n, k);
+                let x = pattern_acts(m, k);
+                let wh = client.create_from_slice(&weights);
+                let xbytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let xh = client.create_from_slice(&xbytes);
+                let out = client.empty(m * n * 4);
+                launch(&client, &wh, &xh, &out, n, k, m, fmt);
+                let got: Vec<f32> = client
+                    .read_one(out)
+                    .expect("read q2 tile")
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                for (t, r) in [(0usize, 0usize), (m / 2, n / 2), (m - 1, n - 1)] {
+                    let want = row_dot(kind, &weights, k, r, &x[t * k..(t + 1) * k]);
+                    let g = got[t * n + r];
+                    let tol = 2e-3 * (1.0 + want.abs());
+                    assert!(
+                        (g - want).abs() <= tol.max(2e-3),
+                        "fmt={fmt} m={m} n={n} k={k} t={t} r={r}: got {g} want {want}"
+                    );
+                }
+            }
+        }
     }
 }
