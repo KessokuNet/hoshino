@@ -3,11 +3,12 @@
 //! The device butterfly lives in `hoshino-kernels`. This module only checks the
 //! contract the GGUF declares and uploads the ±1 vectors.
 
-use cubecl_runtime::client::Client;
-use cubecl_runtime::server::Handle;
 use hoshino_gguf::loader::GgufFile;
+use hoshino_kernels::backend::{self, Tensor};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
+
+type Buf = Tensor<1>;
 
 /// Parsed `prism.hadamard` contract, with sign vectors already on the device.
 pub struct Hadamard {
@@ -23,13 +24,13 @@ pub struct Hadamard {
     /// the identity.
     pub gdn: Option<(usize, usize, usize)>,
     pub folded: HashSet<String>,
-    signs: BTreeMap<usize, Handle>,
+    signs: BTreeMap<usize, Buf>,
 }
 
 impl Hadamard {
     pub fn from_gguf(
         gguf: &GgufFile,
-        client: &Client,
+        device: &burn::tensor::Device,
         n_layer: usize,
         gdn: (usize, usize, usize),
     ) -> Result<Option<Self>, String> {
@@ -155,7 +156,7 @@ impl Hadamard {
                 Some(v) => v.clone(),
                 None => vec![1.0f32; width],
             };
-            signs.insert(width, upload(client, &vec));
+            signs.insert(width, upload(device, &vec));
         }
         Ok(Some(Self {
             block,
@@ -168,19 +169,15 @@ impl Hadamard {
         }))
     }
 
-    pub fn signs(&self, width: usize) -> Result<&Handle, String> {
+    pub fn signs(&self, width: usize) -> Result<&Buf, String> {
         self.signs
             .get(&width)
             .ok_or_else(|| format!("prism.hadamard has no sign vector for width {width}"))
     }
 }
 
-fn upload(client: &Client, values: &[f32]) -> Handle {
-    let mut bytes = Vec::with_capacity(values.len() * 4);
-    for v in values {
-        bytes.extend_from_slice(&v.to_le_bytes());
-    }
-    client.create_from_slice(&bytes)
+fn upload(device: &burn::tensor::Device, values: &[f32]) -> Buf {
+    backend::upload_f32(device, values)
 }
 
 fn sign_table(

@@ -1,15 +1,13 @@
 use super::hadamard::Hadamard;
 use crate::ModelArch;
-use cubecl::prelude::*;
-use cubecl_common::bytes::Bytes;
-use cubecl_runtime::client::Client;
-use cubecl_runtime::runtime::Runtime as _;
-use cubecl_runtime::server::Handle;
 use hoshino_gguf::loader::{GgufFile, metadata_u64};
-use hoshino_kernels::attention::DecodeScratch;
+use hoshino_kernels::backend::{self, Tensor};
 use hoshino_kernels::ops::Ops;
 use hoshino_kernels::quant;
 use hoshino_num::QuantFormat;
+
+/// One device buffer. Kernels still index it as raw words; Burn owns the allocation.
+type Buf = Tensor<1>;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
@@ -44,15 +42,13 @@ const Q2_TILE_MIN: usize = 32;
 const CUBEK_DECODE_MIN: usize = 128;
 const ARGMAX_CHUNKS: usize = 256;
 
-type Rt = cubecl::wgpu::WgpuRuntime<cubecl::wgpu::AutoCompiler>;
-
-pub fn test_client() -> Client {
-    Rt::client(&cubecl::wgpu::WgpuDevice::default())
+pub fn vulkan_device() -> burn::tensor::Device {
+    backend::vulkan_device()
 }
 
 #[derive(Clone)]
 pub struct Weight {
-    pub handle: Handle,
+    pub handle: Buf,
     pub format: QuantFormat,
     pub in_dim: usize,
     pub out_dim: usize,
@@ -137,77 +133,79 @@ impl ModelArch for Qwen35Arch {
 }
 
 pub struct Inference {
-    client: Client,
+    /// Where the activations live. KV moves off this device in the host-RAM split.
+    device: burn::tensor::Device,
     pub ctx: usize,
     pub eos_id: u32,
     weights: HashMap<String, Weight>,
-    ids: Handle,
-    tok_out: Handle,
+    ids: Buf,
+    tok_out: Buf,
     // activations, allocated once
-    hidden: Handle,
-    norm: Handle,
-    proj_out: Handle,
-    gate: Handle,
-    up: Handle,
-    mid: Handle,
-    ffn_out: Handle,
+    hidden: Buf,
+    norm: Buf,
+    proj_out: Buf,
+    gate: Buf,
+    up: Buf,
+    mid: Buf,
+    /// Allocated with the other activations. The down projection writes `proj_out`.
+    #[allow(dead_code)]
+    ffn_out: Buf,
     // attention
-    qfull: Handle,
-    qnorm: Handle,
-    kraw: Handle,
-    knorm: Handle,
-    vattn: Handle,
-    attn_raw: Handle,
-    attn_gated: Handle,
-    scores: Handle,
+    qfull: Buf,
+    qnorm: Buf,
+    kraw: Buf,
+    knorm: Buf,
+    vattn: Buf,
+    attn_raw: Buf,
+    attn_gated: Buf,
+    scores: Buf,
     // normed queries and cubek's prefill output, token-major
-    bqnorm: Handle,
-    battn: Handle,
-    attn_scratch: DecodeScratch,
+    bqnorm: Buf,
+    battn: Buf,
     // prefill scratch, token-major, one slot per PREFILL_CHUNK token
-    bh: Handle,
-    bn: Handle,
-    bq: Handle,
-    bqs: Handle,
+    bh: Buf,
+    bn: Buf,
+    bq: Buf,
+    bqs: Buf,
     /// Q8-rounded activations for the Q2/PQ2 prefill tile, which dots f32.
-    bqact: Handle,
-    bproj: Handle,
-    bqkv: Handle,
-    bz: Handle,
-    bk: Handle,
-    bv: Handle,
-    bbeta: Handle,
-    balpha: Handle,
-    bo: Handle,
-    bo2: Handle,
-    bmid: Handle,
+    bqact: Buf,
+    bproj: Buf,
+    bqkv: Buf,
+    bz: Buf,
+    bk: Buf,
+    bv: Buf,
+    bbeta: Buf,
+    balpha: Buf,
+    bo: Buf,
+    bo2: Buf,
+    bmid: Buf,
     // gated delta net
-    qkv: Handle,
-    z: Handle,
-    beta_in: Handle,
-    alpha_in: Handle,
-    beta: Handle,
-    decay: Handle,
-    conv_q: Handle,
-    conv_k: Handle,
-    conv_v: Handle,
-    gdn_q: Handle,
-    gdn_k: Handle,
-    gdn_y: Handle,
-    gdn_inv: Handle,
-    gdn_norm: Handle,
+    qkv: Buf,
+    z: Buf,
+    beta_in: Buf,
+    alpha_in: Buf,
+    beta: Buf,
+    decay: Buf,
+    conv_q: Buf,
+    conv_k: Buf,
+    conv_v: Buf,
+    gdn_q: Buf,
+    gdn_k: Buf,
+    gdn_y: Buf,
+    gdn_inv: Buf,
+    gdn_norm: Buf,
     // quantized activation (Q8 values + per-32-block scales); every matvec
     // reads the activation through these two buffers
-    qact: Handle,
-    qact_scale: Handle,
+    qact: Buf,
+    qact_scale: Buf,
     // output
-    logits: Handle,
-    argmax_vals: Handle,
-    argmax_idxs: Handle,
+    logits: Buf,
+    argmax_vals: Buf,
+    argmax_idxs: Buf,
     // per layer state
-    kv_cache: HashMap<usize, (Handle, Handle)>,
-    gdn_state: HashMap<usize, Handle>,
-    conv_ring: HashMap<usize, Handle>,
+    kv_cache: HashMap<usize, (Buf, Buf)>,
+    gdn_state: HashMap<usize, Buf>,
+    conv_ring: HashMap<usize, Buf>,
     pub kv_ops: u64,
     pub sampler_calls: u64,
     n_embd: usize,
@@ -218,8 +216,8 @@ pub struct Inference {
     prefix: Option<crate::prefix::Cache>,
 }
 
-fn alloc_f32(client: &Client, n: usize) -> Handle {
-    client.empty(n * size_of::<f32>())
+fn alloc_f32(device: &burn::tensor::Device, n: usize) -> Buf {
+    backend::alloc_f32(device, n)
 }
 
 fn same(gguf: &GgufFile, key: &str, want: usize) -> Result<(), String> {
@@ -229,14 +227,6 @@ fn same(gguf: &GgufFile, key: &str, want: usize) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn f32_bytes(values: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(values.len() * 4);
-    for v in values {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    out
 }
 
 pub fn vram_used_mb() -> f64 {
@@ -274,7 +264,7 @@ impl Inference {
                 "qwen35 shape embd={n_embd} ffn={n_ff} is not a multiple of 32, or ffn is narrower than the conv"
             ));
         }
-        let client = Rt::client(&cubecl::wgpu::WgpuDevice::default());
+        let device = backend::vulkan_device();
         let file =
             std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
         let map = unsafe { memmap2::Mmap::map(&file) }
@@ -297,7 +287,7 @@ impl Inference {
             // loaders read across word boundaries (`hoshino_num::cube::word_at`).
             let mut padded = map[start..end].to_vec();
             padded.extend_from_slice(&[0u8; 4]);
-            let handle = client.create_from_slice(&padded);
+            let handle = backend::upload_bytes(&device, &padded);
             drop(padded);
             weights.insert(
                 t.name.clone(),
@@ -314,30 +304,28 @@ impl Inference {
         }
         drop(map);
 
-        let ids = client.create_from_slice(&vec![0u8; ctx * 4]);
-        let tok_out = client.create_from_slice(&[0u8; 4]);
+        let ids = backend::upload_bytes(&device, &vec![0u8; ctx * 4]);
+        let tok_out = backend::upload_bytes(&device, &[0u8; 4]);
 
         let mut kv_cache = HashMap::new();
         let mut state = HashMap::new();
         let mut ring = HashMap::new();
         for il in 0..N_LAYER {
             if (il + 1) % FULL_ATTN_INTERVAL == 0 {
-                let k = alloc_f32(&client, ctx * N_KV * HEAD_DIM);
-                let v = alloc_f32(&client, ctx * N_KV * HEAD_DIM);
-                Ops::zero(&client, &k, ctx * N_KV * HEAD_DIM);
-                Ops::zero(&client, &v, ctx * N_KV * HEAD_DIM);
+                let n = ctx * N_KV * HEAD_DIM;
+                let k = backend::zero(alloc_f32(&device, n), n);
+                let v = backend::zero(alloc_f32(&device, n), n);
                 kv_cache.insert(il, (k, v));
             } else {
-                let s = alloc_f32(&client, N_V_HEADS * GDN_DIM * GDN_DIM);
-                let r = alloc_f32(&client, 4 * CONV_CHANNELS);
-                Ops::zero(&client, &s, N_V_HEADS * GDN_DIM * GDN_DIM);
-                Ops::zero(&client, &r, 4 * CONV_CHANNELS);
+                let sn = N_V_HEADS * GDN_DIM * GDN_DIM;
+                let rn = 4 * CONV_CHANNELS;
+                let s = backend::zero(alloc_f32(&device, sn), sn);
+                let r = backend::zero(alloc_f32(&device, rn), rn);
                 state.insert(il, s);
                 ring.insert(il, r);
             }
         }
 
-        let c = &client;
         let output_name = if weights.contains_key("output.weight") {
             "output.weight"
         } else {
@@ -345,71 +333,70 @@ impl Inference {
         };
         let n_vocab = weights.get(output_name).map(|w| w.out_dim).unwrap_or(VOCAB);
         let hadamard =
-            Hadamard::from_gguf(gguf, &client, N_LAYER, (VALUE_DIM, N_V_HEADS, N_K_HEADS))?;
+            Hadamard::from_gguf(gguf, &device, N_LAYER, (VALUE_DIM, N_V_HEADS, N_K_HEADS))?;
         let hadamard_v = metadata_u64(&gguf.metadata, "prism.hadamard.version").unwrap_or(0);
         let arch = format!(
             "qwen35 embd={n_embd} ff={n_ff} vocab={n_vocab} layers={N_LAYER} heads={N_HEADS} kv={N_KV} hd={HEAD_DIM} kh={N_K_HEADS} vh={N_V_HEADS} gdn={GDN_DIM} conv={CONV_CHANNELS} full={FULL_ATTN_INTERVAL} hadamard={hadamard_v}"
         );
         let prefix = crate::prefix::Cache::from_env(path, gguf, &arch);
         let inf = Self {
-            client: client.clone(),
+            device: device.clone(),
             ctx,
             eos_id,
             weights,
             ids,
             tok_out,
-            hidden: alloc_f32(c, n_embd),
-            norm: alloc_f32(c, n_embd),
-            proj_out: alloc_f32(c, n_embd),
-            gate: alloc_f32(c, n_ff),
-            up: alloc_f32(c, n_ff),
-            mid: alloc_f32(c, n_ff),
-            ffn_out: alloc_f32(c, n_embd),
-            qfull: alloc_f32(c, N_HEADS * HEAD_DIM * 2),
-            qnorm: alloc_f32(c, N_HEADS * HEAD_DIM),
-            kraw: alloc_f32(c, N_KV * HEAD_DIM),
-            knorm: alloc_f32(c, N_KV * HEAD_DIM),
-            vattn: alloc_f32(c, N_KV * HEAD_DIM),
-            attn_raw: alloc_f32(c, N_HEADS * HEAD_DIM),
-            attn_gated: alloc_f32(c, N_HEADS * HEAD_DIM),
-            scores: alloc_f32(c, N_HEADS * ctx),
-            bqnorm: alloc_f32(c, PREFILL_CHUNK * N_HEADS * HEAD_DIM),
-            battn: alloc_f32(c, PREFILL_CHUNK * N_HEADS * HEAD_DIM),
-            attn_scratch: DecodeScratch::new(),
-            bh: alloc_f32(c, PREFILL_CHUNK * n_embd),
-            bn: alloc_f32(c, PREFILL_CHUNK * n_embd),
-            bq: alloc_f32(c, PREFILL_CHUNK * n_ff),
-            bqs: alloc_f32(c, PREFILL_CHUNK * (n_ff / 32)),
-            bqact: alloc_f32(c, PREFILL_CHUNK * n_ff),
-            bproj: alloc_f32(c, PREFILL_CHUNK * n_embd),
-            bqkv: alloc_f32(c, PREFILL_CHUNK * CONV_CHANNELS),
-            bz: alloc_f32(c, PREFILL_CHUNK * VALUE_DIM),
-            bk: alloc_f32(c, PREFILL_CHUNK * N_KV * HEAD_DIM),
-            bv: alloc_f32(c, PREFILL_CHUNK * N_KV * HEAD_DIM),
-            bbeta: alloc_f32(c, PREFILL_CHUNK * N_V_HEADS),
-            balpha: alloc_f32(c, PREFILL_CHUNK * N_V_HEADS),
-            bo: alloc_f32(c, PREFILL_CHUNK * n_ff),
-            bo2: alloc_f32(c, PREFILL_CHUNK * n_ff),
-            bmid: alloc_f32(c, PREFILL_CHUNK * n_ff),
-            qkv: alloc_f32(c, CONV_CHANNELS),
-            z: alloc_f32(c, VALUE_DIM),
-            beta_in: alloc_f32(c, N_V_HEADS),
-            alpha_in: alloc_f32(c, N_V_HEADS),
-            beta: alloc_f32(c, N_V_HEADS),
-            decay: alloc_f32(c, N_V_HEADS),
-            conv_q: alloc_f32(c, KEY_DIM),
-            conv_k: alloc_f32(c, KEY_DIM),
-            conv_v: alloc_f32(c, VALUE_DIM),
-            gdn_q: alloc_f32(c, KEY_DIM),
-            gdn_k: alloc_f32(c, KEY_DIM),
-            gdn_y: alloc_f32(c, VALUE_DIM),
-            gdn_inv: alloc_f32(c, N_V_HEADS),
-            gdn_norm: alloc_f32(c, VALUE_DIM),
-            qact: alloc_f32(c, n_ff),
-            qact_scale: alloc_f32(c, n_ff / 32),
-            logits: alloc_f32(c, n_vocab),
-            argmax_vals: alloc_f32(c, ARGMAX_CHUNKS),
-            argmax_idxs: alloc_f32(c, ARGMAX_CHUNKS),
+            hidden: alloc_f32(&device, n_embd),
+            norm: alloc_f32(&device, n_embd),
+            proj_out: alloc_f32(&device, n_embd),
+            gate: alloc_f32(&device, n_ff),
+            up: alloc_f32(&device, n_ff),
+            mid: alloc_f32(&device, n_ff),
+            ffn_out: alloc_f32(&device, n_embd),
+            qfull: alloc_f32(&device, N_HEADS * HEAD_DIM * 2),
+            qnorm: alloc_f32(&device, N_HEADS * HEAD_DIM),
+            kraw: alloc_f32(&device, N_KV * HEAD_DIM),
+            knorm: alloc_f32(&device, N_KV * HEAD_DIM),
+            vattn: alloc_f32(&device, N_KV * HEAD_DIM),
+            attn_raw: alloc_f32(&device, N_HEADS * HEAD_DIM),
+            attn_gated: alloc_f32(&device, N_HEADS * HEAD_DIM),
+            scores: alloc_f32(&device, N_HEADS * ctx),
+            bqnorm: alloc_f32(&device, PREFILL_CHUNK * N_HEADS * HEAD_DIM),
+            battn: alloc_f32(&device, PREFILL_CHUNK * N_HEADS * HEAD_DIM),
+            bh: alloc_f32(&device, PREFILL_CHUNK * n_embd),
+            bn: alloc_f32(&device, PREFILL_CHUNK * n_embd),
+            bq: alloc_f32(&device, PREFILL_CHUNK * n_ff),
+            bqs: alloc_f32(&device, PREFILL_CHUNK * (n_ff / 32)),
+            bqact: alloc_f32(&device, PREFILL_CHUNK * n_ff),
+            bproj: alloc_f32(&device, PREFILL_CHUNK * n_embd),
+            bqkv: alloc_f32(&device, PREFILL_CHUNK * CONV_CHANNELS),
+            bz: alloc_f32(&device, PREFILL_CHUNK * VALUE_DIM),
+            bk: alloc_f32(&device, PREFILL_CHUNK * N_KV * HEAD_DIM),
+            bv: alloc_f32(&device, PREFILL_CHUNK * N_KV * HEAD_DIM),
+            bbeta: alloc_f32(&device, PREFILL_CHUNK * N_V_HEADS),
+            balpha: alloc_f32(&device, PREFILL_CHUNK * N_V_HEADS),
+            bo: alloc_f32(&device, PREFILL_CHUNK * n_ff),
+            bo2: alloc_f32(&device, PREFILL_CHUNK * n_ff),
+            bmid: alloc_f32(&device, PREFILL_CHUNK * n_ff),
+            qkv: alloc_f32(&device, CONV_CHANNELS),
+            z: alloc_f32(&device, VALUE_DIM),
+            beta_in: alloc_f32(&device, N_V_HEADS),
+            alpha_in: alloc_f32(&device, N_V_HEADS),
+            beta: alloc_f32(&device, N_V_HEADS),
+            decay: alloc_f32(&device, N_V_HEADS),
+            conv_q: alloc_f32(&device, KEY_DIM),
+            conv_k: alloc_f32(&device, KEY_DIM),
+            conv_v: alloc_f32(&device, VALUE_DIM),
+            gdn_q: alloc_f32(&device, KEY_DIM),
+            gdn_k: alloc_f32(&device, KEY_DIM),
+            gdn_y: alloc_f32(&device, VALUE_DIM),
+            gdn_inv: alloc_f32(&device, N_V_HEADS),
+            gdn_norm: alloc_f32(&device, VALUE_DIM),
+            qact: alloc_f32(&device, n_ff),
+            qact_scale: alloc_f32(&device, n_ff / 32),
+            logits: alloc_f32(&device, n_vocab),
+            argmax_vals: alloc_f32(&device, ARGMAX_CHUNKS),
+            argmax_idxs: alloc_f32(&device, ARGMAX_CHUNKS),
             kv_cache,
             gdn_state: state,
             conv_ring: ring,
@@ -431,35 +418,28 @@ impl Inference {
             .is_some_and(|h| h.folded.contains(name))
     }
 
-    /// Forward Hadamard of `rows` contiguous vectors of `width`, in place.
-    fn fold_rows(&self, buf: &Handle, rows: usize, width: usize) -> Result<(), String> {
+    /// Forward Hadamard of `rows` contiguous vectors of `width`.
+    fn fold_rows(&self, buf: Buf, rows: usize, width: usize) -> Result<Buf, String> {
         let Some(h) = &self.hadamard else {
-            return Ok(());
+            return Ok(buf);
         };
-        let signs = h.signs(width)?;
-        Ops::hadamard(
-            &self.client,
-            buf,
-            signs,
-            rows,
-            width,
-            h.block,
-            h.signs_after,
-        );
-        Ok(())
+        let signs = h.signs(width)?.clone();
+        let block = h.block;
+        let after = h.signs_after;
+        Ok(backend::hadamard(buf, signs, rows, width, block, after))
     }
 
     /// Inverse Hadamard (`D·H`) of an embedding row. No-op without a latent table.
-    fn unfold_rows(&self, buf: &Handle, rows: usize, width: usize) -> Result<(), String> {
+    fn unfold_rows(&self, buf: Buf, rows: usize, width: usize) -> Result<Buf, String> {
         let Some(h) = &self.hadamard else {
-            return Ok(());
+            return Ok(buf);
         };
         if !h.latent_embd {
-            return Ok(());
+            return Ok(buf);
         }
-        let signs = h.signs(width)?;
-        Ops::hadamard(&self.client, buf, signs, rows, width, h.block, true);
-        Ok(())
+        let signs = h.signs(width)?.clone();
+        let block = h.block;
+        Ok(backend::hadamard(buf, signs, rows, width, block, true))
     }
 
     fn weight(&self, name: &str) -> Result<&Weight, String> {
@@ -471,51 +451,58 @@ impl Inference {
     /// Q8-quantize an activation vector into the shared `qact` buffers for
     /// the matvecs that follow it. One quantization serves every matvec that
     /// reads the same vector.
-    fn quantize_act(&self, x: &Handle, n: usize) {
-        Ops::quantize_q8(&self.client, x, &self.qact, &self.qact_scale, n);
+    fn quantize_act(&mut self, x: Buf, n: usize) {
+        let (q, scale) = backend::quantize_q8(x, self.qact.clone(), self.qact_scale.clone(), n);
+        self.qact = q;
+        self.qact_scale = scale;
     }
 
     /// Quantized matvec against the current `qact` activation.
-    fn matvec(&self, name: &str, out: &Handle) -> Result<(), String> {
+    fn matvec(&self, name: &str, out: Buf) -> Result<Buf, String> {
         let w = self.weight(name)?;
         if w.format == QuantFormat::F32 {
             return Err(format!(
                 "{name} is f32; matvec would read the quantized activation"
             ));
         }
-        Ops::matvec(
-            &self.client,
-            w.format,
-            &w.handle,
-            &self.qact,
-            &self.qact_scale,
+        Ok(backend::matvec(
+            w.format.kind,
+            w.handle.clone(),
+            self.qact.clone(),
+            self.qact_scale.clone(),
             out,
             w.out_dim,
             w.in_dim,
-        );
-        Ok(())
+        ))
     }
 
     /// One token of `act` (f32) against `name`. F32 weights read `act`; every
     /// other format quantizes it into `qact` first.
-    fn matvec_act(&self, name: &str, act: &Handle, out: &Handle) -> Result<(), String> {
-        let w = self.weight(name)?;
-        if w.format == QuantFormat::F32 {
-            Ops::matvec(
-                &self.client,
-                w.format,
-                &w.handle,
-                act,
-                &self.qact_scale,
-                out,
+    fn matvec_act(&mut self, name: &str, act: Buf, out: Buf) -> Result<Buf, String> {
+        let (kind, weight, out_dim, in_dim, f32_weight) = {
+            let w = self.weight(name)?;
+            (
+                w.format.kind,
+                w.handle.clone(),
                 w.out_dim,
                 w.in_dim,
-            );
+                w.format == QuantFormat::F32,
+            )
+        };
+        if f32_weight {
+            Ok(backend::matvec(
+                kind,
+                weight,
+                act,
+                self.qact_scale.clone(),
+                out,
+                out_dim,
+                in_dim,
+            ))
         } else {
-            self.quantize_act(act, w.in_dim);
-            self.matvec(name, out)?;
+            self.quantize_act(act, in_dim);
+            self.matvec(name, out)
         }
-        Ok(())
     }
 
     pub fn device_weights_bytes(&self) -> usize {
@@ -523,17 +510,24 @@ impl Inference {
     }
 
     pub fn reset_state(&mut self) {
-        let c = &self.client;
-        let ctx = self.ctx;
-        for (k, v) in self.kv_cache.values() {
-            Ops::zero(c, k, ctx * N_KV * HEAD_DIM);
-            Ops::zero(c, v, ctx * N_KV * HEAD_DIM);
+        let kv_n = self.ctx * N_KV * HEAD_DIM;
+        let layers: Vec<usize> = self.kv_cache.keys().copied().collect();
+        for il in layers {
+            let (k, v) = self.kv_cache.remove(&il).expect("kv layer");
+            self.kv_cache
+                .insert(il, (backend::zero(k, kv_n), backend::zero(v, kv_n)));
         }
-        for s in self.gdn_state.values() {
-            Ops::zero(c, s, N_V_HEADS * GDN_DIM * GDN_DIM);
+        let gdn_n = N_V_HEADS * GDN_DIM * GDN_DIM;
+        let linear: Vec<usize> = self.gdn_state.keys().copied().collect();
+        for il in linear {
+            let s = self.gdn_state.remove(&il).expect("gdn state");
+            self.gdn_state.insert(il, backend::zero(s, gdn_n));
         }
-        for r in self.conv_ring.values() {
-            Ops::zero(c, r, 4 * CONV_CHANNELS);
+        let conv_n = 4 * CONV_CHANNELS;
+        let rings: Vec<usize> = self.conv_ring.keys().copied().collect();
+        for il in rings {
+            let r = self.conv_ring.remove(&il).expect("conv ring");
+            self.conv_ring.insert(il, backend::zero(r, conv_n));
         }
         self.kv_ops = 0;
         self.sampler_calls = 0;
@@ -607,7 +601,7 @@ impl Inference {
     fn write_snapshot(&mut self, snap: &crate::prefix::Snapshot) -> Result<(), String> {
         // `reset_state` only queued the clears. Finish them before the copy, or
         // a clear can land on top of the restored prefix.
-        let _ = self.client.read_one(self.tok_out.clone());
+        let _ = backend::read_u32(&self.tok_out, 1);
         let expect = snap.n_tokens as usize * N_KV * HEAD_DIM;
         let mut kv_layers: Vec<usize> = self.kv_cache.keys().copied().collect();
         kv_layers.sort();
@@ -617,12 +611,9 @@ impl Inference {
             if k.len() != expect || v.len() != expect {
                 return Err(format!("kv layer {il} length"));
             }
-            let (kh, vh) = {
-                let (k, v) = &self.kv_cache[&il];
-                (k.clone(), v.clone())
-            };
-            self.write_f32(&kh, &k);
-            self.write_f32(&vh, &v);
+            let (kh, vh) = self.kv_cache.remove(&il).expect("kv layer");
+            self.kv_cache
+                .insert(il, (backend::write_f32(kh, &k), backend::write_f32(vh, &v)));
         }
         let gdn_n = N_V_HEADS * GDN_DIM * GDN_DIM;
         let conv_n = 4 * CONV_CHANNELS;
@@ -634,50 +625,28 @@ impl Inference {
             if state.len() != gdn_n || ring.len() != conv_n {
                 return Err(format!("gdn layer {il} length"));
             }
-            let (sh, rh) = (self.gdn_state[&il].clone(), self.conv_ring[&il].clone());
-            self.write_f32(&sh, &state);
-            self.write_f32(&rh, &ring);
+            let sh = self.gdn_state.remove(&il).expect("gdn state");
+            let rh = self.conv_ring.remove(&il).expect("conv ring");
+            self.gdn_state.insert(il, backend::write_f32(sh, &state));
+            self.conv_ring.insert(il, backend::write_f32(rh, &ring));
         }
-        let tok = snap.token()?.to_le_bytes();
-        self.client
-            .write(&self.tok_out, Bytes::from_elems(tok.to_vec()));
+        let tok = snap.token()?;
+        self.tok_out = backend::write_u32(self.tok_out.clone(), &[tok]);
         Ok(())
     }
 
-    fn read_f32(&self, handle: &Handle, n: usize) -> Result<Vec<f32>, String> {
-        let bytes: Vec<u8> = self
-            .client
-            .read_one(handle.clone())
-            .map(|b| b.to_vec())
-            .unwrap_or_default();
-        let need = n * 4;
-        if bytes.len() < need {
-            return Err(format!(
-                "device buffer has {} bytes, need {need}",
-                bytes.len()
-            ));
-        }
-        Ok(bytes[..need]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
-    }
-
-    fn write_f32(&self, handle: &Handle, vals: &[f32]) {
-        let mut bytes = Vec::with_capacity(vals.len() * 4);
-        for v in vals {
-            bytes.extend_from_slice(&v.to_le_bytes());
-        }
-        self.client.write(handle, Bytes::from_elems(bytes));
+    fn read_f32(&self, buf: &Buf, n: usize) -> Result<Vec<f32>, String> {
+        backend::read_f32(buf, n)
     }
 
     pub fn set_ids(&mut self, ids: &[u32]) {
-        let mut bytes = Vec::with_capacity(self.ctx * 4);
-        for id in ids {
-            bytes.extend_from_slice(&id.to_le_bytes());
-        }
-        bytes.resize(self.ctx * 4, 0);
-        self.ids = self.client.create_from_slice(&bytes);
+        let mut padded = ids.to_vec();
+        padded.resize(self.ctx, 0);
+        self.ids = backend::write_u32(self.ids.clone(), &padded);
+    }
+
+    pub fn device(&self) -> &burn::tensor::Device {
+        &self.device
     }
 
     pub fn forward_for_test(&mut self, pos: usize) -> Result<(), String> {
@@ -685,22 +654,20 @@ impl Inference {
     }
 
     fn forward(&mut self, pos: usize) -> Result<(), String> {
-        let c = self.client.clone();
-        let c = &c;
         let n = pos + 1;
 
-        self.embed_at(c, pos)?;
-        self.unfold_rows(&self.hidden, 1, self.n_embd)?;
+        self.embed_at(pos)?;
+        self.hidden = self.unfold_rows(self.hidden.clone(), 1, self.n_embd)?;
 
         for il in 0..N_LAYER {
             let recurrent = (il + 1) % FULL_ATTN_INTERVAL != 0;
             let attn_norm = format!("blk.{il}.attn_norm.weight");
             let post_norm = format!("blk.{il}.post_attention_norm.weight");
-            Ops::rms_norm_heads(
-                c,
-                &self.hidden,
-                &self.weight(&attn_norm)?.handle,
-                &self.norm,
+            let w = self.weight(&attn_norm)?.handle.clone();
+            self.norm = backend::rms_norm_heads(
+                self.hidden.clone(),
+                w,
+                self.norm.clone(),
                 1,
                 self.n_embd,
                 self.n_embd,
@@ -712,18 +679,22 @@ impl Inference {
             } else {
                 let qname = format!("blk.{il}.attn_q.weight");
                 if self.wants_fold(&qname) {
-                    self.fold_rows(&self.norm, 1, self.n_embd)?;
+                    self.norm = self.fold_rows(self.norm.clone(), 1, self.n_embd)?;
                 }
-                self.quantize_act(&self.norm, self.n_embd);
+                {
+                    let x = self.norm.clone();
+                    self.quantize_act(x, self.n_embd);
+                }
                 self.full_attn_layer(il, pos, n)?;
             }
-            Ops::add_inplace(c, &self.hidden, &self.proj_out, self.n_embd);
+            self.hidden =
+                backend::add_inplace(self.hidden.clone(), self.proj_out.clone(), self.n_embd);
 
-            Ops::rms_norm_heads(
-                c,
-                &self.hidden,
-                &self.weight(&post_norm)?.handle,
-                &self.norm,
+            let w = self.weight(&post_norm)?.handle.clone();
+            self.norm = backend::rms_norm_heads(
+                self.hidden.clone(),
+                w,
+                self.norm.clone(),
                 1,
                 self.n_embd,
                 self.n_embd,
@@ -731,32 +702,42 @@ impl Inference {
             );
             let gate = format!("blk.{il}.ffn_gate.weight");
             if self.wants_fold(&gate) {
-                self.fold_rows(&self.norm, 1, self.n_embd)?;
+                self.norm = self.fold_rows(self.norm.clone(), 1, self.n_embd)?;
             }
-            self.quantize_act(&self.norm, self.n_embd);
-            self.matvec(&gate, &self.gate)?;
-            self.matvec(&format!("blk.{il}.ffn_up.weight"), &self.up)?;
-            Ops::swiglu(c, &self.gate, &self.up, &self.mid, self.n_ff);
+            {
+                let x = self.norm.clone();
+                self.quantize_act(x, self.n_embd);
+            }
+            self.gate = self.matvec(&gate, self.gate.clone())?;
+            self.up = self.matvec(&format!("blk.{il}.ffn_up.weight"), self.up.clone())?;
+            self.mid = backend::swiglu_into(
+                self.gate.clone(),
+                self.up.clone(),
+                self.mid.clone(),
+                self.n_ff,
+            );
             let down = format!("blk.{il}.ffn_down.weight");
             if self.wants_fold(&down) {
-                self.fold_rows(&self.mid, 1, self.n_ff)?;
+                self.mid = self.fold_rows(self.mid.clone(), 1, self.n_ff)?;
             }
-            self.quantize_act(&self.mid, self.n_ff);
-            self.matvec(&down, &self.proj_out)?;
-            Ops::add_inplace(c, &self.hidden, &self.proj_out, self.n_embd);
+            {
+                let x = self.mid.clone();
+                self.quantize_act(x, self.n_ff);
+            }
+            self.proj_out = self.matvec(&down, self.proj_out.clone())?;
+            self.hidden =
+                backend::add_inplace(self.hidden.clone(), self.proj_out.clone(), self.n_embd);
         }
 
         self.output_head()
     }
 
     fn output_head(&mut self) -> Result<(), String> {
-        let c = self.client.clone();
-        let c = &c;
-        Ops::rms_norm_heads(
-            c,
-            &self.hidden,
-            &self.weight("output_norm.weight")?.handle,
-            &self.norm,
+        let w = self.weight("output_norm.weight")?.handle.clone();
+        self.norm = backend::rms_norm_heads(
+            self.hidden.clone(),
+            w,
+            self.norm.clone(),
             1,
             self.n_embd,
             self.n_embd,
@@ -767,26 +748,35 @@ impl Inference {
         // list, but it was stored in that basis, so the residual is folded.
         let tied = self.hadamard.as_ref().is_some_and(|h| h.fold_head);
         if tied || self.wants_fold(&head_name) {
-            self.fold_rows(&self.norm, 1, self.n_embd)?;
+            self.norm = self.fold_rows(self.norm.clone(), 1, self.n_embd)?;
         }
-        self.quantize_act(&self.norm, self.n_embd);
-        let head = self.weight(&head_name)?;
-        Ops::matvec(
-            c,
-            head.format,
-            &head.handle,
-            &self.qact,
-            &self.qact_scale,
-            &self.logits,
-            head.out_dim,
-            head.in_dim,
+        {
+            let x = self.norm.clone();
+            self.quantize_act(x, self.n_embd);
+        }
+        let (kind, weight, out_dim, in_dim) = {
+            let head = self.weight(&head_name)?;
+            (
+                head.format.kind,
+                head.handle.clone(),
+                head.out_dim,
+                head.in_dim,
+            )
+        };
+        self.logits = backend::matvec(
+            kind,
+            weight,
+            self.qact.clone(),
+            self.qact_scale.clone(),
+            self.logits.clone(),
+            out_dim,
+            in_dim,
         );
-        Ops::argmax(
-            c,
-            &self.logits,
-            &self.argmax_vals,
-            &self.argmax_idxs,
-            &self.tok_out,
+        self.tok_out = backend::argmax(
+            self.logits.clone(),
+            self.argmax_vals.clone(),
+            self.argmax_idxs.clone(),
+            self.tok_out.clone(),
             self.n_vocab,
             ARGMAX_CHUNKS,
         );
@@ -802,32 +792,40 @@ impl Inference {
     /// activation. Ragged shapes quantize to Q8 and use the token-tile matmul.
     /// F32 is a GEMV per token. The dequantized matrix is never stored.
     fn project(
-        &self,
+        &mut self,
         name: &str,
-        act: &Handle,
-        q: &Handle,
-        qs: &Handle,
-        out: &Handle,
+        act: Buf,
+        mut q: Buf,
+        mut qs: Buf,
+        mut out: Buf,
         count: usize,
-    ) -> Result<(), String> {
+    ) -> Result<(Buf, Buf, Buf), String> {
         let (fmt, handle, out_dim, in_dim) = {
             let w = self.weight(name)?;
             (w.format, w.handle.clone(), w.out_dim, w.in_dim)
         };
-        let c = &self.client;
+        let kind = fmt.kind;
         match fmt {
             QuantFormat::Q4_K | QuantFormat::Q5_K | QuantFormat::Q6_K
                 if Ops::prefill_gemm_covers(out_dim, in_dim, count) =>
             {
-                Ops::kq_fma(c, fmt, &handle, act, out, out_dim, in_dim, count);
+                out = backend::kq_fma(kind, handle, act, out, out_dim, in_dim, count);
             }
             QuantFormat::Q2_0 | QuantFormat::PQ2_0
                 if count >= Q2_TILE_MIN && Ops::prefill_gemm_covers(out_dim, in_dim, count) =>
             {
                 let n = count * in_dim;
-                Ops::quantize_q8(c, act, q, qs, n);
-                Ops::dequant_q8(c, q, qs, &self.bqact, n);
-                Ops::kq_fma(c, fmt, &handle, &self.bqact, out, out_dim, in_dim, count);
+                (q, qs) = backend::quantize_q8(act, q, qs, n);
+                self.bqact = backend::dequant_q8(q.clone(), qs.clone(), self.bqact.clone(), n);
+                out = backend::kq_fma(
+                    kind,
+                    handle,
+                    self.bqact.clone(),
+                    out,
+                    out_dim,
+                    in_dim,
+                    count,
+                );
             }
             QuantFormat::Q4_K
             | QuantFormat::Q5_K
@@ -836,30 +834,39 @@ impl Inference {
             | QuantFormat::Q4_0
             | QuantFormat::Q2_0
             | QuantFormat::PQ2_0 => {
-                Ops::quantize_q8(c, act, q, qs, count * in_dim);
-                Ops::matmul(c, fmt, &handle, q, qs, out, out_dim, in_dim, count);
+                (q, qs) = backend::quantize_q8(act, q, qs, count * in_dim);
+                out = backend::matmul(
+                    kind,
+                    handle,
+                    q.clone(),
+                    qs.clone(),
+                    out,
+                    out_dim,
+                    in_dim,
+                    count,
+                );
             }
             QuantFormat::F32 => {
                 for t in 0..count {
-                    Ops::copy_f32(c, act, t * in_dim, &self.mid, 0, in_dim);
-                    Ops::matvec(
-                        c,
-                        fmt,
-                        &handle,
-                        &self.mid,
-                        &self.qact_scale,
-                        &self.gate,
+                    self.mid =
+                        backend::copy_f32(act.clone(), t * in_dim, self.mid.clone(), 0, in_dim);
+                    self.gate = backend::matvec(
+                        kind,
+                        handle.clone(),
+                        self.mid.clone(),
+                        self.qact_scale.clone(),
+                        self.gate.clone(),
                         out_dim,
                         in_dim,
                     );
-                    Ops::copy_f32(c, &self.gate, 0, out, t * out_dim, out_dim);
+                    out = backend::copy_f32(self.gate.clone(), 0, out, t * out_dim, out_dim);
                 }
             }
             other => {
                 return Err(format!("{name}: no prefill matmul for {}", other.name));
             }
         }
-        Ok(())
+        Ok((q, qs, out))
     }
 
     /// Layer-major prefill of `count` tokens starting at `start`. Projections
@@ -870,18 +877,17 @@ impl Inference {
         if count == 0 || count > PREFILL_CHUNK {
             return Err(format!("prefill chunk {count} outside 1..={PREFILL_CHUNK}"));
         }
-        let c = self.client.clone();
-        let bh = self.bh.clone();
-        let bn = self.bn.clone();
-        let bq = self.bq.clone();
-        let bqs = self.bqs.clone();
-        let bproj = self.bproj.clone();
+        let mut bh = self.bh.clone();
+        let mut bn = self.bn.clone();
+        let mut bq = self.bq.clone();
+        let mut bqs = self.bqs.clone();
+        let mut bproj = self.bproj.clone();
         for t in 0..count {
-            self.embed_at(&c, start + t)?;
-            Ops::copy_f32(&c, &self.hidden, 0, &bh, t * self.n_embd, self.n_embd);
+            self.embed_at(start + t)?;
+            bh = backend::copy_f32(self.hidden.clone(), 0, bh, t * self.n_embd, self.n_embd);
         }
         // One butterfly for the chunk. A launch per token was dispatch, not math.
-        self.unfold_rows(&bh, count, self.n_embd)?;
+        bh = self.unfold_rows(bh, count, self.n_embd)?;
 
         for il in 0..N_LAYER {
             let recurrent = (il + 1) % FULL_ATTN_INTERVAL != 0;
@@ -889,72 +895,99 @@ impl Inference {
                 .weight(&format!("blk.{il}.attn_norm.weight"))?
                 .handle
                 .clone();
-            Ops::rms_norm_heads(
-                &c,
-                &bh,
-                &attn_norm,
-                &bn,
+            bn = backend::rms_norm_heads(
+                bh.clone(),
+                attn_norm,
+                bn,
                 count,
                 self.n_embd,
                 self.n_embd,
                 EPS,
             );
+            self.bh = bh.clone();
+            self.bn = bn.clone();
+            self.bq = bq.clone();
+            self.bqs = bqs.clone();
+            self.bproj = bproj.clone();
             if recurrent {
                 self.prefill_delta(il, start, count)?;
             } else {
                 if self.wants_fold(&format!("blk.{il}.attn_q.weight")) {
-                    self.fold_rows(&bn, count, self.n_embd)?;
+                    self.bn = self.fold_rows(self.bn.clone(), count, self.n_embd)?;
                 }
                 self.prefill_attn(il, start, count)?;
             }
-            Ops::add_inplace(&c, &bh, &bproj, count * self.n_embd);
+            bh = self.bh.clone();
+            bn = self.bn.clone();
+            bq = self.bq.clone();
+            bqs = self.bqs.clone();
+            bproj = self.bproj.clone();
+            bh = backend::add_inplace(bh, bproj.clone(), count * self.n_embd);
 
             let post = self
                 .weight(&format!("blk.{il}.post_attention_norm.weight"))?
                 .handle
                 .clone();
-            Ops::rms_norm_heads(&c, &bh, &post, &bn, count, self.n_embd, self.n_embd, EPS);
+            bn =
+                backend::rms_norm_heads(bh.clone(), post, bn, count, self.n_embd, self.n_embd, EPS);
             if self.wants_fold(&format!("blk.{il}.ffn_gate.weight")) {
-                self.fold_rows(&bn, count, self.n_embd)?;
+                bn = self.fold_rows(bn.clone(), count, self.n_embd)?;
             }
-            let bo = self.bo.clone();
-            let bo2 = self.bo2.clone();
-            let bmid = self.bmid.clone();
-            self.project(
-                &format!("blk.{il}.ffn_gate.weight"),
-                &bn,
-                &bq,
-                &bqs,
-                &bo,
-                count,
-            )?;
-            self.project(
-                &format!("blk.{il}.ffn_up.weight"),
-                &bn,
-                &bq,
-                &bqs,
-                &bo2,
-                count,
-            )?;
-            Ops::swiglu(&c, &bo, &bo2, &bmid, count * self.n_ff);
+            let mut bo = self.bo.clone();
+            let mut bo2 = self.bo2.clone();
+            let mut bmid = self.bmid.clone();
+            {
+                let (q_out, qs_out, o_out) = self.project(
+                    &format!("blk.{il}.ffn_gate.weight"),
+                    bn.clone(),
+                    bq,
+                    bqs,
+                    bo,
+                    count,
+                )?;
+                bq = q_out;
+                bqs = qs_out;
+                bo = o_out;
+            }
+            {
+                let (q_out, qs_out, o_out) = self.project(
+                    &format!("blk.{il}.ffn_up.weight"),
+                    bn.clone(),
+                    bq,
+                    bqs,
+                    bo2,
+                    count,
+                )?;
+                bq = q_out;
+                bqs = qs_out;
+                bo2 = o_out;
+            }
+            bmid = backend::swiglu_into(bo.clone(), bo2.clone(), bmid, count * self.n_ff);
             if self.wants_fold(&format!("blk.{il}.ffn_down.weight")) {
-                self.fold_rows(&bmid, count, self.n_ff)?;
+                bmid = self.fold_rows(bmid.clone(), count, self.n_ff)?;
             }
-            self.project(
-                &format!("blk.{il}.ffn_down.weight"),
-                &bmid,
-                &bq,
-                &bqs,
-                &bproj,
-                count,
-            )?;
-            Ops::add_inplace(&c, &bh, &bproj, count * self.n_embd);
+            {
+                let (q_out, qs_out, o_out) = self.project(
+                    &format!("blk.{il}.ffn_down.weight"),
+                    bmid.clone(),
+                    bq,
+                    bqs,
+                    bproj,
+                    count,
+                )?;
+                bq = q_out;
+                bqs = qs_out;
+                bproj = o_out;
+            }
+            bh = backend::add_inplace(bh, bproj.clone(), count * self.n_embd);
+            self.bo = bo;
+            self.bo2 = bo2;
+            self.bmid = bmid;
         }
-        Ops::copy_f32(
-            &c,
-            &bh,
+        self.hidden = backend::copy_f32(
+            bh,
             (count - 1) * self.n_embd,
-            &self.hidden,
+            self.hidden.clone(),
             0,
             self.n_embd,
         );
@@ -962,51 +995,70 @@ impl Inference {
     }
 
     fn prefill_delta(&mut self, il: usize, start: usize, count: usize) -> Result<(), String> {
-        let c = self.client.clone();
         let bn = self.bn.clone();
-        let bq = self.bq.clone();
-        let bqs = self.bqs.clone();
-        let bqkv = self.bqkv.clone();
-        let bz = self.bz.clone();
-        let bbeta = self.bbeta.clone();
-        let balpha = self.balpha.clone();
-        let bmid = self.bmid.clone();
-        let bproj = self.bproj.clone();
+        let mut bq = self.bq.clone();
+        let mut bqs = self.bqs.clone();
+        let mut bqkv = self.bqkv.clone();
+        let mut bz = self.bz.clone();
+        let mut bbeta = self.bbeta.clone();
+        let mut balpha = self.balpha.clone();
+        let mut bmid = self.bmid.clone();
+        let mut bproj = self.bproj.clone();
         let qkv = format!("blk.{il}.attn_qkv.weight");
         let mixer = if self.wants_fold(&qkv) {
             // beta and alpha stay on the untransformed residual. The folded
             // copy is only the input of qkv and the gate.
-            Ops::copy_f32(&c, &bn, 0, &bproj, 0, count * self.n_embd);
-            self.fold_rows(&bproj, count, self.n_embd)?;
+            bproj = backend::copy_f32(bn.clone(), 0, bproj, 0, count * self.n_embd);
+            bproj = self.fold_rows(bproj, count, self.n_embd)?;
             bproj.clone()
         } else {
             bn.clone()
         };
-        self.project(&qkv, &mixer, &bq, &bqs, &bqkv, count)?;
-        self.project(
-            &format!("blk.{il}.attn_gate.weight"),
-            &mixer,
-            &bq,
-            &bqs,
-            &bz,
-            count,
-        )?;
-        self.project(
-            &format!("blk.{il}.ssm_beta.weight"),
-            &bn,
-            &bq,
-            &bqs,
-            &bbeta,
-            count,
-        )?;
-        self.project(
-            &format!("blk.{il}.ssm_alpha.weight"),
-            &bn,
-            &bq,
-            &bqs,
-            &balpha,
-            count,
-        )?;
+        {
+            let (q_out, qs_out, o_out) = self.project(&qkv, mixer.clone(), bq, bqs, bqkv, count)?;
+            bq = q_out;
+            bqs = qs_out;
+            bqkv = o_out;
+        }
+        {
+            let (q_out, qs_out, o_out) = self.project(
+                &format!("blk.{il}.attn_gate.weight"),
+                mixer.clone(),
+                bq,
+                bqs,
+                bz,
+                count,
+            )?;
+            bq = q_out;
+            bqs = qs_out;
+            bz = o_out;
+        }
+        {
+            let (q_out, qs_out, o_out) = self.project(
+                &format!("blk.{il}.ssm_beta.weight"),
+                bn.clone(),
+                bq,
+                bqs,
+                bbeta,
+                count,
+            )?;
+            bq = q_out;
+            bqs = qs_out;
+            bbeta = o_out;
+        }
+        {
+            let (q_out, qs_out, o_out) = self.project(
+                &format!("blk.{il}.ssm_alpha.weight"),
+                bn.clone(),
+                bq,
+                bqs,
+                balpha,
+                count,
+            )?;
+            bq = q_out;
+            bqs = qs_out;
+            balpha = o_out;
+        }
 
         let ring = self
             .conv_ring
@@ -1032,19 +1084,18 @@ impl Inference {
             .cloned()
             .ok_or_else(|| format!("missing state for layer {il}"))?;
         let qscale = 1.0f32 / (GDN_DIM as f32).sqrt();
-        Ops::gdn_chunk(
-            &c,
-            &bqkv,
-            &bz,
-            &bbeta,
-            &balpha,
-            &ring,
-            &wconv,
-            &dt,
-            &a,
-            &st,
-            &norm_w,
-            &bmid,
+        let (st, chunk_out, ring) = backend::gdn_chunk(
+            bqkv.clone(),
+            bz.clone(),
+            bbeta.clone(),
+            balpha.clone(),
+            ring,
+            wconv,
+            dt,
+            a,
+            st,
+            norm_w,
+            bmid,
             start,
             count,
             CONV_CHANNELS,
@@ -1053,58 +1104,89 @@ impl Inference {
             EPS,
             qscale,
         );
+        bmid = chunk_out;
+        self.gdn_state.insert(il, st);
+        self.conv_ring.insert(il, ring);
         let ssm = format!("blk.{il}.ssm_out.weight");
         let gdn = self.hadamard.as_ref().and_then(|h| h.gdn);
         let ssm_in = if let Some((hd, nk, rep)) = gdn {
-            Ops::gdn_regroup(&c, &bmid, &bz, count, hd, nk, rep);
-            self.fold_rows(&bz, count, VALUE_DIM)?;
-            bz
+            bz = backend::gdn_regroup(bmid.clone(), bz, count, hd, nk, rep);
+            bz = self.fold_rows(bz, count, VALUE_DIM)?;
+            bz.clone()
         } else {
             if self.wants_fold(&ssm) {
-                self.fold_rows(&bmid, count, VALUE_DIM)?;
+                bmid = self.fold_rows(bmid, count, VALUE_DIM)?;
             }
-            bmid
+            bmid.clone()
         };
-        self.project(&ssm, &ssm_in, &bq, &bqs, &bproj, count)
+        {
+            let (q_out, qs_out, o_out) = self.project(&ssm, ssm_in, bq, bqs, bproj, count)?;
+            bq = q_out;
+            bqs = qs_out;
+            bproj = o_out;
+        }
+        self.bq = bq;
+        self.bqs = bqs;
+        self.bqkv = bqkv;
+        self.bz = bz;
+        self.bbeta = bbeta;
+        self.balpha = balpha;
+        self.bmid = bmid;
+        self.bproj = bproj;
+        Ok(())
     }
 
     fn prefill_attn(&mut self, il: usize, start: usize, count: usize) -> Result<(), String> {
-        let c = self.client.clone();
         let bn = self.bn.clone();
-        let bq = self.bq.clone();
-        let bqs = self.bqs.clone();
-        let bqkv = self.bqkv.clone();
-        let bk = self.bk.clone();
-        let bv = self.bv.clone();
-        let bz = self.bz.clone();
-        let bproj = self.bproj.clone();
+        let mut bq = self.bq.clone();
+        let mut bqs = self.bqs.clone();
+        let mut bqkv = self.bqkv.clone();
+        let mut bk = self.bk.clone();
+        let mut bv = self.bv.clone();
+        let mut bz = self.bz.clone();
+        let mut bproj = self.bproj.clone();
         let q_dim = N_HEADS * HEAD_DIM * 2;
         let kv_dim = N_KV * HEAD_DIM;
         let attn_dim = N_HEADS * HEAD_DIM;
-        self.project(
-            &format!("blk.{il}.attn_q.weight"),
-            &bn,
-            &bq,
-            &bqs,
-            &bqkv,
-            count,
-        )?;
-        self.project(
-            &format!("blk.{il}.attn_k.weight"),
-            &bn,
-            &bq,
-            &bqs,
-            &bk,
-            count,
-        )?;
-        self.project(
-            &format!("blk.{il}.attn_v.weight"),
-            &bn,
-            &bq,
-            &bqs,
-            &bv,
-            count,
-        )?;
+        {
+            let (q_out, qs_out, o_out) = self.project(
+                &format!("blk.{il}.attn_q.weight"),
+                bn.clone(),
+                bq,
+                bqs,
+                bqkv,
+                count,
+            )?;
+            bq = q_out;
+            bqs = qs_out;
+            bqkv = o_out;
+        }
+        {
+            let (q_out, qs_out, o_out) = self.project(
+                &format!("blk.{il}.attn_k.weight"),
+                bn.clone(),
+                bq,
+                bqs,
+                bk,
+                count,
+            )?;
+            bq = q_out;
+            bqs = qs_out;
+            bk = o_out;
+        }
+        {
+            let (q_out, qs_out, o_out) = self.project(
+                &format!("blk.{il}.attn_v.weight"),
+                bn.clone(),
+                bq,
+                bqs,
+                bv,
+                count,
+            )?;
+            bq = q_out;
+            bqs = qs_out;
+            bv = o_out;
+        }
         let qn = self
             .weight(&format!("blk.{il}.attn_q_norm.weight"))?
             .handle
@@ -1113,7 +1195,7 @@ impl Inference {
             .weight(&format!("blk.{il}.attn_k_norm.weight"))?
             .handle
             .clone();
-        let (kcache, vcache) = self
+        let (mut kcache, mut vcache) = self
             .kv_cache
             .get(&il)
             .cloned()
@@ -1121,131 +1203,170 @@ impl Inference {
         let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
         for t in 0..count {
             let pos = start + t;
-            Ops::copy_f32(&c, &bqkv, t * q_dim, &self.qfull, 0, q_dim);
-            Ops::copy_f32(&c, &bk, t * kv_dim, &self.kraw, 0, kv_dim);
-            Ops::copy_f32(&c, &bv, t * kv_dim, &self.vattn, 0, kv_dim);
-            Ops::rms_norm_heads(
-                &c,
-                &self.qfull,
-                &qn,
-                &self.qnorm,
+            self.qfull = backend::copy_f32(bqkv.clone(), t * q_dim, self.qfull.clone(), 0, q_dim);
+            self.kraw = backend::copy_f32(bk.clone(), t * kv_dim, self.kraw.clone(), 0, kv_dim);
+            self.vattn = backend::copy_f32(bv.clone(), t * kv_dim, self.vattn.clone(), 0, kv_dim);
+            self.qnorm = backend::rms_norm_heads(
+                self.qfull.clone(),
+                qn.clone(),
+                self.qnorm.clone(),
                 N_HEADS,
                 HEAD_DIM,
                 HEAD_DIM * 2,
                 EPS,
             );
-            Ops::rms_norm_heads(
-                &c,
-                &self.kraw,
-                &kn,
-                &self.knorm,
+            self.knorm = backend::rms_norm_heads(
+                self.kraw.clone(),
+                kn.clone(),
+                self.knorm.clone(),
                 N_KV,
                 HEAD_DIM,
                 HEAD_DIM,
                 EPS,
             );
-            Ops::rope_apply(&c, &self.qnorm, N_HEADS, HEAD_DIM, ROPE_DIM, pos, ROPE_BASE);
-            Ops::rope_apply(&c, &self.knorm, N_KV, HEAD_DIM, ROPE_DIM, pos, ROPE_BASE);
-            Ops::kv_store(
-                &c,
-                &self.knorm,
-                &self.vattn,
-                &kcache,
-                &vcache,
+            self.qnorm = backend::rope_apply(
+                self.qnorm.clone(),
+                N_HEADS,
+                HEAD_DIM,
+                ROPE_DIM,
+                pos,
+                ROPE_BASE,
+            );
+            self.knorm =
+                backend::rope_apply(self.knorm.clone(), N_KV, HEAD_DIM, ROPE_DIM, pos, ROPE_BASE);
+            (kcache, vcache) = backend::kv_store(
+                self.knorm.clone(),
+                self.vattn.clone(),
+                kcache,
+                vcache,
                 pos,
                 N_KV,
                 HEAD_DIM,
                 self.ctx,
             );
             self.kv_ops += 1;
-            Ops::copy_f32(&c, &self.qnorm, 0, &self.bqnorm, t * attn_dim, attn_dim);
+            self.bqnorm = backend::copy_f32(
+                self.qnorm.clone(),
+                0,
+                self.bqnorm.clone(),
+                t * attn_dim,
+                attn_dim,
+            );
         }
+        self.kv_cache.insert(il, (kcache.clone(), vcache.clone()));
         // One tiled launch for the chunk. Query t is cache position start+t,
         // so it attends 0..=start+t, the same window the per-token kernels used.
         // Decode picks the same launch once the cache is long enough to pay
         // for it (`CUBEK_DECODE_MIN`).
-        let bqnorm = self.bqnorm.clone();
-        let battn = self.battn.clone();
-        Ops::attn_cubek_prefill(
-            &c,
-            &bqnorm,
-            &kcache,
-            &vcache,
-            &battn,
+        self.battn = backend::attn_cubek_prefill(
+            self.bqnorm.clone(),
+            kcache,
+            vcache,
+            self.battn.clone(),
             N_HEADS,
             N_KV,
             HEAD_DIM,
             count,
             start + count,
             scale,
-            &mut self.attn_scratch,
         )?;
         for t in 0..count {
-            Ops::copy_f32(&c, &bqkv, t * q_dim, &self.qfull, 0, q_dim);
-            Ops::copy_f32(&c, &self.battn, t * attn_dim, &self.attn_raw, 0, attn_dim);
-            Ops::attn_gate(
-                &c,
-                &self.attn_raw,
-                &self.qfull,
-                &self.attn_gated,
+            self.qfull = backend::copy_f32(bqkv.clone(), t * q_dim, self.qfull.clone(), 0, q_dim);
+            self.attn_raw = backend::copy_f32(
+                self.battn.clone(),
+                t * attn_dim,
+                self.attn_raw.clone(),
+                0,
+                attn_dim,
+            );
+            self.attn_gated = backend::attn_gate(
+                self.attn_raw.clone(),
+                self.qfull.clone(),
+                self.attn_gated.clone(),
                 N_HEADS,
                 HEAD_DIM,
             );
-            Ops::copy_f32(&c, &self.attn_gated, 0, &bz, t * attn_dim, attn_dim);
+            bz = backend::copy_f32(self.attn_gated.clone(), 0, bz, t * attn_dim, attn_dim);
         }
         let out_name = format!("blk.{il}.attn_output.weight");
         if self.wants_fold(&out_name) {
-            self.fold_rows(&bz, count, attn_dim)?;
+            bz = self.fold_rows(bz.clone(), count, attn_dim)?;
         }
-        self.project(&out_name, &bz, &bq, &bqs, &bproj, count)
+        {
+            let (q_out, qs_out, o_out) =
+                self.project(&out_name, bz.clone(), bq, bqs, bproj, count)?;
+            bq = q_out;
+            bqs = qs_out;
+            bproj = o_out;
+        }
+        self.bq = bq;
+        self.bqs = bqs;
+        self.bqkv = bqkv;
+        self.bk = bk;
+        self.bv = bv;
+        self.bz = bz;
+        self.bproj = bproj;
+        Ok(())
     }
 
     fn full_attn_layer(&mut self, il: usize, pos: usize, n: usize) -> Result<(), String> {
-        let cl = self.client.clone();
-        let c = &cl;
-        self.matvec(&format!("blk.{il}.attn_q.weight"), &self.qfull)?;
-        self.matvec(&format!("blk.{il}.attn_k.weight"), &self.kraw)?;
-        self.matvec(&format!("blk.{il}.attn_v.weight"), &self.vattn)?;
+        self.qfull = self.matvec(&format!("blk.{il}.attn_q.weight"), self.qfull.clone())?;
+        self.kraw = self.matvec(&format!("blk.{il}.attn_k.weight"), self.kraw.clone())?;
+        self.vattn = self.matvec(&format!("blk.{il}.attn_v.weight"), self.vattn.clone())?;
 
-        Ops::rms_norm_heads(
-            c,
-            &self.qfull,
-            &self.weight(&format!("blk.{il}.attn_q_norm.weight"))?.handle,
-            &self.qnorm,
+        let qn = self
+            .weight(&format!("blk.{il}.attn_q_norm.weight"))?
+            .handle
+            .clone();
+        let kn = self
+            .weight(&format!("blk.{il}.attn_k_norm.weight"))?
+            .handle
+            .clone();
+        self.qnorm = backend::rms_norm_heads(
+            self.qfull.clone(),
+            qn,
+            self.qnorm.clone(),
             N_HEADS,
             HEAD_DIM,
             HEAD_DIM * 2,
             EPS,
         );
-        Ops::rms_norm_heads(
-            c,
-            &self.kraw,
-            &self.weight(&format!("blk.{il}.attn_k_norm.weight"))?.handle,
-            &self.knorm,
+        self.knorm = backend::rms_norm_heads(
+            self.kraw.clone(),
+            kn,
+            self.knorm.clone(),
             N_KV,
             HEAD_DIM,
             HEAD_DIM,
             EPS,
         );
-        Ops::rope_apply(c, &self.qnorm, N_HEADS, HEAD_DIM, ROPE_DIM, pos, ROPE_BASE);
-        Ops::rope_apply(c, &self.knorm, N_KV, HEAD_DIM, ROPE_DIM, pos, ROPE_BASE);
+        self.qnorm = backend::rope_apply(
+            self.qnorm.clone(),
+            N_HEADS,
+            HEAD_DIM,
+            ROPE_DIM,
+            pos,
+            ROPE_BASE,
+        );
+        self.knorm =
+            backend::rope_apply(self.knorm.clone(), N_KV, HEAD_DIM, ROPE_DIM, pos, ROPE_BASE);
 
         let (kcache, vcache) = self
             .kv_cache
             .get(&il)
             .cloned()
             .ok_or_else(|| format!("missing kv cache for layer {il}"))?;
-        Ops::kv_store(
-            c,
-            &self.knorm,
-            &self.vattn,
-            &kcache,
-            &vcache,
+        let (kcache, vcache) = backend::kv_store(
+            self.knorm.clone(),
+            self.vattn.clone(),
+            kcache,
+            vcache,
             pos,
             N_KV,
             HEAD_DIM,
             self.ctx,
         );
+        self.kv_cache.insert(il, (kcache.clone(), vcache.clone()));
         self.kv_ops += 1;
 
         let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
@@ -1253,26 +1374,23 @@ impl Inference {
         // 128 positions up. Below that the handrolled trio is faster. Both
         // paths compute causal softmax(q k^T) v; the Q-gate is applied below
         // in either case.
-        if n >= CUBEK_DECODE_MIN {
-            Ops::attn_cubek(
-                c,
-                &self.qnorm,
-                &kcache,
-                &vcache,
-                &self.attn_raw,
+        self.attn_raw = if n >= CUBEK_DECODE_MIN {
+            backend::attn_cubek(
+                self.qnorm.clone(),
+                kcache,
+                vcache,
+                self.attn_raw.clone(),
                 N_HEADS,
                 N_KV,
                 HEAD_DIM,
                 n,
                 scale,
-                &mut self.attn_scratch,
-            )?;
+            )?
         } else {
-            Ops::attn_scores(
-                c,
-                &self.qnorm,
-                &kcache,
-                &self.scores,
+            self.scores = backend::attn_scores(
+                self.qnorm.clone(),
+                kcache,
+                self.scores.clone(),
                 N_HEADS,
                 N_KV,
                 HEAD_DIM,
@@ -1281,25 +1399,23 @@ impl Inference {
                 scale,
                 0,
             );
-            Ops::attn_softmax(c, &self.scores, N_HEADS, n, self.ctx, 0);
-            Ops::attn_output(
-                c,
-                &self.scores,
-                &vcache,
-                &self.attn_raw,
+            self.scores = backend::attn_softmax(self.scores.clone(), N_HEADS, n, self.ctx, 0);
+            backend::attn_output(
+                self.scores.clone(),
+                vcache,
+                self.attn_raw.clone(),
                 N_HEADS,
                 N_KV,
                 HEAD_DIM,
                 n,
                 self.ctx,
                 0,
-            );
-        }
-        Ops::attn_gate(
-            c,
-            &self.attn_raw,
-            &self.qfull,
-            &self.attn_gated,
+            )
+        };
+        self.attn_gated = backend::attn_gate(
+            self.attn_raw.clone(),
+            self.qfull.clone(),
+            self.attn_gated.clone(),
             N_HEADS,
             HEAD_DIM,
         );
@@ -1308,35 +1424,39 @@ impl Inference {
         let out_name = format!("blk.{il}.attn_output.weight");
         let attn_dim = N_HEADS * HEAD_DIM;
         if self.wants_fold(&out_name) {
-            self.fold_rows(&self.attn_gated, 1, attn_dim)?;
+            self.attn_gated = self.fold_rows(self.attn_gated.clone(), 1, attn_dim)?;
         }
-        self.quantize_act(&self.attn_gated, attn_dim);
-        self.matvec(&out_name, &self.proj_out)
+        {
+            let x = self.attn_gated.clone();
+            self.quantize_act(x, attn_dim);
+        }
+        self.proj_out = self.matvec(&out_name, self.proj_out.clone())?;
+        Ok(())
     }
 
-    fn embed_at(&self, c: &Client, idx: usize) -> Result<(), String> {
-        let emb = self.weight("token_embd.weight")?;
-        let words = emb.bytes.div_ceil(4);
-        match emb.format {
-            QuantFormat::Q6_K => Ops::embed_q6k(
-                c,
-                &self.ids,
+    fn embed_at(&mut self, idx: usize) -> Result<(), String> {
+        let (format, handle, words) = {
+            let emb = self.weight("token_embd.weight")?;
+            (emb.format, emb.handle.clone(), emb.bytes.div_ceil(4))
+        };
+        self.hidden = match format {
+            QuantFormat::Q6_K => backend::embed_q6k(
+                self.ids.clone(),
                 self.ctx,
                 idx,
-                &emb.handle,
+                handle,
                 words,
-                &self.hidden,
+                self.hidden.clone(),
                 self.n_embd,
             ),
-            QuantFormat::Q2_0 | QuantFormat::PQ2_0 => Ops::embed_q2(
-                c,
-                emb.format,
-                &self.ids,
+            QuantFormat::Q2_0 | QuantFormat::PQ2_0 => backend::embed_q2(
+                format.kind,
+                self.ids.clone(),
                 self.ctx,
                 idx,
-                &emb.handle,
+                handle,
                 words,
-                &self.hidden,
+                self.hidden.clone(),
                 self.n_embd,
             ),
             other => {
@@ -1345,34 +1465,39 @@ impl Inference {
                     other.name
                 ));
             }
-        }
+        };
         Ok(())
     }
 
     fn delta_net_layer(&mut self, il: usize, pos: usize, _n: usize) -> Result<(), String> {
-        let cl = self.client.clone();
-        let c = &cl;
         let qkv = format!("blk.{il}.attn_qkv.weight");
         if self.wants_fold(&qkv) {
-            Ops::copy_f32(c, &self.norm, 0, &self.mid, 0, self.n_embd);
-            self.fold_rows(&self.mid, 1, self.n_embd)?;
-            self.quantize_act(&self.mid, self.n_embd);
+            self.mid = backend::copy_f32(self.norm.clone(), 0, self.mid.clone(), 0, self.n_embd);
+            self.mid = self.fold_rows(self.mid.clone(), 1, self.n_embd)?;
+            {
+                let x = self.mid.clone();
+                self.quantize_act(x, self.n_embd);
+            }
         } else {
-            self.quantize_act(&self.norm, self.n_embd);
+            {
+                let x = self.norm.clone();
+                self.quantize_act(x, self.n_embd);
+            }
         }
-        self.matvec(&qkv, &self.qkv)?;
-        self.matvec(&format!("blk.{il}.attn_gate.weight"), &self.z)?;
+        self.qkv = self.matvec(&qkv, self.qkv.clone())?;
+        self.z = self.matvec(&format!("blk.{il}.attn_gate.weight"), self.z.clone())?;
         // beta and alpha are f32, and they read the untransformed residual.
         // `matvec` would hand them the quantized qkv activation.
-        self.matvec_act(
+        let norm = self.norm.clone();
+        self.beta_in = self.matvec_act(
             &format!("blk.{il}.ssm_beta.weight"),
-            &self.norm,
-            &self.beta_in,
+            norm.clone(),
+            self.beta_in.clone(),
         )?;
-        self.matvec_act(
+        self.alpha_in = self.matvec_act(
             &format!("blk.{il}.ssm_alpha.weight"),
-            &self.norm,
-            &self.alpha_in,
+            norm,
+            self.alpha_in.clone(),
         )?;
 
         let ring = self
@@ -1380,67 +1505,89 @@ impl Inference {
             .get(&il)
             .cloned()
             .ok_or_else(|| format!("missing conv ring for layer {il}"))?;
-        let wconv = self.weight(&format!("blk.{il}.ssm_conv1d.weight"))?;
-        Ops::conv1d_silu(
-            c,
-            &self.qkv,
-            &ring,
-            &wconv.handle,
-            &self.conv_q,
-            &self.conv_k,
-            &self.conv_v,
+        let wconv = self
+            .weight(&format!("blk.{il}.ssm_conv1d.weight"))?
+            .handle
+            .clone();
+        let (conv_q, conv_k, conv_v, ring) = backend::conv1d_silu(
+            self.qkv.clone(),
+            ring,
+            wconv,
+            self.conv_q.clone(),
+            self.conv_k.clone(),
+            self.conv_v.clone(),
             pos,
             CONV_CHANNELS,
             KEY_DIM,
         );
+        self.conv_q = conv_q;
+        self.conv_k = conv_k;
+        self.conv_v = conv_v;
+        self.conv_ring.insert(il, ring);
 
         let qscale = 1.0f32 / (GDN_DIM as f32).sqrt();
-        Ops::l2norm_heads(
-            c,
-            &self.conv_q,
-            &self.gdn_q,
+        self.gdn_q = backend::l2norm_heads(
+            self.conv_q.clone(),
+            self.gdn_q.clone(),
             N_K_HEADS,
             GDN_DIM,
             EPS,
             qscale,
         );
-        Ops::l2norm_heads(c, &self.conv_k, &self.gdn_k, N_K_HEADS, GDN_DIM, EPS, 1.0);
+        self.gdn_k = backend::l2norm_heads(
+            self.conv_k.clone(),
+            self.gdn_k.clone(),
+            N_K_HEADS,
+            GDN_DIM,
+            EPS,
+            1.0,
+        );
 
-        Ops::gdn_gates(
-            c,
-            &self.beta_in,
-            &self.alpha_in,
-            &self.weight(&format!("blk.{il}.ssm_dt.bias"))?.handle,
-            &self.weight(&format!("blk.{il}.ssm_a"))?.handle,
-            &self.decay,
-            &self.beta,
+        let dt = self
+            .weight(&format!("blk.{il}.ssm_dt.bias"))?
+            .handle
+            .clone();
+        let a = self.weight(&format!("blk.{il}.ssm_a"))?.handle.clone();
+        let (decay, beta) = backend::gdn_gates(
+            self.beta_in.clone(),
+            self.alpha_in.clone(),
+            dt,
+            a,
+            self.decay.clone(),
+            self.beta.clone(),
             N_V_HEADS,
         );
+        self.decay = decay;
+        self.beta = beta;
 
         let st = self
             .gdn_state
             .get(&il)
             .cloned()
             .ok_or_else(|| format!("missing state for layer {il}"))?;
-        Ops::gdn_step(
-            c,
-            &self.gdn_q,
-            &self.gdn_k,
-            &self.conv_v,
-            &st,
-            &self.gdn_y,
-            &self.decay,
-            &self.beta,
+        let (st, gdn_y) = backend::gdn_step(
+            self.gdn_q.clone(),
+            self.gdn_k.clone(),
+            self.conv_v.clone(),
+            st,
+            self.gdn_y.clone(),
+            self.decay.clone(),
+            self.beta.clone(),
             N_V_HEADS,
             GDN_DIM,
         );
-        Ops::gdn_norm(
-            c,
-            &self.gdn_y,
-            &self.gdn_inv,
-            &self.weight(&format!("blk.{il}.ssm_norm.weight"))?.handle,
-            &self.z,
-            &self.gdn_norm,
+        self.gdn_state.insert(il, st);
+        self.gdn_y = gdn_y;
+        let norm_w = self
+            .weight(&format!("blk.{il}.ssm_norm.weight"))?
+            .handle
+            .clone();
+        self.gdn_norm = backend::gdn_norm(
+            self.gdn_y.clone(),
+            self.gdn_inv.clone(),
+            norm_w,
+            self.z.clone(),
+            self.gdn_norm.clone(),
             N_V_HEADS,
             GDN_DIM,
             EPS,
@@ -1448,53 +1595,45 @@ impl Inference {
         let ssm = format!("blk.{il}.ssm_out.weight");
         let gdn = self.hadamard.as_ref().and_then(|h| h.gdn);
         if let Some((hd, nk, rep)) = gdn {
-            Ops::gdn_regroup(c, &self.gdn_norm, &self.mid, 1, hd, nk, rep);
-            self.fold_rows(&self.mid, 1, VALUE_DIM)?;
-            self.quantize_act(&self.mid, VALUE_DIM);
+            self.mid =
+                backend::gdn_regroup(self.gdn_norm.clone(), self.mid.clone(), 1, hd, nk, rep);
+            self.mid = self.fold_rows(self.mid.clone(), 1, VALUE_DIM)?;
+            {
+                let x = self.mid.clone();
+                self.quantize_act(x, VALUE_DIM);
+            }
         } else {
             if self.wants_fold(&ssm) {
-                self.fold_rows(&self.gdn_norm, 1, VALUE_DIM)?;
+                self.gdn_norm = self.fold_rows(self.gdn_norm.clone(), 1, VALUE_DIM)?;
             }
-            self.quantize_act(&self.gdn_norm, VALUE_DIM);
+            {
+                let x = self.gdn_norm.clone();
+                self.quantize_act(x, VALUE_DIM);
+            }
         }
-        self.matvec(&ssm, &self.proj_out)
+        self.proj_out = self.matvec(&ssm, self.proj_out.clone())?;
+        Ok(())
     }
 
     pub fn read_tok(&self) -> u32 {
-        let bytes: Vec<u8> = self
-            .client
-            .read_one(self.tok_out.clone())
-            .map(|b| b.to_vec())
-            .unwrap_or_default();
-        if bytes.len() >= 4 {
-            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-        } else {
-            0
-        }
+        backend::read_u32(&self.tok_out, 1)
+            .ok()
+            .and_then(|v| v.first().copied())
+            .unwrap_or(0)
     }
 
     pub fn read_ids(&self) -> Vec<u32> {
-        let bytes: Vec<u8> = self
-            .client
-            .read_one(self.ids.clone())
-            .map(|b| b.to_vec())
-            .unwrap_or_default();
-        bytes
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect()
+        backend::read_u32(&self.ids, self.ctx).unwrap_or_default()
     }
 
     pub fn top_logits(&self, k: usize) -> Vec<(u32, f32)> {
-        let bytes: Vec<u8> = self
-            .client
-            .read_one(self.logits.clone())
-            .map(|b| b.to_vec())
-            .unwrap_or_default();
-        let mut vals: Vec<(u32, f32)> = bytes
-            .chunks_exact(4)
+        let Ok(vals) = backend::read_f32(&self.logits, self.n_vocab) else {
+            return Vec::new();
+        };
+        let mut vals: Vec<(u32, f32)> = vals
+            .into_iter()
             .enumerate()
-            .map(|(i, c)| (i as u32, f32::from_le_bytes([c[0], c[1], c[2], c[3]])))
+            .map(|(i, v)| (i as u32, v))
             .collect();
         vals.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
         vals.truncate(k);
@@ -1614,7 +1753,7 @@ impl Inference {
             stop = crate::StopReason::Eos;
         }
         if max_tokens > 1 && stop == crate::StopReason::MaxTokens {
-            Ops::set_id(&self.client, &self.ids, self.ctx, prompt_len, last_tok);
+            self.ids = backend::set_id(self.ids.clone(), self.ctx, prompt_len, last_tok);
         }
         let mut decode_total_ms = 0.0f64;
         let mut steps_timed = 0usize;
@@ -1627,7 +1766,7 @@ impl Inference {
             let t0 = Instant::now();
             let span = tracing::info_span!("decode_step", step);
             let _guard = span.enter();
-            Ops::set_id(&self.client, &self.ids, self.ctx, pos, last_tok);
+            self.ids = backend::set_id(self.ids.clone(), self.ctx, pos, last_tok);
             self.forward(pos)?;
             let tok = self.pick_token(&mut sampler, &generated, &history, options)?;
             let ms = t0.elapsed().as_secs_f64() * 1000.0;

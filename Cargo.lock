@@ -4115,6 +4115,7 @@ name = "hoshino-core"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "burn",
  "cubecl",
  "cubecl-common",
  "cubecl-runtime",

@@ -1,13 +1,21 @@
 //! SwiGLU. Vulkan launches the existing cube kernel; Flex has no cube runtime.
 
 use burn::backend::{Dispatch, Flex, TensorMetadata, backend_extension, tensor::FloatTensor};
-use burn::tensor::{DType, Tensor};
+use burn::tensor::DType;
+pub use burn::tensor::Tensor;
 use burn_cubecl::CubeBackend;
 use burn_cubecl::kernel::into_contiguous;
 use burn_cubecl::tensor::CubeTensor;
+use hoshino_num::QuantFormat;
 
 use crate::Ops;
 
+/// Packed-weight id. Fusion scalars are primitives, not [`QuantFormat`].
+fn format(kind: u32) -> QuantFormat {
+    QuantFormat::from_kind(kind).unwrap_or(QuantFormat::F32)
+}
+
+#[allow(clippy::too_many_arguments)]
 #[backend_extension(Cube, Flex, Fusion, Remote)]
 pub trait Backend: burn::backend::Backend {
     /// Output matches `gate`. Fusion defers this; the cube impl runs the kernel.
@@ -15,6 +23,473 @@ pub trait Backend: burn::backend::Backend {
     fn swiglu(gate: FloatTensor<Self>, up: FloatTensor<Self>) -> FloatTensor<Self> {
         let activated = Self::float_mul(gate.clone(), Self::sigmoid(gate));
         Self::float_mul(activated, up)
+    }
+
+    /// Writes the first `n` elements into `out`. Prefill buffers are longer than the live prefix.
+    #[fusion(dtype = out, shape = out)]
+    fn swiglu_into(
+        gate: FloatTensor<Self>,
+        up: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (gate, up, out, n);
+        unimplemented!("swiglu_into runs on the cube backend")
+    }
+
+    /// Writes `n` zeros. The buffer is already the output, so fusion keeps its shape.
+    #[fusion(dtype = out, shape = out)]
+    fn zero(out: FloatTensor<Self>, n: usize) -> FloatTensor<Self> {
+        let _ = (out, n);
+        unimplemented!("zero runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
+    fn add_inplace(
+        out: FloatTensor<Self>,
+        delta: FloatTensor<Self>,
+        n: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (out, delta, n);
+        unimplemented!("add_inplace runs on the cube backend")
+    }
+
+    #[fusion(dtype = dst, shape = dst)]
+    fn copy_f32(
+        src: FloatTensor<Self>,
+        src_off: usize,
+        dst: FloatTensor<Self>,
+        dst_off: usize,
+        n: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (src, src_off, dst, dst_off, n);
+        unimplemented!("copy_f32 runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
+    fn rms_norm_heads(
+        x: FloatTensor<Self>,
+        w: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n_heads: usize,
+        dim: usize,
+        in_stride: usize,
+        eps: f32,
+    ) -> FloatTensor<Self> {
+        let _ = (x, w, out, n_heads, dim, in_stride, eps);
+        unimplemented!("rms_norm_heads runs on the cube backend")
+    }
+
+    #[fusion(dtype = x, shape = x)]
+    fn hadamard(
+        x: FloatTensor<Self>,
+        signs: FloatTensor<Self>,
+        rows: usize,
+        width: usize,
+        block: usize,
+        signs_after: u32,
+    ) -> FloatTensor<Self> {
+        let _ = (x, signs, rows, width, block, signs_after);
+        unimplemented!("hadamard runs on the cube backend")
+    }
+
+    #[fusion(dtype = x, shape = x)]
+    fn rope_apply(
+        x: FloatTensor<Self>,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos: usize,
+        freq_base: f32,
+    ) -> FloatTensor<Self> {
+        let _ = (x, n_heads, head_dim, rope_dim, pos, freq_base);
+        unimplemented!("rope_apply runs on the cube backend")
+    }
+
+    #[fusion(dtype = ids, shape = ids)]
+    fn set_id(ids: FloatTensor<Self>, ids_len: usize, pos: usize, val: u32) -> FloatTensor<Self> {
+        let _ = (ids, ids_len, pos, val);
+        unimplemented!("set_id runs on the cube backend")
+    }
+
+    #[fusion(dtype = tok, shape = tok)]
+    fn argmax(
+        logits: FloatTensor<Self>,
+        vals: FloatTensor<Self>,
+        idxs: FloatTensor<Self>,
+        tok: FloatTensor<Self>,
+        n: usize,
+        chunks: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (logits, vals, idxs, tok, n, chunks);
+        unimplemented!("argmax runs on the cube backend")
+    }
+
+    /// `q` and `scale` are the buffers the kernel writes. Both stay live for the matvec.
+    #[fusion(meta = |x, q, scale, n| {
+        let _ = (x, n);
+        (
+            burn::backend::fusion::custom::TensorSpec::new(q.shape.clone(), q.dtype),
+            burn::backend::fusion::custom::TensorSpec::new(scale.shape.clone(), scale.dtype),
+        )
+    })]
+    fn quantize_q8(
+        x: FloatTensor<Self>,
+        q: FloatTensor<Self>,
+        scale: FloatTensor<Self>,
+        n: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        let _ = (x, q, scale, n);
+        unimplemented!("quantize_q8 runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
+    fn dequant_q8(
+        y: FloatTensor<Self>,
+        ys: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (y, ys, out, n);
+        unimplemented!("dequant_q8 runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
+    fn matvec(
+        kind: u32,
+        w: FloatTensor<Self>,
+        y: FloatTensor<Self>,
+        ys: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (kind, w, y, ys, out, out_dim, in_dim);
+        unimplemented!("matvec runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
+    fn matmul(
+        kind: u32,
+        w: FloatTensor<Self>,
+        y: FloatTensor<Self>,
+        ys: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        out_dim: usize,
+        in_dim: usize,
+        m: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (kind, w, y, ys, out, out_dim, in_dim, m);
+        unimplemented!("matmul runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
+    fn kq_fma(
+        kind: u32,
+        w: FloatTensor<Self>,
+        a: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        out_dim: usize,
+        in_dim: usize,
+        m: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (kind, w, a, out, out_dim, in_dim, m);
+        unimplemented!("kq_fma runs on the cube backend")
+    }
+
+    #[fusion(meta = |k, v, kcache, vcache, pos, n_kv, head_dim, ctx| {
+        let _ = (k, v, pos, n_kv, head_dim, ctx);
+        (
+            burn::backend::fusion::custom::TensorSpec::new(kcache.shape.clone(), kcache.dtype),
+            burn::backend::fusion::custom::TensorSpec::new(vcache.shape.clone(), vcache.dtype),
+        )
+    })]
+    fn kv_store(
+        k: FloatTensor<Self>,
+        v: FloatTensor<Self>,
+        kcache: FloatTensor<Self>,
+        vcache: FloatTensor<Self>,
+        pos: usize,
+        n_kv: usize,
+        head_dim: usize,
+        ctx: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        let _ = (k, v, kcache, vcache, pos, n_kv, head_dim, ctx);
+        unimplemented!("kv_store runs on the cube backend")
+    }
+
+    #[fusion(dtype = scores, shape = scores)]
+    fn attn_scores(
+        q: FloatTensor<Self>,
+        kcache: FloatTensor<Self>,
+        scores: FloatTensor<Self>,
+        n_heads: usize,
+        n_kv: usize,
+        head_dim: usize,
+        seq_len: usize,
+        ctx: usize,
+        scale: f32,
+        t0: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (
+            q, kcache, scores, n_heads, n_kv, head_dim, seq_len, ctx, scale, t0,
+        );
+        unimplemented!("attn_scores runs on the cube backend")
+    }
+
+    #[fusion(dtype = scores, shape = scores)]
+    fn attn_softmax(
+        scores: FloatTensor<Self>,
+        n_heads: usize,
+        seq_len: usize,
+        ctx: usize,
+        t0: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (scores, n_heads, seq_len, ctx, t0);
+        unimplemented!("attn_softmax runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
+    fn attn_output(
+        scores: FloatTensor<Self>,
+        vcache: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n_heads: usize,
+        n_kv: usize,
+        head_dim: usize,
+        seq_len: usize,
+        ctx: usize,
+        t0: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (
+            scores, vcache, out, n_heads, n_kv, head_dim, seq_len, ctx, t0,
+        );
+        unimplemented!("attn_output runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
+    fn attn_cubek(
+        q: FloatTensor<Self>,
+        kcache: FloatTensor<Self>,
+        vcache: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n_heads: usize,
+        n_kv: usize,
+        head_dim: usize,
+        seq_len: usize,
+        scale: f32,
+    ) -> FloatTensor<Self> {
+        let _ = (
+            q, kcache, vcache, out, n_heads, n_kv, head_dim, seq_len, scale,
+        );
+        unimplemented!("attn_cubek runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
+    fn attn_cubek_prefill(
+        q: FloatTensor<Self>,
+        kcache: FloatTensor<Self>,
+        vcache: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n_heads: usize,
+        n_kv: usize,
+        head_dim: usize,
+        n_queries: usize,
+        seq_len: usize,
+        scale: f32,
+    ) -> FloatTensor<Self> {
+        let _ = (
+            q, kcache, vcache, out, n_heads, n_kv, head_dim, n_queries, seq_len, scale,
+        );
+        unimplemented!("attn_cubek_prefill runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
+    fn attn_gate(
+        attn: FloatTensor<Self>,
+        qfull: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n_heads: usize,
+        head_dim: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (attn, qfull, out, n_heads, head_dim);
+        unimplemented!("attn_gate runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
+    fn l2norm_heads(
+        x: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n_heads: usize,
+        dim: usize,
+        eps: f32,
+        scale: f32,
+    ) -> FloatTensor<Self> {
+        let _ = (x, out, n_heads, dim, eps, scale);
+        unimplemented!("l2norm_heads runs on the cube backend")
+    }
+
+    #[fusion(meta = |qkv, ring, wconv, qout, kout, vout, pos, channels, key_dim| {
+        let _ = (qkv, wconv, pos, channels, key_dim);
+        (
+            burn::backend::fusion::custom::TensorSpec::new(qout.shape.clone(), qout.dtype),
+            burn::backend::fusion::custom::TensorSpec::new(kout.shape.clone(), kout.dtype),
+            burn::backend::fusion::custom::TensorSpec::new(vout.shape.clone(), vout.dtype),
+            burn::backend::fusion::custom::TensorSpec::new(ring.shape.clone(), ring.dtype),
+        )
+    })]
+    fn conv1d_silu(
+        qkv: FloatTensor<Self>,
+        ring: FloatTensor<Self>,
+        wconv: FloatTensor<Self>,
+        qout: FloatTensor<Self>,
+        kout: FloatTensor<Self>,
+        vout: FloatTensor<Self>,
+        pos: usize,
+        channels: usize,
+        key_dim: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        let _ = (qkv, ring, wconv, qout, kout, vout, pos, channels, key_dim);
+        unimplemented!("conv1d_silu runs on the cube backend")
+    }
+
+    #[fusion(meta = |beta_in, alpha_in, dt_bias, a, decay, beta, n_heads| {
+        let _ = (beta_in, alpha_in, dt_bias, a, n_heads);
+        (
+            burn::backend::fusion::custom::TensorSpec::new(decay.shape.clone(), decay.dtype),
+            burn::backend::fusion::custom::TensorSpec::new(beta.shape.clone(), beta.dtype),
+        )
+    })]
+    fn gdn_gates(
+        beta_in: FloatTensor<Self>,
+        alpha_in: FloatTensor<Self>,
+        dt_bias: FloatTensor<Self>,
+        a: FloatTensor<Self>,
+        decay: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        let _ = (beta_in, alpha_in, dt_bias, a, decay, beta, n_heads);
+        unimplemented!("gdn_gates runs on the cube backend")
+    }
+
+    #[fusion(meta = |q, k, v, state, out, decay, beta, n_v_heads, head_dim| {
+        let _ = (q, k, v, decay, beta, n_v_heads, head_dim);
+        (
+            burn::backend::fusion::custom::TensorSpec::new(state.shape.clone(), state.dtype),
+            burn::backend::fusion::custom::TensorSpec::new(out.shape.clone(), out.dtype),
+        )
+    })]
+    fn gdn_step(
+        q: FloatTensor<Self>,
+        k: FloatTensor<Self>,
+        v: FloatTensor<Self>,
+        state: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        decay: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        n_v_heads: usize,
+        head_dim: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        let _ = (q, k, v, state, out, decay, beta, n_v_heads, head_dim);
+        unimplemented!("gdn_step runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
+    fn gdn_norm(
+        y: FloatTensor<Self>,
+        inv: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        z: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n_heads: usize,
+        dim: usize,
+        eps: f32,
+    ) -> FloatTensor<Self> {
+        let _ = (y, inv, weight, z, out, n_heads, dim, eps);
+        unimplemented!("gdn_norm runs on the cube backend")
+    }
+
+    #[fusion(meta = |qkv, z, beta_in, alpha_in, ring, wconv, dt_bias, a, state, norm_w, out, start, count, channels, key_dim, n_v_heads, eps, qscale| {
+        let _ = (qkv, z, beta_in, alpha_in, wconv, dt_bias, a, norm_w, start, count, channels, key_dim, n_v_heads, eps, qscale);
+        (
+            burn::backend::fusion::custom::TensorSpec::new(state.shape.clone(), state.dtype),
+            burn::backend::fusion::custom::TensorSpec::new(out.shape.clone(), out.dtype),
+            burn::backend::fusion::custom::TensorSpec::new(ring.shape.clone(), ring.dtype),
+        )
+    })]
+    fn gdn_chunk(
+        qkv: FloatTensor<Self>,
+        z: FloatTensor<Self>,
+        beta_in: FloatTensor<Self>,
+        alpha_in: FloatTensor<Self>,
+        ring: FloatTensor<Self>,
+        wconv: FloatTensor<Self>,
+        dt_bias: FloatTensor<Self>,
+        a: FloatTensor<Self>,
+        state: FloatTensor<Self>,
+        norm_w: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        start: usize,
+        count: usize,
+        channels: usize,
+        key_dim: usize,
+        n_v_heads: usize,
+        eps: f32,
+        qscale: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        let _ = (
+            qkv, z, beta_in, alpha_in, ring, wconv, dt_bias, a, state, norm_w, out, start, count,
+            channels, key_dim, n_v_heads, eps, qscale,
+        );
+        unimplemented!("gdn_chunk runs on the cube backend")
+    }
+
+    #[fusion(dtype = dst, shape = dst)]
+    fn gdn_regroup(
+        src: FloatTensor<Self>,
+        dst: FloatTensor<Self>,
+        rows: usize,
+        hd: usize,
+        nk: usize,
+        rep: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (src, dst, rows, hd, nk, rep);
+        unimplemented!("gdn_regroup runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
+    fn embed_q6k(
+        ids: FloatTensor<Self>,
+        ids_len: usize,
+        idx: usize,
+        w: FloatTensor<Self>,
+        w_words: usize,
+        out: FloatTensor<Self>,
+        dim: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (ids, ids_len, idx, w, w_words, out, dim);
+        unimplemented!("embed_q6k runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
+    fn embed_q2(
+        kind: u32,
+        ids: FloatTensor<Self>,
+        ids_len: usize,
+        idx: usize,
+        w: FloatTensor<Self>,
+        w_words: usize,
+        out: FloatTensor<Self>,
+        dim: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (kind, ids, ids_len, idx, w, w_words, out, dim);
+        unimplemented!("embed_q2 runs on the cube backend")
     }
 }
 
@@ -48,6 +523,602 @@ impl Backend for CubeBackend {
         Ops::swiglu(&gate.client, &gate.handle, &up.handle, &out.handle, n);
         out
     }
+
+    fn swiglu_into(
+        gate: FloatTensor<Self>,
+        up: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n: usize,
+    ) -> FloatTensor<Self> {
+        Ops::swiglu(&out.client, &gate.handle, &up.handle, &out.handle, n);
+        out
+    }
+
+    fn zero(out: FloatTensor<Self>, n: usize) -> FloatTensor<Self> {
+        Ops::zero(&out.client, &out.handle, n);
+        out
+    }
+
+    fn add_inplace(
+        out: FloatTensor<Self>,
+        delta: FloatTensor<Self>,
+        n: usize,
+    ) -> FloatTensor<Self> {
+        Ops::add_inplace(&out.client, &out.handle, &delta.handle, n);
+        out
+    }
+
+    fn copy_f32(
+        src: FloatTensor<Self>,
+        src_off: usize,
+        dst: FloatTensor<Self>,
+        dst_off: usize,
+        n: usize,
+    ) -> FloatTensor<Self> {
+        Ops::copy_f32(&dst.client, &src.handle, src_off, &dst.handle, dst_off, n);
+        dst
+    }
+
+    fn rms_norm_heads(
+        x: FloatTensor<Self>,
+        w: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n_heads: usize,
+        dim: usize,
+        in_stride: usize,
+        eps: f32,
+    ) -> FloatTensor<Self> {
+        Ops::rms_norm_heads(
+            &out.client,
+            &x.handle,
+            &w.handle,
+            &out.handle,
+            n_heads,
+            dim,
+            in_stride,
+            eps,
+        );
+        out
+    }
+
+    fn hadamard(
+        x: FloatTensor<Self>,
+        signs: FloatTensor<Self>,
+        rows: usize,
+        width: usize,
+        block: usize,
+        signs_after: u32,
+    ) -> FloatTensor<Self> {
+        Ops::hadamard(
+            &x.client,
+            &x.handle,
+            &signs.handle,
+            rows,
+            width,
+            block,
+            signs_after != 0,
+        );
+        x
+    }
+
+    fn rope_apply(
+        x: FloatTensor<Self>,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos: usize,
+        freq_base: f32,
+    ) -> FloatTensor<Self> {
+        Ops::rope_apply(
+            &x.client, &x.handle, n_heads, head_dim, rope_dim, pos, freq_base,
+        );
+        x
+    }
+
+    fn set_id(ids: FloatTensor<Self>, ids_len: usize, pos: usize, val: u32) -> FloatTensor<Self> {
+        Ops::set_id(&ids.client, &ids.handle, ids_len, pos, val);
+        ids
+    }
+
+    fn argmax(
+        logits: FloatTensor<Self>,
+        vals: FloatTensor<Self>,
+        idxs: FloatTensor<Self>,
+        tok: FloatTensor<Self>,
+        n: usize,
+        chunks: usize,
+    ) -> FloatTensor<Self> {
+        Ops::argmax(
+            &tok.client,
+            &logits.handle,
+            &vals.handle,
+            &idxs.handle,
+            &tok.handle,
+            n,
+            chunks,
+        );
+        tok
+    }
+
+    fn quantize_q8(
+        x: FloatTensor<Self>,
+        q: FloatTensor<Self>,
+        scale: FloatTensor<Self>,
+        n: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        Ops::quantize_q8(&x.client, &x.handle, &q.handle, &scale.handle, n);
+        (q, scale)
+    }
+
+    fn dequant_q8(
+        y: FloatTensor<Self>,
+        ys: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n: usize,
+    ) -> FloatTensor<Self> {
+        Ops::dequant_q8(&out.client, &y.handle, &ys.handle, &out.handle, n);
+        out
+    }
+
+    fn matvec(
+        kind: u32,
+        w: FloatTensor<Self>,
+        y: FloatTensor<Self>,
+        ys: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> FloatTensor<Self> {
+        Ops::matvec(
+            &out.client,
+            format(kind),
+            &w.handle,
+            &y.handle,
+            &ys.handle,
+            &out.handle,
+            out_dim,
+            in_dim,
+        );
+        out
+    }
+
+    fn matmul(
+        kind: u32,
+        w: FloatTensor<Self>,
+        y: FloatTensor<Self>,
+        ys: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        out_dim: usize,
+        in_dim: usize,
+        m: usize,
+    ) -> FloatTensor<Self> {
+        Ops::matmul(
+            &out.client,
+            format(kind),
+            &w.handle,
+            &y.handle,
+            &ys.handle,
+            &out.handle,
+            out_dim,
+            in_dim,
+            m,
+        );
+        out
+    }
+
+    fn kq_fma(
+        kind: u32,
+        w: FloatTensor<Self>,
+        a: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        out_dim: usize,
+        in_dim: usize,
+        m: usize,
+    ) -> FloatTensor<Self> {
+        Ops::kq_fma(
+            &out.client,
+            format(kind),
+            &w.handle,
+            &a.handle,
+            &out.handle,
+            out_dim,
+            in_dim,
+            m,
+        );
+        out
+    }
+
+    fn kv_store(
+        k: FloatTensor<Self>,
+        v: FloatTensor<Self>,
+        kcache: FloatTensor<Self>,
+        vcache: FloatTensor<Self>,
+        pos: usize,
+        n_kv: usize,
+        head_dim: usize,
+        ctx: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        Ops::kv_store(
+            &kcache.client,
+            &k.handle,
+            &v.handle,
+            &kcache.handle,
+            &vcache.handle,
+            pos,
+            n_kv,
+            head_dim,
+            ctx,
+        );
+        (kcache, vcache)
+    }
+
+    fn attn_scores(
+        q: FloatTensor<Self>,
+        kcache: FloatTensor<Self>,
+        scores: FloatTensor<Self>,
+        n_heads: usize,
+        n_kv: usize,
+        head_dim: usize,
+        seq_len: usize,
+        ctx: usize,
+        scale: f32,
+        t0: usize,
+    ) -> FloatTensor<Self> {
+        Ops::attn_scores(
+            &scores.client,
+            &q.handle,
+            &kcache.handle,
+            &scores.handle,
+            n_heads,
+            n_kv,
+            head_dim,
+            seq_len,
+            ctx,
+            scale,
+            t0,
+        );
+        scores
+    }
+
+    fn attn_softmax(
+        scores: FloatTensor<Self>,
+        n_heads: usize,
+        seq_len: usize,
+        ctx: usize,
+        t0: usize,
+    ) -> FloatTensor<Self> {
+        Ops::attn_softmax(&scores.client, &scores.handle, n_heads, seq_len, ctx, t0);
+        scores
+    }
+
+    fn attn_output(
+        scores: FloatTensor<Self>,
+        vcache: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n_heads: usize,
+        n_kv: usize,
+        head_dim: usize,
+        seq_len: usize,
+        ctx: usize,
+        t0: usize,
+    ) -> FloatTensor<Self> {
+        Ops::attn_output(
+            &out.client,
+            &scores.handle,
+            &vcache.handle,
+            &out.handle,
+            n_heads,
+            n_kv,
+            head_dim,
+            seq_len,
+            ctx,
+            t0,
+        );
+        out
+    }
+
+    fn attn_cubek(
+        q: FloatTensor<Self>,
+        kcache: FloatTensor<Self>,
+        vcache: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n_heads: usize,
+        n_kv: usize,
+        head_dim: usize,
+        seq_len: usize,
+        scale: f32,
+    ) -> FloatTensor<Self> {
+        let mut scratch = crate::attention::DecodeScratch::new();
+        Ops::attn_cubek(
+            &out.client,
+            &q.handle,
+            &kcache.handle,
+            &vcache.handle,
+            &out.handle,
+            n_heads,
+            n_kv,
+            head_dim,
+            seq_len,
+            scale,
+            &mut scratch,
+        )
+        .expect("cubek decode attention");
+        out
+    }
+
+    fn attn_cubek_prefill(
+        q: FloatTensor<Self>,
+        kcache: FloatTensor<Self>,
+        vcache: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n_heads: usize,
+        n_kv: usize,
+        head_dim: usize,
+        n_queries: usize,
+        seq_len: usize,
+        scale: f32,
+    ) -> FloatTensor<Self> {
+        let mut scratch = crate::attention::DecodeScratch::new();
+        Ops::attn_cubek_prefill(
+            &out.client,
+            &q.handle,
+            &kcache.handle,
+            &vcache.handle,
+            &out.handle,
+            n_heads,
+            n_kv,
+            head_dim,
+            n_queries,
+            seq_len,
+            scale,
+            &mut scratch,
+        )
+        .expect("cubek prefill attention");
+        out
+    }
+
+    fn attn_gate(
+        attn: FloatTensor<Self>,
+        qfull: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n_heads: usize,
+        head_dim: usize,
+    ) -> FloatTensor<Self> {
+        Ops::attn_gate(
+            &out.client,
+            &attn.handle,
+            &qfull.handle,
+            &out.handle,
+            n_heads,
+            head_dim,
+        );
+        out
+    }
+
+    fn l2norm_heads(
+        x: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n_heads: usize,
+        dim: usize,
+        eps: f32,
+        scale: f32,
+    ) -> FloatTensor<Self> {
+        Ops::l2norm_heads(
+            &out.client,
+            &x.handle,
+            &out.handle,
+            n_heads,
+            dim,
+            eps,
+            scale,
+        );
+        out
+    }
+
+    fn conv1d_silu(
+        qkv: FloatTensor<Self>,
+        ring: FloatTensor<Self>,
+        wconv: FloatTensor<Self>,
+        qout: FloatTensor<Self>,
+        kout: FloatTensor<Self>,
+        vout: FloatTensor<Self>,
+        pos: usize,
+        channels: usize,
+        key_dim: usize,
+    ) -> (
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+        FloatTensor<Self>,
+    ) {
+        Ops::conv1d_silu(
+            &qout.client,
+            &qkv.handle,
+            &ring.handle,
+            &wconv.handle,
+            &qout.handle,
+            &kout.handle,
+            &vout.handle,
+            pos,
+            channels,
+            key_dim,
+        );
+        (qout, kout, vout, ring)
+    }
+
+    fn gdn_gates(
+        beta_in: FloatTensor<Self>,
+        alpha_in: FloatTensor<Self>,
+        dt_bias: FloatTensor<Self>,
+        a: FloatTensor<Self>,
+        decay: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        n_heads: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        Ops::gdn_gates(
+            &decay.client,
+            &beta_in.handle,
+            &alpha_in.handle,
+            &dt_bias.handle,
+            &a.handle,
+            &decay.handle,
+            &beta.handle,
+            n_heads,
+        );
+        (decay, beta)
+    }
+
+    fn gdn_step(
+        q: FloatTensor<Self>,
+        k: FloatTensor<Self>,
+        v: FloatTensor<Self>,
+        state: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        decay: FloatTensor<Self>,
+        beta: FloatTensor<Self>,
+        n_v_heads: usize,
+        head_dim: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        Ops::gdn_step(
+            &out.client,
+            &q.handle,
+            &k.handle,
+            &v.handle,
+            &state.handle,
+            &out.handle,
+            &decay.handle,
+            &beta.handle,
+            n_v_heads,
+            head_dim,
+        );
+        (state, out)
+    }
+
+    fn gdn_norm(
+        y: FloatTensor<Self>,
+        inv: FloatTensor<Self>,
+        weight: FloatTensor<Self>,
+        z: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n_heads: usize,
+        dim: usize,
+        eps: f32,
+    ) -> FloatTensor<Self> {
+        Ops::gdn_norm(
+            &out.client,
+            &y.handle,
+            &inv.handle,
+            &weight.handle,
+            &z.handle,
+            &out.handle,
+            n_heads,
+            dim,
+            eps,
+        );
+        out
+    }
+
+    fn gdn_chunk(
+        qkv: FloatTensor<Self>,
+        z: FloatTensor<Self>,
+        beta_in: FloatTensor<Self>,
+        alpha_in: FloatTensor<Self>,
+        ring: FloatTensor<Self>,
+        wconv: FloatTensor<Self>,
+        dt_bias: FloatTensor<Self>,
+        a: FloatTensor<Self>,
+        state: FloatTensor<Self>,
+        norm_w: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        start: usize,
+        count: usize,
+        channels: usize,
+        key_dim: usize,
+        n_v_heads: usize,
+        eps: f32,
+        qscale: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        Ops::gdn_chunk(
+            &out.client,
+            &qkv.handle,
+            &z.handle,
+            &beta_in.handle,
+            &alpha_in.handle,
+            &ring.handle,
+            &wconv.handle,
+            &dt_bias.handle,
+            &a.handle,
+            &state.handle,
+            &norm_w.handle,
+            &out.handle,
+            start,
+            count,
+            channels,
+            key_dim,
+            n_v_heads,
+            eps,
+            qscale,
+        );
+        (state, out, ring)
+    }
+
+    fn gdn_regroup(
+        src: FloatTensor<Self>,
+        dst: FloatTensor<Self>,
+        rows: usize,
+        hd: usize,
+        nk: usize,
+        rep: usize,
+    ) -> FloatTensor<Self> {
+        Ops::gdn_regroup(&dst.client, &src.handle, &dst.handle, rows, hd, nk, rep);
+        dst
+    }
+
+    fn embed_q6k(
+        ids: FloatTensor<Self>,
+        ids_len: usize,
+        idx: usize,
+        w: FloatTensor<Self>,
+        w_words: usize,
+        out: FloatTensor<Self>,
+        dim: usize,
+    ) -> FloatTensor<Self> {
+        Ops::embed_q6k(
+            &out.client,
+            &ids.handle,
+            ids_len,
+            idx,
+            &w.handle,
+            w_words,
+            &out.handle,
+            dim,
+        );
+        out
+    }
+
+    fn embed_q2(
+        kind: u32,
+        ids: FloatTensor<Self>,
+        ids_len: usize,
+        idx: usize,
+        w: FloatTensor<Self>,
+        w_words: usize,
+        out: FloatTensor<Self>,
+        dim: usize,
+    ) -> FloatTensor<Self> {
+        Ops::embed_q2(
+            &out.client,
+            format(kind),
+            &ids.handle,
+            ids_len,
+            idx,
+            &w.handle,
+            w_words,
+            &out.handle,
+            dim,
+        );
+        out
+    }
 }
 
 impl Backend for Flex {}
@@ -57,6 +1128,669 @@ pub fn swiglu(gate: Tensor<1>, up: Tensor<1>) -> Tensor<1> {
     let _span = tracing::trace_span!("swiglu").entered();
     let out = Dispatch::swiglu(gate.into_dispatch(), up.into_dispatch());
     Tensor::from_dispatch(out)
+}
+
+/// First `n` elements, written into the caller's buffer.
+pub fn swiglu_into(gate: Tensor<1>, up: Tensor<1>, out: Tensor<1>, n: usize) -> Tensor<1> {
+    float(Dispatch::swiglu_into(
+        gate.into_dispatch(),
+        up.into_dispatch(),
+        out.into_dispatch(),
+        n,
+    ))
+}
+
+fn float(out: FloatTensor<Dispatch>) -> Tensor<1> {
+    Tensor::from_dispatch(out)
+}
+
+/// Vulkan device the forward path places activations on.
+pub fn vulkan_device() -> burn::tensor::Device {
+    burn::tensor::Device::vulkan(burn::tensor::DeviceKind::DefaultDevice)
+}
+
+/// `n` uninitialized f32 elements. Callers that read them zero first.
+pub fn alloc_f32(device: &burn::tensor::Device, n: usize) -> Tensor<1> {
+    Tensor::<1>::empty(
+        [n],
+        burn::tensor::TensorCreationOptions::new(device.clone()).with_dtype(DType::F32),
+    )
+}
+
+/// Host floats, bit-preserving. Packed weights go through [`upload_bytes`].
+pub fn upload_f32(device: &burn::tensor::Device, values: &[f32]) -> Tensor<1> {
+    Tensor::<1>::from_data(
+        burn::tensor::TensorData::new(values.to_vec(), [values.len()]),
+        device,
+    )
+}
+
+/// Raw bytes as an f32-aligned buffer. The extra pad is the spare word the
+/// block loaders already read past the tensor.
+pub fn upload_bytes(device: &burn::tensor::Device, bytes: &[u8]) -> Tensor<1> {
+    let mut padded = bytes.to_vec();
+    padded.extend(std::iter::repeat_n(0, (4 - padded.len() % 4) % 4));
+    let n = padded.len() / 4;
+    Tensor::<1>::from_data(
+        burn::tensor::TensorData::from_bytes_vec(padded, [n], DType::F32),
+        device,
+    )
+}
+
+pub fn read_f32(buf: &Tensor<1>, n: usize) -> Result<Vec<f32>, String> {
+    let all = buf
+        .clone()
+        .into_data()
+        .try_to_vec::<f32>()
+        .map_err(|e| e.to_string())?;
+    if all.len() < n {
+        return Err(format!(
+            "device buffer has {} elements, need {n}",
+            all.len()
+        ));
+    }
+    Ok(all[..n].to_vec())
+}
+
+/// `ids` and the sampled token are u32 bit patterns in an f32 allocation,
+/// the same layout the kernels index.
+pub fn read_u32(buf: &Tensor<1>, n: usize) -> Result<Vec<u32>, String> {
+    Ok(read_f32(buf, n)?.into_iter().map(f32::to_bits).collect())
+}
+
+pub fn write_f32(buf: Tensor<1>, vals: &[f32]) -> Tensor<1> {
+    if vals.is_empty() {
+        return buf;
+    }
+    let src = upload_f32(&buf.device(), vals);
+    buf.slice_assign(0..vals.len(), src)
+}
+
+pub fn write_u32(buf: Tensor<1>, vals: &[u32]) -> Tensor<1> {
+    let bits: Vec<f32> = vals.iter().copied().map(f32::from_bits).collect();
+    write_f32(buf, &bits)
+}
+
+pub fn zero(out: Tensor<1>, n: usize) -> Tensor<1> {
+    float(Dispatch::zero(out.into_dispatch(), n))
+}
+
+pub fn add_inplace(out: Tensor<1>, delta: Tensor<1>, n: usize) -> Tensor<1> {
+    float(Dispatch::add_inplace(
+        out.into_dispatch(),
+        delta.into_dispatch(),
+        n,
+    ))
+}
+
+pub fn copy_f32(
+    src: Tensor<1>,
+    src_off: usize,
+    dst: Tensor<1>,
+    dst_off: usize,
+    n: usize,
+) -> Tensor<1> {
+    float(Dispatch::copy_f32(
+        src.into_dispatch(),
+        src_off,
+        dst.into_dispatch(),
+        dst_off,
+        n,
+    ))
+}
+
+pub fn rms_norm_heads(
+    x: Tensor<1>,
+    w: Tensor<1>,
+    out: Tensor<1>,
+    n_heads: usize,
+    dim: usize,
+    in_stride: usize,
+    eps: f32,
+) -> Tensor<1> {
+    float(Dispatch::rms_norm_heads(
+        x.into_dispatch(),
+        w.into_dispatch(),
+        out.into_dispatch(),
+        n_heads,
+        dim,
+        in_stride,
+        eps,
+    ))
+}
+
+pub fn hadamard(
+    x: Tensor<1>,
+    signs: Tensor<1>,
+    rows: usize,
+    width: usize,
+    block: usize,
+    signs_after: bool,
+) -> Tensor<1> {
+    float(Dispatch::hadamard(
+        x.into_dispatch(),
+        signs.into_dispatch(),
+        rows,
+        width,
+        block,
+        u32::from(signs_after),
+    ))
+}
+
+pub fn rope_apply(
+    x: Tensor<1>,
+    n_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    pos: usize,
+    freq_base: f32,
+) -> Tensor<1> {
+    float(Dispatch::rope_apply(
+        x.into_dispatch(),
+        n_heads,
+        head_dim,
+        rope_dim,
+        pos,
+        freq_base,
+    ))
+}
+
+pub fn set_id(ids: Tensor<1>, ids_len: usize, pos: usize, val: u32) -> Tensor<1> {
+    float(Dispatch::set_id(ids.into_dispatch(), ids_len, pos, val))
+}
+
+pub fn argmax(
+    logits: Tensor<1>,
+    vals: Tensor<1>,
+    idxs: Tensor<1>,
+    tok: Tensor<1>,
+    n: usize,
+    chunks: usize,
+) -> Tensor<1> {
+    float(Dispatch::argmax(
+        logits.into_dispatch(),
+        vals.into_dispatch(),
+        idxs.into_dispatch(),
+        tok.into_dispatch(),
+        n,
+        chunks,
+    ))
+}
+
+pub fn quantize_q8(
+    x: Tensor<1>,
+    q: Tensor<1>,
+    scale: Tensor<1>,
+    n: usize,
+) -> (Tensor<1>, Tensor<1>) {
+    let (q, scale) = Dispatch::quantize_q8(
+        x.into_dispatch(),
+        q.into_dispatch(),
+        scale.into_dispatch(),
+        n,
+    );
+    (float(q), float(scale))
+}
+
+pub fn dequant_q8(y: Tensor<1>, ys: Tensor<1>, out: Tensor<1>, n: usize) -> Tensor<1> {
+    float(Dispatch::dequant_q8(
+        y.into_dispatch(),
+        ys.into_dispatch(),
+        out.into_dispatch(),
+        n,
+    ))
+}
+
+pub fn matvec(
+    kind: u32,
+    w: Tensor<1>,
+    y: Tensor<1>,
+    ys: Tensor<1>,
+    out: Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+) -> Tensor<1> {
+    float(Dispatch::matvec(
+        kind,
+        w.into_dispatch(),
+        y.into_dispatch(),
+        ys.into_dispatch(),
+        out.into_dispatch(),
+        out_dim,
+        in_dim,
+    ))
+}
+
+pub fn matmul(
+    kind: u32,
+    w: Tensor<1>,
+    y: Tensor<1>,
+    ys: Tensor<1>,
+    out: Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+) -> Tensor<1> {
+    float(Dispatch::matmul(
+        kind,
+        w.into_dispatch(),
+        y.into_dispatch(),
+        ys.into_dispatch(),
+        out.into_dispatch(),
+        out_dim,
+        in_dim,
+        m,
+    ))
+}
+
+pub fn kq_fma(
+    kind: u32,
+    w: Tensor<1>,
+    a: Tensor<1>,
+    out: Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+) -> Tensor<1> {
+    float(Dispatch::kq_fma(
+        kind,
+        w.into_dispatch(),
+        a.into_dispatch(),
+        out.into_dispatch(),
+        out_dim,
+        in_dim,
+        m,
+    ))
+}
+
+pub fn kv_store(
+    k: Tensor<1>,
+    v: Tensor<1>,
+    kcache: Tensor<1>,
+    vcache: Tensor<1>,
+    pos: usize,
+    n_kv: usize,
+    head_dim: usize,
+    ctx: usize,
+) -> (Tensor<1>, Tensor<1>) {
+    let (kcache, vcache) = Dispatch::kv_store(
+        k.into_dispatch(),
+        v.into_dispatch(),
+        kcache.into_dispatch(),
+        vcache.into_dispatch(),
+        pos,
+        n_kv,
+        head_dim,
+        ctx,
+    );
+    (float(kcache), float(vcache))
+}
+
+pub fn attn_scores(
+    q: Tensor<1>,
+    kcache: Tensor<1>,
+    scores: Tensor<1>,
+    n_heads: usize,
+    n_kv: usize,
+    head_dim: usize,
+    seq_len: usize,
+    ctx: usize,
+    scale: f32,
+    t0: usize,
+) -> Tensor<1> {
+    float(Dispatch::attn_scores(
+        q.into_dispatch(),
+        kcache.into_dispatch(),
+        scores.into_dispatch(),
+        n_heads,
+        n_kv,
+        head_dim,
+        seq_len,
+        ctx,
+        scale,
+        t0,
+    ))
+}
+
+pub fn attn_softmax(
+    scores: Tensor<1>,
+    n_heads: usize,
+    seq_len: usize,
+    ctx: usize,
+    t0: usize,
+) -> Tensor<1> {
+    float(Dispatch::attn_softmax(
+        scores.into_dispatch(),
+        n_heads,
+        seq_len,
+        ctx,
+        t0,
+    ))
+}
+
+pub fn attn_output(
+    scores: Tensor<1>,
+    vcache: Tensor<1>,
+    out: Tensor<1>,
+    n_heads: usize,
+    n_kv: usize,
+    head_dim: usize,
+    seq_len: usize,
+    ctx: usize,
+    t0: usize,
+) -> Tensor<1> {
+    float(Dispatch::attn_output(
+        scores.into_dispatch(),
+        vcache.into_dispatch(),
+        out.into_dispatch(),
+        n_heads,
+        n_kv,
+        head_dim,
+        seq_len,
+        ctx,
+        t0,
+    ))
+}
+
+pub fn attn_cubek(
+    q: Tensor<1>,
+    kcache: Tensor<1>,
+    vcache: Tensor<1>,
+    out: Tensor<1>,
+    n_heads: usize,
+    n_kv: usize,
+    head_dim: usize,
+    seq_len: usize,
+    scale: f32,
+) -> Result<Tensor<1>, String> {
+    if seq_len == 0 || n_kv == 0 || head_dim == 0 {
+        return Err("cubek attention needs a non-empty cache".into());
+    }
+    if n_heads % n_kv != 0 {
+        return Err(format!(
+            "query heads {n_heads} are not a multiple of kv heads {n_kv}"
+        ));
+    }
+    Ok(float(Dispatch::attn_cubek(
+        q.into_dispatch(),
+        kcache.into_dispatch(),
+        vcache.into_dispatch(),
+        out.into_dispatch(),
+        n_heads,
+        n_kv,
+        head_dim,
+        seq_len,
+        scale,
+    )))
+}
+
+pub fn attn_cubek_prefill(
+    q: Tensor<1>,
+    kcache: Tensor<1>,
+    vcache: Tensor<1>,
+    out: Tensor<1>,
+    n_heads: usize,
+    n_kv: usize,
+    head_dim: usize,
+    n_queries: usize,
+    seq_len: usize,
+    scale: f32,
+) -> Result<Tensor<1>, String> {
+    if n_queries == 0 || n_queries > seq_len {
+        return Err(format!(
+            "prefill attention wants 1..=seq_len queries, got {n_queries} of {seq_len}"
+        ));
+    }
+    if n_kv == 0 || head_dim == 0 {
+        return Err("cubek attention needs a non-empty cache".into());
+    }
+    if n_heads % n_kv != 0 {
+        return Err(format!(
+            "query heads {n_heads} are not a multiple of kv heads {n_kv}"
+        ));
+    }
+    Ok(float(Dispatch::attn_cubek_prefill(
+        q.into_dispatch(),
+        kcache.into_dispatch(),
+        vcache.into_dispatch(),
+        out.into_dispatch(),
+        n_heads,
+        n_kv,
+        head_dim,
+        n_queries,
+        seq_len,
+        scale,
+    )))
+}
+
+pub fn attn_gate(
+    attn: Tensor<1>,
+    qfull: Tensor<1>,
+    out: Tensor<1>,
+    n_heads: usize,
+    head_dim: usize,
+) -> Tensor<1> {
+    float(Dispatch::attn_gate(
+        attn.into_dispatch(),
+        qfull.into_dispatch(),
+        out.into_dispatch(),
+        n_heads,
+        head_dim,
+    ))
+}
+
+pub fn l2norm_heads(
+    x: Tensor<1>,
+    out: Tensor<1>,
+    n_heads: usize,
+    dim: usize,
+    eps: f32,
+    scale: f32,
+) -> Tensor<1> {
+    float(Dispatch::l2norm_heads(
+        x.into_dispatch(),
+        out.into_dispatch(),
+        n_heads,
+        dim,
+        eps,
+        scale,
+    ))
+}
+
+pub fn conv1d_silu(
+    qkv: Tensor<1>,
+    ring: Tensor<1>,
+    wconv: Tensor<1>,
+    qout: Tensor<1>,
+    kout: Tensor<1>,
+    vout: Tensor<1>,
+    pos: usize,
+    channels: usize,
+    key_dim: usize,
+) -> (Tensor<1>, Tensor<1>, Tensor<1>, Tensor<1>) {
+    let (qout, kout, vout, ring) = Dispatch::conv1d_silu(
+        qkv.into_dispatch(),
+        ring.into_dispatch(),
+        wconv.into_dispatch(),
+        qout.into_dispatch(),
+        kout.into_dispatch(),
+        vout.into_dispatch(),
+        pos,
+        channels,
+        key_dim,
+    );
+    (float(qout), float(kout), float(vout), float(ring))
+}
+
+pub fn gdn_gates(
+    beta_in: Tensor<1>,
+    alpha_in: Tensor<1>,
+    dt_bias: Tensor<1>,
+    a: Tensor<1>,
+    decay: Tensor<1>,
+    beta: Tensor<1>,
+    n_heads: usize,
+) -> (Tensor<1>, Tensor<1>) {
+    let (decay, beta) = Dispatch::gdn_gates(
+        beta_in.into_dispatch(),
+        alpha_in.into_dispatch(),
+        dt_bias.into_dispatch(),
+        a.into_dispatch(),
+        decay.into_dispatch(),
+        beta.into_dispatch(),
+        n_heads,
+    );
+    (float(decay), float(beta))
+}
+
+pub fn gdn_step(
+    q: Tensor<1>,
+    k: Tensor<1>,
+    v: Tensor<1>,
+    state: Tensor<1>,
+    out: Tensor<1>,
+    decay: Tensor<1>,
+    beta: Tensor<1>,
+    n_v_heads: usize,
+    head_dim: usize,
+) -> (Tensor<1>, Tensor<1>) {
+    let (state, out) = Dispatch::gdn_step(
+        q.into_dispatch(),
+        k.into_dispatch(),
+        v.into_dispatch(),
+        state.into_dispatch(),
+        out.into_dispatch(),
+        decay.into_dispatch(),
+        beta.into_dispatch(),
+        n_v_heads,
+        head_dim,
+    );
+    (float(state), float(out))
+}
+
+pub fn gdn_norm(
+    y: Tensor<1>,
+    inv: Tensor<1>,
+    weight: Tensor<1>,
+    z: Tensor<1>,
+    out: Tensor<1>,
+    n_heads: usize,
+    dim: usize,
+    eps: f32,
+) -> Tensor<1> {
+    float(Dispatch::gdn_norm(
+        y.into_dispatch(),
+        inv.into_dispatch(),
+        weight.into_dispatch(),
+        z.into_dispatch(),
+        out.into_dispatch(),
+        n_heads,
+        dim,
+        eps,
+    ))
+}
+
+pub fn gdn_chunk(
+    qkv: Tensor<1>,
+    z: Tensor<1>,
+    beta_in: Tensor<1>,
+    alpha_in: Tensor<1>,
+    ring: Tensor<1>,
+    wconv: Tensor<1>,
+    dt_bias: Tensor<1>,
+    a: Tensor<1>,
+    state: Tensor<1>,
+    norm_w: Tensor<1>,
+    out: Tensor<1>,
+    start: usize,
+    count: usize,
+    channels: usize,
+    key_dim: usize,
+    n_v_heads: usize,
+    eps: f32,
+    qscale: f32,
+) -> (Tensor<1>, Tensor<1>, Tensor<1>) {
+    let (state, out, ring) = Dispatch::gdn_chunk(
+        qkv.into_dispatch(),
+        z.into_dispatch(),
+        beta_in.into_dispatch(),
+        alpha_in.into_dispatch(),
+        ring.into_dispatch(),
+        wconv.into_dispatch(),
+        dt_bias.into_dispatch(),
+        a.into_dispatch(),
+        state.into_dispatch(),
+        norm_w.into_dispatch(),
+        out.into_dispatch(),
+        start,
+        count,
+        channels,
+        key_dim,
+        n_v_heads,
+        eps,
+        qscale,
+    );
+    (float(state), float(out), float(ring))
+}
+
+pub fn gdn_regroup(
+    src: Tensor<1>,
+    dst: Tensor<1>,
+    rows: usize,
+    hd: usize,
+    nk: usize,
+    rep: usize,
+) -> Tensor<1> {
+    float(Dispatch::gdn_regroup(
+        src.into_dispatch(),
+        dst.into_dispatch(),
+        rows,
+        hd,
+        nk,
+        rep,
+    ))
+}
+
+pub fn embed_q6k(
+    ids: Tensor<1>,
+    ids_len: usize,
+    idx: usize,
+    w: Tensor<1>,
+    w_words: usize,
+    out: Tensor<1>,
+    dim: usize,
+) -> Tensor<1> {
+    float(Dispatch::embed_q6k(
+        ids.into_dispatch(),
+        ids_len,
+        idx,
+        w.into_dispatch(),
+        w_words,
+        out.into_dispatch(),
+        dim,
+    ))
+}
+
+pub fn embed_q2(
+    kind: u32,
+    ids: Tensor<1>,
+    ids_len: usize,
+    idx: usize,
+    w: Tensor<1>,
+    w_words: usize,
+    out: Tensor<1>,
+    dim: usize,
+) -> Tensor<1> {
+    float(Dispatch::embed_q2(
+        kind,
+        ids.into_dispatch(),
+        ids_len,
+        idx,
+        w.into_dispatch(),
+        w_words,
+        out.into_dispatch(),
+        dim,
+    ))
 }
 
 #[cfg(test)]
