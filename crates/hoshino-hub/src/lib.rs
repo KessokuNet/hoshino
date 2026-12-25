@@ -15,9 +15,11 @@
 //! content-addressed blobs under `blobs/`), so a model fetched here is the same
 //! file `hf download` would leave and vice versa.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use hf_hub::HFClientSync;
+use hf_hub::cache::HFCacheInfo;
 
 /// Repo and file hoshino serves by default.
 pub const DEFAULT_REPO: &str = "unsloth/Qwen3.5-4B-GGUF";
@@ -75,6 +77,18 @@ impl ModelSpec {
     }
 }
 
+/// One GGUF the cache holds, ready to be served.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedModel {
+    /// Addressable id, derived from the file name and unique within a listing.
+    pub id: String,
+    /// Hub repo the file came from (`owner/name`), or `local` for a path.
+    pub repo: String,
+    /// File name inside the snapshot.
+    pub file: String,
+    pub path: PathBuf,
+}
+
 /// A model file, resolved to a local path.
 #[derive(Debug, Clone)]
 pub struct ResolvedModel {
@@ -109,6 +123,36 @@ impl ModelStore {
 
     pub fn cache_dir(&self) -> &Path {
         &self.cache
+    }
+
+    /// Every GGUF in the cache, one entry per model, sorted by id. This is the
+    /// list `serve` offers: a file `hf download` left behind appears here
+    /// without hoshino being told about it.
+    pub fn cached(&self) -> Vec<CachedModel> {
+        self.cached_with(Vec::new())
+    }
+
+    /// [`cached`](Self::cached) plus `extra` entries for models that live
+    /// outside the cache. Extras come first, so one of them keeps its bare
+    /// file-stem id when a cached file would otherwise collide with it.
+    pub fn cached_with(&self, extra: Vec<CachedModel>) -> Vec<CachedModel> {
+        let mut models = match self.client.scan_cache().send() {
+            Ok(info) => cache_models(&info),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot scan the Hugging Face cache");
+                Vec::new()
+            }
+        };
+        let mut merged: Vec<CachedModel> = Vec::with_capacity(extra.len() + models.len());
+        for model in extra {
+            if !models.iter().any(|m| m.path == model.path) {
+                merged.push(model);
+            }
+        }
+        merged.append(&mut models);
+        assign_ids(&mut merged);
+        merged.sort_by(|a, b| a.id.cmp(&b.id));
+        merged
     }
 
     pub fn is_offline(&self) -> bool {
@@ -157,6 +201,82 @@ impl ModelStore {
     }
 }
 
+/// GGUF files in a cache scan, one per (repo, file) at its newest revision,
+/// with ids assigned so that no two entries share one.
+pub fn cache_models(info: &HFCacheInfo) -> Vec<CachedModel> {
+    // Same file in two revisions: the newest blob wins.
+    let mut latest: HashMap<(String, String), std::time::SystemTime> = HashMap::new();
+    let mut models: Vec<(CachedModel, std::time::SystemTime)> = Vec::new();
+    for repo in &info.repos {
+        if repo.repo_type != "model" {
+            continue;
+        }
+        for rev in &repo.revisions {
+            for file in &rev.files {
+                if !file.file_name.to_ascii_lowercase().ends_with(".gguf") {
+                    continue;
+                }
+                let key = (repo.repo_id.clone(), file.file_name.clone());
+                let modified = file.blob_last_modified;
+                let newer = match latest.get(&key) {
+                    Some(&seen) => modified > seen,
+                    None => true,
+                };
+                if !newer {
+                    continue;
+                }
+                latest.insert(key, modified);
+                let model = CachedModel {
+                    id: stem(&file.file_name),
+                    repo: repo.repo_id.clone(),
+                    file: file.file_name.clone(),
+                    path: file.file_path.clone(),
+                };
+                match models
+                    .iter_mut()
+                    .find(|(m, _)| m.repo == model.repo && m.file == model.file)
+                {
+                    Some(slot) => slot.0 = model,
+                    None => models.push((model, modified)),
+                }
+            }
+        }
+    }
+    let mut models: Vec<CachedModel> = models.into_iter().map(|(m, _)| m).collect();
+    models.sort_by(|a, b| a.id.cmp(&b.id));
+    models
+}
+
+fn stem(file: &str) -> String {
+    Path::new(file)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| file.to_string())
+}
+
+/// Two repos shipping the same file name would collide on the bare stem; those
+/// entries are qualified with their repo instead. A stem that survives as a
+/// duplicate (two files of one repo, in different folders) gets an ordinal.
+fn assign_ids(models: &mut [CachedModel]) {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for m in models.iter() {
+        *counts.entry(m.id.clone()).or_default() += 1;
+    }
+    for m in models.iter_mut() {
+        if counts[&m.id] > 1 {
+            m.id = format!("{}:{}", m.repo, m.id);
+        }
+    }
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for m in models.iter_mut() {
+        let n = seen.entry(m.id.clone()).or_default();
+        *n += 1;
+        if *n > 1 {
+            m.id = format!("{}#{}", m.id, n);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -188,6 +308,61 @@ mod tests {
         assert_eq!(resolved.id, "local");
         assert!(resolved.repo.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_models_come_from_the_scan() {
+        use hf_hub::cache::{CachedFileInfo, CachedRepoInfo, CachedRevisionInfo};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let file = |repo: &str, name: &str| CachedFileInfo {
+            file_name: name.to_string(),
+            file_path: PathBuf::from(format!("/cache/{repo}/snapshots/rev/{name}")),
+            blob_path: PathBuf::from(format!("/cache/{repo}/blobs/{name}")),
+            size_on_disk: 1,
+            blob_last_accessed: UNIX_EPOCH,
+            blob_last_modified: UNIX_EPOCH + Duration::from_secs(1),
+        };
+        let repo = |id: &str, files: Vec<CachedFileInfo>| CachedRepoInfo {
+            repo_id: id.to_string(),
+            repo_type: "model",
+            repo_path: PathBuf::from(format!("/cache/{id}")),
+            revisions: vec![CachedRevisionInfo {
+                commit_hash: "rev".into(),
+                snapshot_path: PathBuf::from(format!("/cache/{id}/snapshots/rev")),
+                size_on_disk: 1,
+                files,
+                refs: vec![],
+                last_modified: UNIX_EPOCH,
+            }],
+            nb_files: 1,
+            size_on_disk: 1,
+            last_accessed: UNIX_EPOCH,
+            last_modified: UNIX_EPOCH,
+        };
+        let info = HFCacheInfo {
+            cache_dir: PathBuf::from("/cache"),
+            repos: vec![
+                repo(
+                    "a/one",
+                    vec![
+                        file("a/one", "Model-Q4_K_M.gguf"),
+                        file("a/one", "mmproj-Q8_0.gguf"),
+                        file("a/one", "README.md"),
+                    ],
+                ),
+                repo("b/two", vec![file("b/two", "Model-Q4_K_M.gguf")]),
+            ],
+            size_on_disk: 1,
+            warnings: vec![],
+        };
+        let mut models = cache_models(&info);
+        assign_ids(&mut models);
+        models.sort_by(|a, b| a.id.cmp(&b.id));
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        let mut expected = vec!["a/one:Model-Q4_K_M", "b/two:Model-Q4_K_M", "mmproj-Q8_0"];
+        expected.sort_unstable();
+        assert_eq!(ids, expected);
     }
 
     #[test]

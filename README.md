@@ -59,8 +59,14 @@ loop. `--help` lists the model-path, context and warmup options.
 cargo run --release -p hoshino-cli -- serve --bind 127.0.0.1:8080
 ```
 
-`serve` loads the model once, warms the kernels, and listens. An OpenAI client
-can point at it as-is:
+`serve` loads the startup model once, warms the kernels, and listens. Every
+GGUF in the Hugging Face cache (`HF_HUB_CACHE`) is listed on `/v1/models`,
+addressed by its file stem, and loaded on demand: a request naming a different
+model drops the resident one and loads that one, so one model holds the card at
+a time and the first request for a model pays the load. A request that names no
+model gets the startup one. A model pulled into the cache while the server runs
+shows up without a restart. Two files sharing a stem are listed as
+`repo:stem`. An OpenAI client can point at it as-is:
 
 ```
 curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' \

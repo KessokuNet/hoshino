@@ -1,62 +1,64 @@
-//! The resident HTTP service: load the model once, own one GPU engine thread,
-//! and serve the native and OpenAI-compatible endpoints.
+//! The resident HTTP service: load the startup model once, own one GPU engine
+//! thread, and serve the native and OpenAI-compatible endpoints.
+//!
+//! Every GGUF in the Hugging Face cache is listed on `/v1/models` and can be
+//! asked for by id; the engine swaps the resident weights when a request names
+//! a model other than the one loaded.
 
 pub mod api;
 pub mod config;
 pub mod engine;
 pub mod error;
+pub mod registry;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use hoshino_chat::ChatTemplate;
-use hoshino_gguf::metadata_str;
 use hoshino_hub::{ModelSpec, ModelStore};
-use hoshino_text::PromptTokenizer;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 
 pub use config::ServeConfig;
 pub use error::ApiError;
 
-use crate::serve::api::FimMarkers;
+use crate::serve::api::AppState;
 use crate::serve::engine::{Engine, TokenEvent};
+use crate::serve::registry::Registry;
 
-/// Load the model, bind the listener, warm up, then serve until SIGTERM.
+/// Resolve the startup model, bind the listener, warm up, then serve until
+/// SIGTERM.
 pub async fn run(cfg: ServeConfig) -> Result<(), String> {
-    let store = ModelStore::from_env()?;
+    let store = Arc::new(ModelStore::from_env()?);
     let spec = ModelSpec::from_args(
         cfg.model.as_deref(),
         cfg.repo.as_deref(),
         cfg.file.as_deref(),
     )?;
     let resolved = store.resolve(&spec)?;
+    let registry = Arc::new(Registry::new(
+        store.clone(),
+        registry::startup_model(&resolved),
+    ));
+    let default_model = registry
+        .id_of(&resolved.path)
+        .unwrap_or_else(|| resolved.id.clone());
     tracing::info!(
-        model = %resolved.path.display(),
-        id = %resolved.id,
+        model = %default_model,
+        path = %resolved.path.display(),
         cache = %store.cache_dir().display(),
         offline = store.is_offline(),
-        "loading model"
+        "serving the Hugging Face cache"
     );
-    let gguf = hoshino_gguf::open_gguf(&resolved.path)?;
-    let family = metadata_str(&gguf.metadata, "general.architecture").unwrap_or("");
-    let tokenizer = Arc::new(PromptTokenizer::from_gguf(&gguf)?);
-    let template = Arc::new(ChatTemplate::from_gguf(&gguf)?);
-    let fim = fim_markers(&gguf);
-    let model_id = resolved.id.clone();
 
-    let arch = crate::load_arch(&gguf, family, cfg.ctx)?;
-    let engine = Arc::new(Engine::spawn(arch, cfg.queue));
+    let engine = Arc::new(Engine::spawn(cfg.queue, cfg.ctx));
     let ready = Arc::new(AtomicBool::new(false));
-    let state = Arc::new(api::AppState {
-        engine: engine.clone(),
-        model_id,
-        template,
-        tokenizer,
-        ctx: cfg.ctx,
-        ready: ready.clone(),
-        fim,
-    });
+    let state = Arc::new(AppState::new(
+        engine,
+        registry,
+        cfg.ctx,
+        default_model,
+        ready.clone(),
+    ));
 
     let app = api::router(state.clone())
         .layer(RequestBodyLimitLayer::new(cfg.body_limit))
@@ -71,14 +73,15 @@ pub async fn run(cfg: ServeConfig) -> Result<(), String> {
     // does not pay for shader compilation.
     let warm = state.clone();
     tokio::spawn(async move {
-        let Ok(ids) = warm.tokenizer.encode("Hello") else {
+        let Ok(model) = warm.model(None).await else {
             return;
         };
-        if let Ok(mut rx) = warm.engine.submit(
-            ids,
-            hoshino_core::GenerateOptions::greedy(2),
-            Arc::new(AtomicBool::new(false)),
-        ) {
+        let Ok(ids) = model.tokenizer.encode("Hello") else {
+            return;
+        };
+        if let Ok((mut rx, _cancel)) =
+            warm.start(&model, ids, hoshino_core::GenerateOptions::greedy(2))
+        {
             while let Some(ev) = rx.recv().await {
                 if matches!(ev, TokenEvent::Done { .. } | TokenEvent::Failed(_)) {
                     break;
@@ -95,20 +98,6 @@ pub async fn run(cfg: ServeConfig) -> Result<(), String> {
         .map_err(|e| format!("server error: {e}"))?;
     tracing::info!("shutdown complete");
     Ok(())
-}
-
-fn fim_markers(file: &hoshino_gguf::GgufFile) -> Option<FimMarkers> {
-    let tokens = file.vocab().ok()?;
-    let has = |s: &str| tokens.iter().any(|t| t == s);
-    if has("<|fim_prefix|>") && has("<|fim_suffix|>") && has("<|fim_middle|>") {
-        Some(FimMarkers {
-            prefix: "<|fim_prefix|>".into(),
-            suffix: "<|fim_suffix|>".into(),
-            middle: "<|fim_middle|>".into(),
-        })
-    } else {
-        None
-    }
 }
 
 async fn shutdown_signal() {

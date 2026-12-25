@@ -1,10 +1,15 @@
 //! The GPU engine as a single-owner task reached over channels.
 //!
-//! One dedicated thread owns the architecture, the Vulkan device, the packed
-//! weights and the preallocated buffers for the life of the process; HTTP
-//! handlers only submit jobs and read token events, so the token path is never
-//! touched from async code and a request can be cancelled at a token boundary.
+//! One dedicated thread owns the Vulkan device, the packed weights and the
+//! preallocated buffers; HTTP handlers only submit jobs and read token events,
+//! so the token path is never touched from async code and a request can be
+//! cancelled at a token boundary.
+//!
+//! One model is resident at a time. A job naming another model swaps it in the
+//! thread: the previous architecture is dropped first, so its VRAM is released
+//! before the next model's weights are allocated.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -12,6 +17,13 @@ use hoshino_core::GenerateOptions;
 use hoshino_core::ModelArch;
 use hoshino_core::StopReason;
 use tokio::sync::mpsc;
+
+/// The model a job runs on.
+#[derive(Debug, Clone)]
+pub struct ModelTarget {
+    pub id: String,
+    pub path: PathBuf,
+}
 
 /// Progress events for one job.
 #[derive(Debug, Clone)]
@@ -32,6 +44,7 @@ pub enum TokenEvent {
 pub trait GenerationHandle: Send + Sync {
     fn submit(
         &self,
+        model: ModelTarget,
         prompt_ids: Vec<u32>,
         options: GenerateOptions,
         cancel: Arc<AtomicBool>,
@@ -39,6 +52,7 @@ pub trait GenerationHandle: Send + Sync {
 }
 
 struct GenerationJob {
+    model: ModelTarget,
     prompt_ids: Vec<u32>,
     options: GenerateOptions,
     token_tx: mpsc::UnboundedSender<TokenEvent>,
@@ -51,13 +65,31 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Move `arch` onto its own thread and start serving jobs.
-    pub fn spawn(mut arch: Box<dyn ModelArch>, queue: usize) -> Self {
+    /// Start the engine thread with no model loaded yet; the first job loads
+    /// its own. `ctx` is the context window every model is loaded with.
+    pub fn spawn(queue: usize, ctx: usize) -> Self {
         let (tx, mut rx) = mpsc::channel::<GenerationJob>(queue.max(1));
         std::thread::Builder::new()
             .name("hoshino-engine".into())
             .spawn(move || {
+                let mut active: Option<(String, Box<dyn ModelArch>)> = None;
                 while let Some(job) = rx.blocking_recv() {
+                    let resident = active.as_ref().map(|(id, _)| id.as_str());
+                    if resident != Some(job.model.id.as_str()) {
+                        // Drop the previous model before opening the next one:
+                        // the card has to hold one set of weights, not two.
+                        active = None;
+                        match load(&job.model, ctx) {
+                            Ok(arch) => active = Some((job.model.id.clone(), arch)),
+                            Err(e) => {
+                                let _ = job.token_tx.send(TokenEvent::Failed(e));
+                                continue;
+                            }
+                        }
+                    }
+                    let Some((_, arch)) = active.as_mut() else {
+                        continue;
+                    };
                     let cancel = job.cancel.clone();
                     let tx = job.token_tx.clone();
                     let result =
@@ -85,15 +117,31 @@ impl Engine {
     }
 }
 
+/// Open a GGUF and build its architecture on the engine thread.
+fn load(model: &ModelTarget, ctx: usize) -> Result<Box<dyn ModelArch>, String> {
+    let started = std::time::Instant::now();
+    let gguf = hoshino_gguf::open_gguf(&model.path)?;
+    let family = hoshino_gguf::metadata_str(&gguf.metadata, "general.architecture").unwrap_or("");
+    let arch = crate::load_arch(&gguf, family, ctx)?;
+    tracing::info!(
+        model = %model.id,
+        ms = started.elapsed().as_millis() as u64,
+        "model resident"
+    );
+    Ok(arch)
+}
+
 impl GenerationHandle for Engine {
     fn submit(
         &self,
+        model: ModelTarget,
         prompt_ids: Vec<u32>,
         options: GenerateOptions,
         cancel: Arc<AtomicBool>,
     ) -> Result<mpsc::UnboundedReceiver<TokenEvent>, String> {
         let (token_tx, token_rx) = mpsc::unbounded_channel();
         let job = GenerationJob {
+            model,
             prompt_ids,
             options,
             token_tx,

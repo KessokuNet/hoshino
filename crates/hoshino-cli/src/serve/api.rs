@@ -5,8 +5,9 @@
 //! [`GenerationHandle`], and turn token ids back into text or SSE chunks.
 //! Nothing here touches the GPU.
 
-use std::sync::Arc;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -14,25 +15,28 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use futures_util::stream::Stream;
-use hoshino_chat::{ChatMessage, ChatTemplate};
+use hoshino_chat::ChatMessage;
 use hoshino_core::StopReason;
 use hoshino_text::PromptTokenizer;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::engine::{GenerationHandle, TokenEvent};
+use super::engine::{GenerationHandle, ModelTarget, TokenEvent};
 use super::error::ApiError;
+use super::registry::{ModelContext, Registry};
 
 pub struct AppState {
     pub engine: Arc<dyn GenerationHandle>,
-    pub model_id: String,
-    pub template: Arc<ChatTemplate>,
-    pub tokenizer: Arc<PromptTokenizer>,
+    /// Every model the server can load: the HF cache plus the startup model.
+    pub registry: Arc<Registry>,
+    /// Opened metadata (tokenizer, template, FIM) per model id. The first
+    /// request for a model reads its GGUF header; later ones reuse it.
+    contexts: Mutex<HashMap<String, Arc<ModelContext>>>,
     pub ctx: usize,
     pub ready: Arc<AtomicBool>,
-    /// Fill-in-the-middle markers resolved from the GGUF vocabulary, if any.
-    pub fim: Option<FimMarkers>,
+    /// The model warmed at startup, and where a request that names none goes.
+    pub default_model: String,
 }
 
 #[derive(Debug, Clone)]
@@ -43,18 +47,54 @@ pub struct FimMarkers {
 }
 
 impl AppState {
-    pub fn check_model(&self, model: &str) -> Result<(), ApiError> {
-        if model == self.model_id {
-            Ok(())
-        } else {
-            Err(ApiError::unknown_model(model))
+    pub fn new(
+        engine: Arc<dyn GenerationHandle>,
+        registry: Arc<Registry>,
+        ctx: usize,
+        default_model: String,
+        ready: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            engine,
+            registry,
+            contexts: Mutex::new(HashMap::new()),
+            ctx,
+            ready,
+            default_model,
         }
+    }
+
+    /// The model a request names, or the default one. Opening a model's
+    /// metadata parses its GGUF header on a blocking thread; the engine swaps
+    /// the resident weights when the job starts.
+    pub async fn model(&self, requested: Option<&str>) -> Result<Arc<ModelContext>, ApiError> {
+        let id = match requested {
+            Some(m) if !m.is_empty() => m.to_string(),
+            _ => self.default_model.clone(),
+        };
+        if let Some(ctx) = self.contexts.lock().unwrap().get(&id) {
+            return Ok(ctx.clone());
+        }
+        let registry = self.registry.clone();
+        let want = id.clone();
+        let entry = tokio::task::spawn_blocking(move || registry.lookup(&want))
+            .await
+            .map_err(|e| ApiError::internal(format!("model lookup failed: {e}")))?
+            .ok_or_else(|| ApiError::unknown_model(&id))?;
+        let opened = tokio::task::spawn_blocking(move || ModelContext::open(&entry))
+            .await
+            .map_err(|e| ApiError::internal(format!("model open failed: {e}")))?
+            .map_err(ApiError::internal)?;
+        let ctx = Arc::new(opened);
+        self.contexts.lock().unwrap().insert(id, ctx.clone());
+        Ok(ctx)
     }
 
     /// Validate and schedule one job, returning its token stream and the
     /// cancellation flag the caller must keep alive.
-    fn start(
+    pub(super) fn start(
         &self,
+        model: &ModelContext,
         prompt_ids: Vec<u32>,
         options: hoshino_core::GenerateOptions,
     ) -> Result<(mpsc::UnboundedReceiver<TokenEvent>, Arc<AtomicBool>), ApiError> {
@@ -74,9 +114,13 @@ impl AppState {
             )));
         }
         let cancel = Arc::new(AtomicBool::new(false));
+        let target = ModelTarget {
+            id: model.id.clone(),
+            path: model.path.clone(),
+        };
         let rx = self
             .engine
-            .submit(prompt_ids, options, cancel.clone())
+            .submit(target, prompt_ids, options, cancel.clone())
             .map_err(|_| ApiError::busy())?;
         Ok((rx, cancel))
     }
@@ -377,35 +421,46 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
     if state.ready.load(Ordering::Relaxed) {
         (
             StatusCode::OK,
-            Json(json!({"status": "ok", "model": state.model_id})),
+            Json(json!({"status": "ok", "model": state.default_model})),
         )
             .into_response()
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"status": "loading", "model": state.model_id})),
+            Json(json!({"status": "loading", "model": state.default_model})),
         )
             .into_response()
     }
 }
 
+/// Every model the server can load, rescanned on request so a model pulled into
+/// the cache while the server runs is listed without a restart.
 async fn models(State(state): State<Arc<AppState>>) -> Response {
-    Json(json!({
-        "object": "list",
-        "data": [{
-            "id": state.model_id,
-            "object": "model",
-            "created": 0,
-            "owned_by": "hoshino",
-        }],
-    }))
-    .into_response()
+    let registry = state.registry.clone();
+    let listed = tokio::task::spawn_blocking(move || registry.list())
+        .await
+        .unwrap_or_default();
+    let data: Vec<Value> = listed
+        .into_iter()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "object": "model",
+                "created": 0,
+                "owned_by": m.repo,
+            })
+        })
+        .collect();
+    Json(json!({"object": "list", "data": data})).into_response()
 }
 
 // ---- native /generate ----
 
 #[derive(Deserialize)]
 struct GenerateRequest {
+    /// Model id; omitted means the default.
+    #[serde(default)]
+    model: Option<String>,
     prompt: String,
     #[serde(default)]
     max_tokens: Option<usize>,
@@ -419,19 +474,20 @@ async fn generate(
     State(state): State<Arc<AppState>>,
     Json(req): Json<GenerateRequest>,
 ) -> Result<Response, ApiError> {
-    let ids = encode(&state, &req.prompt)?;
+    let model = state.model(req.model.as_deref()).await?;
+    let ids = encode(&model, &req.prompt)?;
     let max_tokens = req.max_tokens.unwrap_or(64);
-    let prepared = prepare(&req.sampling, max_tokens, &state.tokenizer, false, None)?;
-    let (rx, cancel) = state.start(ids, prepared.options)?;
+    let prepared = prepare(&req.sampling, max_tokens, &model.tokenizer, false, None)?;
+    let (rx, cancel) = state.start(&model, ids, prepared.options)?;
     if req.stream {
         Ok(sse_response(native_stream(
-            state,
+            model,
             rx,
             cancel,
             prepared.stops,
         )))
     } else {
-        let out = collect(&state, rx, &cancel, &prepared.stops, false).await?;
+        let out = collect(&model, rx, &cancel, &prepared.stops, false).await?;
         Ok(Json(json!({
             "text": out.text,
             "tokens": out.ids,
@@ -476,43 +532,41 @@ async fn chat(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ChatRequest>,
 ) -> Result<Response, ApiError> {
-    if let Some(model) = &req.model {
-        state.check_model(model)?;
-    }
+    let model = state.model(req.model.as_deref()).await?;
     let effort = req
         .reasoning_effort
         .clone()
         .or_else(|| req.reasoning.as_ref().and_then(|r| r.effort.clone()));
     let thinking = resolve_thinking(req.enable_thinking, effort.as_deref())?;
-    let prompt = state
+    let prompt = model
         .template
         .render_with(&req.messages, true, thinking, effort.as_deref())
         .map_err(ApiError::invalid)?;
-    let ids = encode(&state, &prompt)?;
+    let ids = encode(&model, &prompt)?;
     let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(256);
     let budget = req.reasoning_budget.or(req.thinking_budget);
     let prepared = prepare(
         &req.sampling,
         max_tokens,
-        &state.tokenizer,
+        &model.tokenizer,
         thinking,
         budget,
     )?;
-    let (rx, cancel) = state.start(ids, prepared.options)?;
+    let (rx, cancel) = state.start(&model, ids, prepared.options)?;
     if req.stream {
         Ok(sse_response(chat_stream(
-            state,
+            model,
             rx,
             cancel,
             prepared.stops,
             prepared.thinking,
         )))
     } else {
-        let out = collect(&state, rx, &cancel, &prepared.stops, prepared.thinking).await?;
+        let out = collect(&model, rx, &cancel, &prepared.stops, prepared.thinking).await?;
         Ok(Json(json!({
             "id": "chatcmpl-hoshino",
             "object": "chat.completion",
-            "model": state.model_id,
+            "model": model.id,
             "choices": [{
                 "index": 0,
                 "message": assistant_message(&out),
@@ -545,12 +599,10 @@ async fn completions(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CompletionRequest>,
 ) -> Result<Response, ApiError> {
-    if let Some(model) = &req.model {
-        state.check_model(model)?;
-    }
+    let model = state.model(req.model.as_deref()).await?;
     let text = match req.suffix {
         Some(suffix) if !suffix.is_empty() => {
-            let fim = state
+            let fim = model
                 .fim
                 .as_ref()
                 .ok_or_else(|| ApiError::invalid("this model has no fill-in-the-middle tokens"))?;
@@ -561,24 +613,24 @@ async fn completions(
         }
         _ => req.prompt.clone(),
     };
-    let ids = encode(&state, &text)?;
+    let ids = encode(&model, &text)?;
     let max_tokens = req.max_tokens.unwrap_or(64);
-    let prepared = prepare(&req.sampling, max_tokens, &state.tokenizer, false, None)?;
-    let (rx, cancel) = state.start(ids, prepared.options)?;
+    let prepared = prepare(&req.sampling, max_tokens, &model.tokenizer, false, None)?;
+    let (rx, cancel) = state.start(&model, ids, prepared.options)?;
     if req.stream {
         Ok(sse_response(chat_stream(
-            state,
+            model,
             rx,
             cancel,
             prepared.stops,
             false,
         )))
     } else {
-        let out = collect(&state, rx, &cancel, &prepared.stops, false).await?;
+        let out = collect(&model, rx, &cancel, &prepared.stops, false).await?;
         Ok(Json(json!({
             "id": "cmpl-hoshino",
             "object": "text_completion",
-            "model": state.model_id,
+            "model": model.id,
             "choices": [{
                 "index": 0,
                 "text": out.text,
@@ -592,8 +644,8 @@ async fn completions(
 
 // ---- shared plumbing ----
 
-fn encode(state: &AppState, text: &str) -> Result<Vec<u32>, ApiError> {
-    state.tokenizer.encode(text).map_err(ApiError::invalid)
+fn encode(model: &ModelContext, text: &str) -> Result<Vec<u32>, ApiError> {
+    model.tokenizer.encode(text).map_err(ApiError::invalid)
 }
 
 fn stop_reason_str(stop: StopReason) -> &'static str {
@@ -633,7 +685,7 @@ fn assistant_message(out: &Collected) -> Value {
 }
 
 async fn collect(
-    state: &AppState,
+    model: &ModelContext,
     mut rx: mpsc::UnboundedReceiver<TokenEvent>,
     cancel: &AtomicBool,
     stops: &[String],
@@ -648,7 +700,7 @@ async fn collect(
                     continue;
                 }
                 ids.push(t);
-                let raw = state.tokenizer.decode(&ids);
+                let raw = model.tokenizer.decode(&ids);
                 if visible_parts(&raw, stops, thinking).stop {
                     closed = true;
                     cancel.store(true, Ordering::Relaxed);
@@ -659,7 +711,7 @@ async fn collect(
                 prompt_tokens,
                 ..
             } => {
-                let raw = state.tokenizer.decode(&ids);
+                let raw = model.tokenizer.decode(&ids);
                 let parts = visible_parts(&raw, stops, thinking);
                 let stop = if parts.stop { StopReason::Eos } else { stop };
                 let (text, reasoning) = if thinking {
@@ -770,14 +822,14 @@ fn sse_response(
 }
 
 fn native_stream(
-    state: Arc<AppState>,
+    model: Arc<ModelContext>,
     rx: mpsc::UnboundedReceiver<TokenEvent>,
     cancel: Arc<AtomicBool>,
     stops: Vec<String>,
 ) -> impl Stream<Item = Result<Event, axum::Error>> + Send + 'static {
     futures_util::stream::unfold(
-        (rx, state, cancel, stops, Vec::<u32>::new(), false, false),
-        |(mut rx, state, cancel, stops, mut ids, mut closed, done)| async move {
+        (rx, model, cancel, stops, Vec::<u32>::new(), false, false),
+        |(mut rx, model, cancel, stops, mut ids, mut closed, done)| async move {
             if done {
                 return None;
             }
@@ -793,13 +845,13 @@ fn native_stream(
             let (event, done) = match ev {
                 TokenEvent::Token(t) => {
                     ids.push(t);
-                    let raw = state.tokenizer.decode(&ids);
+                    let raw = model.tokenizer.decode(&ids);
                     let parts = visible_parts(&raw, &stops, false);
                     closed = parts.stop;
                     if closed {
                         cancel.store(true, Ordering::Relaxed);
                     }
-                    let text = state.tokenizer.decode(&[t]);
+                    let text = model.tokenizer.decode(&[t]);
                     (
                         Event::default().data(json!({"token": t, "text": text}).to_string()),
                         false,
@@ -828,7 +880,7 @@ fn native_stream(
                     (Event::default().data(json!({"error": e}).to_string()), true)
                 }
             };
-            Some((Ok(event), (rx, state, cancel, stops, ids, closed, done)))
+            Some((Ok(event), (rx, model, cancel, stops, ids, closed, done)))
         },
     )
 }
@@ -838,7 +890,7 @@ fn chat_delta(kind: &str, text: &str) -> Value {
 }
 
 fn chat_stream(
-    state: Arc<AppState>,
+    model: Arc<ModelContext>,
     rx: mpsc::UnboundedReceiver<TokenEvent>,
     cancel: Arc<AtomicBool>,
     stops: Vec<String>,
@@ -848,7 +900,7 @@ fn chat_stream(
     futures_util::stream::unfold(
         (
             rx,
-            state,
+            model,
             cancel,
             stops,
             Vec::<u32>::new(),
@@ -862,7 +914,7 @@ fn chat_stream(
         ),
         |(
             mut rx,
-            state,
+            model,
             cancel,
             stops,
             mut ids,
@@ -880,7 +932,7 @@ fn chat_stream(
                         Ok(event),
                         (
                             rx,
-                            state,
+                            model,
                             cancel,
                             stops,
                             ids,
@@ -903,7 +955,7 @@ fn chat_stream(
                         Ok(Event::default().data("[DONE]")),
                         (
                             rx,
-                            state,
+                            model,
                             cancel,
                             stops,
                             ids,
@@ -926,7 +978,7 @@ fn chat_stream(
                     }
                     TokenEvent::Token(t) => {
                         ids.push(t);
-                        let raw = state.tokenizer.decode(&ids);
+                        let raw = model.tokenizer.decode(&ids);
                         let parts = visible_parts(&raw, &stops, thinking);
                         if parts.stop {
                             closed = true;
@@ -938,14 +990,14 @@ fn chat_stream(
                         sent_content = parts.content;
                         if !reasoning.is_empty() {
                             pending.push_back(chat_event(
-                                &state.model_id,
+                                &model.id,
                                 &chat_delta("reasoning_content", &reasoning),
                                 None,
                             ));
                         }
                         if !content.is_empty() {
                             pending.push_back(chat_event(
-                                &state.model_id,
+                                &model.id,
                                 &chat_delta("content", &content),
                                 None,
                             ));
@@ -954,7 +1006,7 @@ fn chat_stream(
                     TokenEvent::Done { stop, .. } => {
                         let stop = if closed { StopReason::Eos } else { stop };
                         pending.push_back(chat_event(
-                            &state.model_id,
+                            &model.id,
                             &json!({}),
                             Some(stop_reason_str(stop)),
                         ));
@@ -966,7 +1018,7 @@ fn chat_stream(
                             Ok(Event::default().data(json!({"error": {"message": e}}).to_string())),
                             (
                                 rx,
-                                state,
+                                model,
                                 cancel,
                                 stops,
                                 ids,
@@ -1008,7 +1060,10 @@ mod tests {
     use crate::serve::engine::GenerationHandle;
     use axum::body::Body;
     use axum::http::Request;
+    use hoshino_chat::ChatTemplate;
     use hoshino_core::StopReason;
+    use hoshino_hub::CachedModel;
+    use std::path::PathBuf;
     use std::sync::atomic::AtomicBool;
     use tower::ServiceExt;
 
@@ -1031,6 +1086,7 @@ mod tests {
     impl GenerationHandle for FakeEngine {
         fn submit(
             &self,
+            _model: ModelTarget,
             _prompt_ids: Vec<u32>,
             _options: hoshino_core::GenerateOptions,
             _cancel: Arc<AtomicBool>,
@@ -1045,17 +1101,34 @@ mod tests {
         }
     }
 
+    fn entry(id: &str) -> CachedModel {
+        CachedModel {
+            id: id.into(),
+            repo: "local".into(),
+            file: format!("{id}.gguf"),
+            path: PathBuf::from(format!("/models/{id}.gguf")),
+        }
+    }
+
     fn test_state(ready: bool) -> Arc<AppState> {
+        // Router tests never load weights; the one model they may reach is
+        // opened from these in-memory pieces instead of a GGUF.
+        let opened = Arc::new(ModelContext {
+            id: "test-model".into(),
+            path: PathBuf::from("/models/test-model.gguf"),
+            tokenizer: Arc::new(PromptTokenizer::from_json(TINY_TOKENIZER).unwrap()),
+            template: Arc::new(ChatTemplate::new("{{ messages|length }}".into()).unwrap()),
+            fim: None,
+        });
+        let mut contexts = HashMap::new();
+        contexts.insert("test-model".to_string(), opened);
         Arc::new(AppState {
             engine: Arc::new(FakeEngine),
-            model_id: "test-model".into(),
-            template: Arc::new(ChatTemplate::new("{{ messages|length }}".into()).unwrap()),
-            // These router tests never reach the tokenizer (health, model
-            // list, validation), but AppState needs one.
-            tokenizer: Arc::new(PromptTokenizer::from_json(TINY_TOKENIZER).unwrap()),
+            registry: Arc::new(Registry::fixed(vec![entry("test-model")])),
+            contexts: Mutex::new(contexts),
             ctx: 128,
             ready: Arc::new(AtomicBool::new(ready)),
-            fim: None,
+            default_model: "test-model".into(),
         })
     }
 
@@ -1089,6 +1162,29 @@ mod tests {
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["data"].as_array().unwrap().len(), 1);
         assert_eq!(v["data"][0]["id"], "test-model");
+    }
+
+    #[tokio::test]
+    async fn models_lists_every_cached_model() {
+        let state = Arc::new(AppState {
+            engine: Arc::new(FakeEngine),
+            registry: Arc::new(Registry::fixed(vec![entry("one"), entry("two")])),
+            contexts: Mutex::new(HashMap::new()),
+            ctx: 128,
+            ready: Arc::new(AtomicBool::new(true)),
+            default_model: "one".into(),
+        });
+        let resp = call(router(state), "/v1/models", "GET", "").await;
+        assert_eq!(resp.status(), 200);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let ids: Vec<&str> = v["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, vec!["one", "two"]);
     }
 
     #[tokio::test]
