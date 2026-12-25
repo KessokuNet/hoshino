@@ -166,6 +166,8 @@ fn main() {
     let kv = bench!(attn_ms, 100, FULL_LAYERS, {
         Ops::kv_store(&c, &kraw, &vattn, &kcache, &vcache, 5, N_KV, HEAD_DIM, ctx);
     });
+    // Decode stays on the handrolled trio. cubek is the prefill path only:
+    // a q=1 launch was slower than these three kernels at every length tried.
     let ascore = bench!(attn_ms, 100, FULL_LAYERS, {
         Ops::attn_scores(
             &c, &qnorm, &kcache, &scores, N_HEADS, N_KV, HEAD_DIM, 64, ctx, 0.0625,

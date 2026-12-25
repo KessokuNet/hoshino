@@ -111,4 +111,91 @@ mod tests {
         }
         eprintln!("cube-vs-oracle got={} want={want} abs={abs}", got[0]);
     }
+
+    /// Tiled prefill matmul against one GEMV per token, including a tail tile
+    /// (`m` is not a multiple of the token tile).
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn cube_matmul_q4k_tile_matches_matvec() {
+        let client = crate::probe_client();
+        let mut blk = vec![0u8; hoshino_num::Q4_K_BLOCK_BYTES];
+        blk[0..2].copy_from_slice(&hoshino_num::f32_to_f16(1.0).to_le_bytes());
+        blk[2..4].copy_from_slice(&hoshino_num::f32_to_f16(0.5).to_le_bytes());
+        blk[4] = 2;
+        blk[8] = 1;
+        for g in 0..4usize {
+            for l in 0..32usize {
+                blk[16 + g * 32 + l] = (((l + g) as u8 & 0x0F) << 4) | ((l * 2 + g) as u8 & 0x0F);
+            }
+        }
+        let weights: Vec<u8> = blk.iter().copied().chain(blk.iter().copied()).collect();
+        let m = 5usize;
+        let in_dim = 256usize;
+        let out_dim = 2usize;
+        let mut x = Vec::with_capacity(m * in_dim);
+        for t in 0..m {
+            for i in 0..in_dim {
+                x.push((i as f32) * 0.01 - 1.3 + t as f32 * 0.17);
+            }
+        }
+        let xbytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let w = client.create_from_slice(&weights);
+        let xh = client.create_from_slice(&xbytes);
+        let y = client.empty(m * in_dim * 4);
+        let ys = client.empty(m * (in_dim / 32) * 4);
+        let batched = client.empty(m * out_dim * 4);
+        let one = client.empty(in_dim * 4);
+        let one_s = client.empty((in_dim / 32) * 4);
+        let single = client.empty(out_dim * 4);
+        crate::ops::Ops::quantize_q8(&client, &xh, &y, &ys, m * in_dim);
+        crate::ops::Ops::matmul(
+            &client,
+            hoshino_num::QuantFormat::Q4_K,
+            &w,
+            &y,
+            &ys,
+            &batched,
+            out_dim,
+            in_dim,
+            m,
+        );
+        let got: Vec<f32> = client
+            .read_one(batched)
+            .expect("read matmul")
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for t in 0..m {
+            let token: Vec<u8> = x[t * in_dim..(t + 1) * in_dim]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let th = client.create_from_slice(&token);
+            crate::ops::Ops::quantize_q8(&client, &th, &one, &one_s, in_dim);
+            crate::ops::Ops::matvec(
+                &client,
+                hoshino_num::QuantFormat::Q4_K,
+                &w,
+                &one,
+                &one_s,
+                &single,
+                out_dim,
+                in_dim,
+            );
+            let want: Vec<f32> = client
+                .read_one(single.clone())
+                .expect("read matvec")
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            for r in 0..out_dim {
+                let g = got[t * out_dim + r];
+                let w = want[r];
+                assert!(
+                    (g - w).abs() <= 1e-3,
+                    "token {t} row {r}: matmul {g} vs matvec {w}"
+                );
+            }
+        }
+    }
 }

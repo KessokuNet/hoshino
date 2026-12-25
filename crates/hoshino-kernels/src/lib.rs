@@ -1,3 +1,4 @@
+pub mod attention;
 pub mod ops;
 pub mod quant;
 pub use ops::Ops;

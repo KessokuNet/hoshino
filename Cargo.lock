@@ -1731,7 +1731,13 @@ version = "0.4.0-pre.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bd8e8df9d3be079fe77157fbe20732475f45609eca287eb457669c3af285b0a8"
 dependencies = [
+ "bytemuck",
  "cubecl",
+ "cubecl-common",
+ "cubek-microkernel",
+ "cubek-std",
+ "half",
+ "serde",
 ]
 
 [[package]]
@@ -2911,6 +2917,8 @@ dependencies = [
  "cubecl-runtime",
  "cubecl-zspace",
  "cubek",
+ "cubek-attention",
+ "cubek-std",
  "hoshino-num",
 ]
 
