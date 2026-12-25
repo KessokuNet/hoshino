@@ -1,0 +1,1170 @@
+//! Liquid LFM3 (not LFM2). LFM2 is a different stack; this module only loads
+//! `general.architecture = lfm3`.
+//!
+//! A layer is either a gated short convolution or grouped-query attention.
+//! Attention layers are full-context or sliding-window, from
+//! `attention.head_count_kv` (zero marks a convolution) and
+//! `attention.sliding_window_pattern`. The GGUF contract, matching llama.cpp
+//! and infr, is interleaved RoPE with `rope_freqs.weight` as per-pair divisors
+//! on the full layers. Sliding layers use `rope.freq_base_swa` and divisors of
+//! one. Prefill is one token at a time: the convolution history and the KV
+//! write are both position-serial.
+
+use crate::{GenReport, ModelArch, StopReason};
+use cubecl_runtime::client::Client;
+use cubecl_runtime::runtime::Runtime as _;
+use cubecl_runtime::server::Handle;
+use hoshino_gguf::loader::{GgufFile, metadata_str};
+use hoshino_kernels::ops::Ops;
+use hoshino_num::{QuantFormat, dequant_row, row_bytes};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+type Rt = cubecl::wgpu::WgpuRuntime<cubecl::wgpu::AutoCompiler>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mixer {
+    /// `head_count_kv == 0`.
+    Conv,
+    /// Attention over the whole prefix.
+    Full,
+    /// Attention over the last `sliding_window` positions, including the current one.
+    Window,
+}
+
+#[derive(Debug, Clone)]
+struct LfmConfig {
+    n_layer: usize,
+    hidden: usize,
+    ffn: usize,
+    n_heads: usize,
+    n_kv: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    rope_base: f32,
+    rope_base_swa: f32,
+    eps: f32,
+    window: usize,
+    l_cache: usize,
+    layers: Vec<Mixer>,
+}
+
+struct Weight {
+    handle: Handle,
+    format: QuantFormat,
+    in_dim: usize,
+    out_dim: usize,
+}
+
+pub struct Lfm3Arch {
+    cfg: LfmConfig,
+    eos_id: u32,
+    inf: Option<Inference>,
+}
+
+impl Lfm3Arch {
+    pub fn new(gguf: &GgufFile, eos_id: u32) -> Result<Self, String> {
+        Ok(Self {
+            cfg: parse_lfm3(&gguf.metadata)?,
+            eos_id,
+            inf: None,
+        })
+    }
+
+    pub fn setup(&mut self, gguf: &GgufFile, ctx: usize) -> Result<(), String> {
+        self.inf = Some(Inference::load(gguf, ctx, self.eos_id, self.cfg.clone())?);
+        Ok(())
+    }
+}
+
+impl ModelArch for Lfm3Arch {
+    fn name(&self) -> &'static str {
+        "lfm3"
+    }
+
+    fn n_layers(&self) -> usize {
+        self.cfg.n_layer
+    }
+
+    fn generate(
+        &mut self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        quiet: bool,
+    ) -> Result<GenReport, String> {
+        self.inf
+            .as_mut()
+            .ok_or("arch not set up")?
+            .generate(prompt_ids, max_tokens, quiet)
+    }
+}
+
+struct Inference {
+    client: Client,
+    cfg: LfmConfig,
+    eos_id: u32,
+    ctx: usize,
+    vocab: usize,
+    sandwich: bool,
+    head: String,
+    weights: std::collections::HashMap<String, Weight>,
+    f32w: std::collections::HashMap<String, Handle>,
+    emb_bytes: Vec<u8>,
+    emb_kind: u32,
+    emb_row: usize,
+    hidden: Handle,
+    norm: Handle,
+    proj: Handle,
+    mix: Handle,
+    bcx: Handle,
+    gate: Handle,
+    up: Handle,
+    mid: Handle,
+    q: Handle,
+    k: Handle,
+    v: Handle,
+    qn: Handle,
+    kn: Handle,
+    attn: Handle,
+    gated: Handle,
+    gate_logits: Handle,
+    scores: Handle,
+    logits: Handle,
+    qact: Handle,
+    qscale: Handle,
+    tok_out: Handle,
+    argmax_vals: Handle,
+    argmax_idxs: Handle,
+    kv: std::collections::HashMap<usize, (Handle, Handle)>,
+    conv: std::collections::HashMap<usize, Handle>,
+    rope_full: Option<Handle>,
+    rope_swa: Option<Handle>,
+    tokens: Vec<u32>,
+    kv_ops: u64,
+    chunks: usize,
+}
+
+fn alloc_f32(client: &Client, n: usize) -> Handle {
+    client.empty(n * std::mem::size_of::<f32>())
+}
+
+fn f32_bytes(values: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(values.len() * 4);
+    for v in values {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out
+}
+
+fn matvec_format(fmt: QuantFormat) -> bool {
+    matches!(
+        fmt,
+        QuantFormat::F32
+            | QuantFormat::Q4_0
+            | QuantFormat::Q8_0
+            | QuantFormat::Q4_K
+            | QuantFormat::Q5_K
+            | QuantFormat::Q6_K
+    )
+}
+
+/// Norms, RoPE divisors and the depthwise kernel are tiny next to the
+/// projections, and the kernels that read them take f32. Everything else stays
+/// packed for `Ops::matvec`.
+fn host_f32_tensor(name: &str) -> bool {
+    name.ends_with("norm.weight")
+        || name == "rope_freqs.weight"
+        || name.ends_with("shortconv.conv.weight")
+}
+
+fn dequant_matrix(
+    kind: u32,
+    bytes: &[u8],
+    in_dim: usize,
+    out_dim: usize,
+) -> Result<Vec<f32>, String> {
+    let row = row_bytes(kind, in_dim)
+        .ok_or_else(|| format!("ggml kind {kind} cannot pack a row of {in_dim}"))?;
+    let need = row.saturating_mul(out_dim);
+    if bytes.len() < need {
+        return Err(format!(
+            "matrix {out_dim}x{in_dim} needs {need} bytes, got {}",
+            bytes.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(out_dim * in_dim);
+    for r in 0..out_dim {
+        let start = r * row;
+        out.extend(dequant_row(kind, &bytes[start..start + row], in_dim)?);
+    }
+    Ok(out)
+}
+
+impl Inference {
+    fn load(gguf: &GgufFile, ctx: usize, eos_id: u32, cfg: LfmConfig) -> Result<Self, String> {
+        if ctx == 0 {
+            return Err("context length must be at least 1".into());
+        }
+        let client = Rt::client(&cubecl::wgpu::WgpuDevice::default());
+        let file = std::fs::File::open(&gguf.path)
+            .map_err(|e| format!("open {}: {e}", gguf.path.display()))?;
+        let map = unsafe { memmap2::Mmap::map(&file) }
+            .map_err(|e| format!("mmap {}: {e}", gguf.path.display()))?;
+
+        let mut weights = std::collections::HashMap::new();
+        let mut f32w = std::collections::HashMap::new();
+        let mut emb_bytes = Vec::new();
+        let mut emb_kind = 0u32;
+        let mut emb_row = 0usize;
+        let mut vocab = 0usize;
+
+        for t in &gguf.tensors {
+            let start = (gguf.data_offset + t.offset) as usize;
+            let end = start + t.size as usize;
+            if end > map.len() {
+                return Err(format!("tensor {} extends past file end", t.name));
+            }
+            let bytes = &map[start..end];
+            let in_dim = t.shape.first().copied().unwrap_or(0) as usize;
+            let out_dim = t.shape.get(1).copied().unwrap_or(1) as usize;
+            if in_dim == 0 {
+                return Err(format!("tensor {} has an empty leading dimension", t.name));
+            }
+            if t.name == "token_embd.weight" {
+                if in_dim != cfg.hidden {
+                    return Err(format!(
+                        "token_embd in_dim {in_dim} != hidden {}",
+                        cfg.hidden
+                    ));
+                }
+                emb_row = row_bytes(t.kind, in_dim).ok_or_else(|| {
+                    format!("token_embd kind {} cannot pack hidden {in_dim}", t.kind)
+                })?;
+                emb_bytes = bytes.to_vec();
+                emb_kind = t.kind;
+                vocab = out_dim;
+            }
+            if host_f32_tensor(&t.name) {
+                check_f32_shape(&cfg, &t.name, in_dim, out_dim)?;
+                let flat = dequant_matrix(t.kind, bytes, in_dim, out_dim)?;
+                f32w.insert(t.name.clone(), client.create_from_slice(&f32_bytes(&flat)));
+                continue;
+            }
+            let fmt = QuantFormat::from_kind(t.kind)
+                .ok_or_else(|| format!("tensor {} has unsupported kind {}", t.name, t.kind))?;
+            if matvec_format(fmt) && (fmt == QuantFormat::F32 || in_dim % 32 == 0) {
+                let mut padded = bytes.to_vec();
+                padded.extend_from_slice(&[0u8; 4]);
+                weights.insert(
+                    t.name.clone(),
+                    Weight {
+                        handle: client.create_from_slice(&padded),
+                        format: fmt,
+                        in_dim,
+                        out_dim,
+                    },
+                );
+            } else {
+                let flat = dequant_matrix(t.kind, bytes, in_dim, out_dim)?;
+                weights.insert(
+                    t.name.clone(),
+                    Weight {
+                        handle: client.create_from_slice(&f32_bytes(&flat)),
+                        format: QuantFormat::F32,
+                        in_dim,
+                        out_dim,
+                    },
+                );
+            }
+        }
+        drop(map);
+
+        if emb_bytes.is_empty() {
+            return Err("missing tensor token_embd.weight".into());
+        }
+        let head = if weights.contains_key("output.weight") {
+            "output.weight".to_string()
+        } else {
+            "token_embd.weight".to_string()
+        };
+        let head_w = weights
+            .get(&head)
+            .ok_or_else(|| format!("missing tensor {head}"))?;
+        if head_w.in_dim != cfg.hidden || head_w.out_dim != vocab {
+            return Err(format!(
+                "{head} is {}x{}, expected {vocab}x{}",
+                head_w.out_dim, head_w.in_dim, cfg.hidden
+            ));
+        }
+        let sandwich = f32w.contains_key("blk.0.post_attention_norm.weight");
+        require_tensors(&cfg, &weights, &f32w, sandwich)?;
+
+        let pairs = cfg.rope_dim / 2;
+        let rope_full = if cfg.layers.iter().any(|m| *m == Mixer::Full) {
+            Some(
+                f32w.get("rope_freqs.weight")
+                    .ok_or("full attention layers need rope_freqs.weight")?
+                    .clone(),
+            )
+        } else {
+            None
+        };
+        let rope_swa = if cfg.layers.iter().any(|m| *m == Mixer::Window) {
+            Some(client.create_from_slice(&f32_bytes(&vec![1.0f32; pairs])))
+        } else {
+            None
+        };
+
+        let mut kv = std::collections::HashMap::new();
+        let mut conv = std::collections::HashMap::new();
+        let kv_len = ctx * cfg.n_kv * cfg.head_dim;
+        let conv_len = (cfg.l_cache - 1) * cfg.hidden;
+        for (il, kind) in cfg.layers.iter().enumerate() {
+            match kind {
+                Mixer::Conv => {
+                    let h = alloc_f32(&client, conv_len);
+                    Ops::zero(&client, &h, conv_len);
+                    conv.insert(il, h);
+                }
+                Mixer::Full | Mixer::Window => {
+                    let k = alloc_f32(&client, kv_len);
+                    let v = alloc_f32(&client, kv_len);
+                    Ops::zero(&client, &k, kv_len);
+                    Ops::zero(&client, &v, kv_len);
+                    kv.insert(il, (k, v));
+                }
+            }
+        }
+
+        let h = cfg.hidden;
+        let ffn = cfg.ffn;
+        let q_len = cfg.n_heads * cfg.head_dim;
+        let kv_row = cfg.n_kv * cfg.head_dim;
+        let act = ffn.max(h).max(q_len);
+        if act % 32 != 0 {
+            return Err(format!(
+                "activation length {act} is not a multiple of 32, so it cannot be Q8-quantized"
+            ));
+        }
+        let chunks = vocab.min(256);
+        let n_heads = cfg.n_heads;
+        let c = &client;
+        tracing::info!(
+            layers = cfg.n_layer,
+            hidden = h,
+            ffn,
+            heads = cfg.n_heads,
+            kv = cfg.n_kv,
+            window = cfg.window,
+            l_cache = cfg.l_cache,
+            vocab,
+            sandwich,
+            "loaded lfm3"
+        );
+        Ok(Self {
+            client: client.clone(),
+            cfg,
+            eos_id,
+            ctx,
+            vocab,
+            sandwich,
+            head,
+            weights,
+            f32w,
+            emb_bytes,
+            emb_kind,
+            emb_row,
+            hidden: alloc_f32(c, h),
+            norm: alloc_f32(c, h),
+            proj: alloc_f32(c, h),
+            mix: alloc_f32(c, h),
+            bcx: alloc_f32(c, 3 * h),
+            gate: alloc_f32(c, ffn),
+            up: alloc_f32(c, ffn),
+            mid: alloc_f32(c, ffn),
+            q: alloc_f32(c, q_len),
+            k: alloc_f32(c, kv_row),
+            v: alloc_f32(c, kv_row),
+            qn: alloc_f32(c, q_len),
+            kn: alloc_f32(c, kv_row),
+            attn: alloc_f32(c, q_len),
+            gated: alloc_f32(c, q_len),
+            gate_logits: alloc_f32(c, n_heads.max(1)),
+            scores: alloc_f32(c, n_heads * ctx),
+            logits: alloc_f32(c, vocab),
+            qact: alloc_f32(c, act),
+            qscale: alloc_f32(c, act / 32),
+            tok_out: client.create_from_slice(&[0u8; 4]),
+            argmax_vals: alloc_f32(c, chunks),
+            argmax_idxs: alloc_f32(c, chunks),
+            kv,
+            conv,
+            rope_full,
+            rope_swa,
+            tokens: Vec::new(),
+            kv_ops: 0,
+            chunks,
+        })
+    }
+
+    fn reset_state(&mut self) {
+        let c = &self.client;
+        let kv_len = self.ctx * self.cfg.n_kv * self.cfg.head_dim;
+        for (k, v) in self.kv.values() {
+            Ops::zero(c, k, kv_len);
+            Ops::zero(c, v, kv_len);
+        }
+        let conv_len = (self.cfg.l_cache - 1) * self.cfg.hidden;
+        for state in self.conv.values() {
+            Ops::zero(c, state, conv_len);
+        }
+        self.kv_ops = 0;
+    }
+
+    fn linear(&self, name: &str, x: &Handle, out: &Handle) -> Result<(), String> {
+        let w = self
+            .weights
+            .get(name)
+            .ok_or_else(|| format!("missing tensor {name}"))?;
+        let c = &self.client;
+        if w.format == QuantFormat::F32 {
+            Ops::matvec(
+                c,
+                w.format,
+                &w.handle,
+                x,
+                &self.qscale,
+                out,
+                w.out_dim,
+                w.in_dim,
+            );
+        } else {
+            Ops::quantize_q8(c, x, &self.qact, &self.qscale, w.in_dim);
+            Ops::matvec(
+                c,
+                w.format,
+                &w.handle,
+                &self.qact,
+                &self.qscale,
+                out,
+                w.out_dim,
+                w.in_dim,
+            );
+        }
+        Ok(())
+    }
+
+    fn rms(&self, x: &Handle, name: &str, out: &Handle, n: usize) -> Result<(), String> {
+        let w = self
+            .f32w
+            .get(name)
+            .ok_or_else(|| format!("missing tensor {name}"))?;
+        Ops::rms_norm_heads(&self.client, x, w, out, 1, n, n, self.cfg.eps);
+        Ok(())
+    }
+
+    fn embed(&self, id: u32) -> Result<(), String> {
+        let id = id as usize;
+        let start = id * self.emb_row;
+        let end = start + self.emb_row;
+        if end > self.emb_bytes.len() {
+            return Err(format!("token id {id} is outside the embedding table"));
+        }
+        let row = dequant_row(self.emb_kind, &self.emb_bytes[start..end], self.cfg.hidden)?;
+        self.client.write(
+            &self.hidden,
+            cubecl::bytes::Bytes::from_bytes_vec(f32_bytes(&row)),
+        );
+        Ok(())
+    }
+
+    fn forward(&mut self, pos: usize) -> Result<(), String> {
+        let id = *self
+            .tokens
+            .get(pos)
+            .ok_or_else(|| format!("no token at position {pos}"))?;
+        self.embed(id)?;
+        let n_layer = self.cfg.n_layer;
+        for il in 0..n_layer {
+            self.layer(il, pos)?;
+        }
+        self.rms(
+            &self.hidden,
+            "output_norm.weight",
+            &self.norm,
+            self.cfg.hidden,
+        )?;
+        let head = self.head.clone();
+        self.linear(&head, &self.norm, &self.logits)?;
+        Ops::argmax(
+            &self.client,
+            &self.logits,
+            &self.argmax_vals,
+            &self.argmax_idxs,
+            &self.tok_out,
+            self.vocab,
+            self.chunks,
+        );
+        Ok(())
+    }
+
+    fn layer(&mut self, il: usize, pos: usize) -> Result<(), String> {
+        let kind = self.cfg.layers[il];
+        let h = self.cfg.hidden;
+        let attn_norm = format!("blk.{il}.attn_norm.weight");
+        self.rms(&self.hidden, &attn_norm, &self.norm, h)?;
+        match kind {
+            Mixer::Conv => self.conv_mix(il)?,
+            Mixer::Full | Mixer::Window => self.attn_mix(il, pos, kind)?,
+        }
+        if self.sandwich {
+            let post = format!("blk.{il}.post_attention_norm.weight");
+            self.rms(&self.proj, &post, &self.norm, h)?;
+            Ops::copy_f32(&self.client, &self.norm, 0, &self.proj, 0, h);
+        }
+        Ops::add_inplace(&self.client, &self.hidden, &self.proj, h);
+
+        let ffn_norm = format!("blk.{il}.ffn_norm.weight");
+        self.rms(&self.hidden, &ffn_norm, &self.norm, h)?;
+        self.linear(&format!("blk.{il}.ffn_gate.weight"), &self.norm, &self.gate)?;
+        self.linear(&format!("blk.{il}.ffn_up.weight"), &self.norm, &self.up)?;
+        Ops::swiglu(&self.client, &self.gate, &self.up, &self.mid, self.cfg.ffn);
+        self.linear(&format!("blk.{il}.ffn_down.weight"), &self.mid, &self.proj)?;
+        if self.sandwich {
+            let post = format!("blk.{il}.post_ffw_norm.weight");
+            self.rms(&self.proj, &post, &self.norm, h)?;
+            Ops::copy_f32(&self.client, &self.norm, 0, &self.proj, 0, h);
+        }
+        Ops::add_inplace(&self.client, &self.hidden, &self.proj, h);
+        Ok(())
+    }
+
+    fn conv_mix(&mut self, il: usize) -> Result<(), String> {
+        self.linear(
+            &format!("blk.{il}.shortconv.in_proj.weight"),
+            &self.norm,
+            &self.bcx,
+        )?;
+        let state = self
+            .conv
+            .get(&il)
+            .ok_or_else(|| format!("missing conv state for layer {il}"))?
+            .clone();
+        let conv = self
+            .f32w
+            .get(&format!("blk.{il}.shortconv.conv.weight"))
+            .ok_or_else(|| format!("missing conv kernel for layer {il}"))?
+            .clone();
+        Ops::short_conv(
+            &self.client,
+            &self.bcx,
+            &state,
+            &conv,
+            &self.mix,
+            self.cfg.hidden,
+            self.cfg.l_cache,
+        );
+        self.linear(
+            &format!("blk.{il}.shortconv.out_proj.weight"),
+            &self.mix,
+            &self.proj,
+        )
+    }
+
+    fn attn_mix(&mut self, il: usize, pos: usize, kind: Mixer) -> Result<(), String> {
+        let c = &self.client;
+        let cfg = &self.cfg;
+        self.linear(&format!("blk.{il}.attn_q.weight"), &self.norm, &self.q)?;
+        self.linear(&format!("blk.{il}.attn_k.weight"), &self.norm, &self.k)?;
+        self.linear(&format!("blk.{il}.attn_v.weight"), &self.norm, &self.v)?;
+        let qn = self
+            .f32w
+            .get(&format!("blk.{il}.attn_q_norm.weight"))
+            .ok_or_else(|| format!("missing q norm for layer {il}"))?
+            .clone();
+        let kn = self
+            .f32w
+            .get(&format!("blk.{il}.attn_k_norm.weight"))
+            .ok_or_else(|| format!("missing k norm for layer {il}"))?
+            .clone();
+        Ops::rms_norm_heads(
+            c,
+            &self.q,
+            &qn,
+            &self.qn,
+            cfg.n_heads,
+            cfg.head_dim,
+            cfg.head_dim,
+            cfg.eps,
+        );
+        Ops::rms_norm_heads(
+            c,
+            &self.k,
+            &kn,
+            &self.kn,
+            cfg.n_kv,
+            cfg.head_dim,
+            cfg.head_dim,
+            cfg.eps,
+        );
+        let (freq, theta) = match kind {
+            Mixer::Full => (
+                self.rope_full
+                    .as_ref()
+                    .ok_or("missing rope_freqs.weight")?
+                    .clone(),
+                cfg.rope_base,
+            ),
+            Mixer::Window => (
+                self.rope_swa
+                    .as_ref()
+                    .ok_or("missing sliding-window rope divisors")?
+                    .clone(),
+                cfg.rope_base_swa,
+            ),
+            Mixer::Conv => return Err("conv layer routed to attention".into()),
+        };
+        Ops::rope_norm(
+            c,
+            &self.qn,
+            &freq,
+            cfg.n_heads,
+            cfg.head_dim,
+            cfg.rope_dim,
+            pos,
+            theta,
+        );
+        Ops::rope_norm(
+            c,
+            &self.kn,
+            &freq,
+            cfg.n_kv,
+            cfg.head_dim,
+            cfg.rope_dim,
+            pos,
+            theta,
+        );
+        let (kcache, vcache) = self
+            .kv
+            .get(&il)
+            .ok_or_else(|| format!("missing kv cache for layer {il}"))?
+            .clone();
+        Ops::kv_store(
+            c,
+            &self.kn,
+            &self.v,
+            &kcache,
+            &vcache,
+            pos,
+            cfg.n_kv,
+            cfg.head_dim,
+            self.ctx,
+        );
+        self.kv_ops += 1;
+        let n = pos + 1;
+        let t0 = if kind == Mixer::Window {
+            n.saturating_sub(cfg.window)
+        } else {
+            0
+        };
+        let scale = 1.0f32 / (cfg.head_dim as f32).sqrt();
+        Ops::attn_scores(
+            c,
+            &self.qn,
+            &kcache,
+            &self.scores,
+            cfg.n_heads,
+            cfg.n_kv,
+            cfg.head_dim,
+            n,
+            self.ctx,
+            scale,
+            t0,
+        );
+        Ops::attn_softmax(c, &self.scores, cfg.n_heads, n, self.ctx, t0);
+        Ops::attn_output(
+            c,
+            &self.scores,
+            &vcache,
+            &self.attn,
+            cfg.n_heads,
+            cfg.n_kv,
+            cfg.head_dim,
+            n,
+            self.ctx,
+            t0,
+        );
+        self.linear(
+            &format!("blk.{il}.attn_gate.weight"),
+            &self.norm,
+            &self.gate_logits,
+        )?;
+        Ops::head_sigmoid(
+            c,
+            &self.attn,
+            &self.gate_logits,
+            &self.gated,
+            cfg.n_heads,
+            cfg.head_dim,
+        );
+        self.linear(
+            &format!("blk.{il}.attn_output.weight"),
+            &self.gated,
+            &self.proj,
+        )
+    }
+
+    fn read_tok(&self) -> u32 {
+        let bytes: Vec<u8> = self
+            .client
+            .read_one(self.tok_out.clone())
+            .map(|b| b.to_vec())
+            .unwrap_or_default();
+        if bytes.len() >= 4 {
+            u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+        } else {
+            0
+        }
+    }
+
+    fn generate(
+        &mut self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        quiet: bool,
+    ) -> Result<GenReport, String> {
+        if prompt_ids.is_empty() {
+            return Err("empty prompt".into());
+        }
+        if max_tokens == 0 {
+            return Err("max_tokens must be at least 1".into());
+        }
+        if prompt_ids.len() + max_tokens > self.ctx {
+            return Err(format!(
+                "prompt {} + max_tokens {max_tokens} exceeds context {}",
+                prompt_ids.len(),
+                self.ctx
+            ));
+        }
+        self.reset_state();
+        self.tokens = prompt_ids.to_vec();
+        let prompt_len = prompt_ids.len();
+        let prefill_start = Instant::now();
+        for pos in 0..prompt_len {
+            self.forward(pos)?;
+            if !quiet && (pos + 1) % 32 == 0 {
+                println!("prefill {}/{prompt_len}", pos + 1);
+            }
+        }
+        let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+        if !quiet {
+            println!(
+                "prefill tokens={prompt_len} ms={prefill_ms:.2} tok_s={:.2}",
+                prompt_len as f64 / (prefill_ms / 1000.0)
+            );
+        }
+        let mut vram_peak_mb = crate::arch::qwen35::vram_used_mb();
+        let mut generated = Vec::with_capacity(max_tokens);
+        let mut last = self.read_tok();
+        generated.push(last);
+        let mut stop = StopReason::MaxTokens;
+        if last == self.eos_id {
+            stop = StopReason::Eos;
+        }
+        let mut decode_total_ms = 0.0f64;
+        let mut steps_timed = 0usize;
+        for step in 0..max_tokens.saturating_sub(1) {
+            if stop == StopReason::Eos {
+                break;
+            }
+            let t0 = Instant::now();
+            self.tokens.push(last);
+            self.forward(self.tokens.len() - 1)?;
+            last = self.read_tok();
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            decode_total_ms += ms;
+            steps_timed += 1;
+            vram_peak_mb = vram_peak_mb.max(crate::arch::qwen35::vram_used_mb());
+            if !quiet {
+                println!(
+                    "step {} token={last} decode_ms={ms:.2} tok_s={:.2}",
+                    step + 1,
+                    1000.0 / ms
+                );
+            }
+            generated.push(last);
+            if last == self.eos_id {
+                stop = StopReason::Eos;
+                break;
+            }
+        }
+        let decode_ms_per_tok = if steps_timed > 0 {
+            decode_total_ms / steps_timed as f64
+        } else {
+            0.0
+        };
+        let decode_tok_s = if decode_ms_per_tok > 0.0 {
+            1000.0 / decode_ms_per_tok
+        } else {
+            0.0
+        };
+        let prefill_tok_s = if prefill_ms > 0.0 {
+            prompt_len as f64 / (prefill_ms / 1000.0)
+        } else {
+            0.0
+        };
+        Ok(GenReport {
+            prompt_tokens: prompt_len,
+            gen_tokens: generated.len(),
+            generated,
+            prefill_ms,
+            prefill_tok_s,
+            decode_ms_per_tok,
+            decode_tok_s,
+            kv_ops: self.kv_ops,
+            sampler_calls: 0,
+            vram_peak_mb,
+            stop_reason: stop,
+        })
+    }
+}
+
+fn check_f32_shape(
+    cfg: &LfmConfig,
+    name: &str,
+    in_dim: usize,
+    out_dim: usize,
+) -> Result<(), String> {
+    let expect = if name == "rope_freqs.weight" {
+        (cfg.rope_dim / 2, 1)
+    } else if name.ends_with("shortconv.conv.weight") {
+        (cfg.l_cache, cfg.hidden)
+    } else if name.ends_with("attn_q_norm.weight") || name.ends_with("attn_k_norm.weight") {
+        (cfg.head_dim, 1)
+    } else {
+        (cfg.hidden, 1)
+    };
+    if (in_dim, out_dim) != expect {
+        return Err(format!(
+            "{name} is {out_dim}x{in_dim}, expected {}x{}",
+            expect.1, expect.0
+        ));
+    }
+    Ok(())
+}
+
+fn require_tensors(
+    cfg: &LfmConfig,
+    weights: &std::collections::HashMap<String, Weight>,
+    f32w: &std::collections::HashMap<String, Handle>,
+    sandwich: bool,
+) -> Result<(), String> {
+    let need_f32 = |name: &str| {
+        if f32w.contains_key(name) {
+            Ok(())
+        } else {
+            Err(format!("missing tensor {name}"))
+        }
+    };
+    let need_w = |name: &str, out_dim: usize, in_dim: usize| -> Result<(), String> {
+        let w = weights
+            .get(name)
+            .ok_or_else(|| format!("missing tensor {name}"))?;
+        if w.out_dim != out_dim || w.in_dim != in_dim {
+            return Err(format!(
+                "{name} is {}x{}, expected {out_dim}x{in_dim}",
+                w.out_dim, w.in_dim
+            ));
+        }
+        Ok(())
+    };
+    need_f32("output_norm.weight")?;
+    let q_out = cfg.n_heads * cfg.head_dim;
+    let kv_out = cfg.n_kv * cfg.head_dim;
+    for (il, kind) in cfg.layers.iter().enumerate() {
+        need_f32(&format!("blk.{il}.attn_norm.weight"))?;
+        need_f32(&format!("blk.{il}.ffn_norm.weight"))?;
+        if sandwich {
+            need_f32(&format!("blk.{il}.post_attention_norm.weight"))?;
+            need_f32(&format!("blk.{il}.post_ffw_norm.weight"))?;
+        }
+        need_w(&format!("blk.{il}.ffn_gate.weight"), cfg.ffn, cfg.hidden)?;
+        need_w(&format!("blk.{il}.ffn_up.weight"), cfg.ffn, cfg.hidden)?;
+        need_w(&format!("blk.{il}.ffn_down.weight"), cfg.hidden, cfg.ffn)?;
+        match kind {
+            Mixer::Conv => {
+                need_f32(&format!("blk.{il}.shortconv.conv.weight"))?;
+                need_w(
+                    &format!("blk.{il}.shortconv.in_proj.weight"),
+                    3 * cfg.hidden,
+                    cfg.hidden,
+                )?;
+                need_w(
+                    &format!("blk.{il}.shortconv.out_proj.weight"),
+                    cfg.hidden,
+                    cfg.hidden,
+                )?;
+            }
+            Mixer::Full | Mixer::Window => {
+                need_w(&format!("blk.{il}.attn_q.weight"), q_out, cfg.hidden)?;
+                need_w(&format!("blk.{il}.attn_k.weight"), kv_out, cfg.hidden)?;
+                need_w(&format!("blk.{il}.attn_v.weight"), kv_out, cfg.hidden)?;
+                need_w(&format!("blk.{il}.attn_output.weight"), cfg.hidden, q_out)?;
+                need_w(
+                    &format!("blk.{il}.attn_gate.weight"),
+                    cfg.n_heads,
+                    cfg.hidden,
+                )?;
+                need_f32(&format!("blk.{il}.attn_q_norm.weight"))?;
+                need_f32(&format!("blk.{il}.attn_k_norm.weight"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn as_u64(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| {
+        v.as_f64()
+            .filter(|f| *f >= 0.0 && f.fract() == 0.0)
+            .map(|f| f as u64)
+    })
+}
+
+fn as_f32(v: &Value) -> Option<f32> {
+    v.as_f64()
+        .map(|f| f as f32)
+        .or_else(|| v.as_u64().map(|n| n as f32))
+}
+
+fn meta_u64(meta: &BTreeMap<String, Value>, key: &str) -> Result<u64, String> {
+    meta.get(key)
+        .and_then(as_u64)
+        .ok_or_else(|| format!("GGUF is missing {key}"))
+}
+
+fn meta_f32(meta: &BTreeMap<String, Value>, key: &str) -> Result<f32, String> {
+    meta.get(key)
+        .and_then(as_f32)
+        .ok_or_else(|| format!("GGUF is missing {key}"))
+}
+
+fn meta_bool(v: &Value) -> Option<bool> {
+    v.as_bool().or_else(|| as_u64(v).map(|n| n != 0))
+}
+
+fn parse_lfm3(meta: &BTreeMap<String, Value>) -> Result<LfmConfig, String> {
+    let family = metadata_str(meta, "general.architecture").unwrap_or("");
+    if family != "lfm3" {
+        return Err(format!(
+            "unsupported model architecture '{family}', expected lfm3"
+        ));
+    }
+    let k = |name: &str| format!("lfm3.{name}");
+    if let Some(v) = meta.get(&k("attention.causal")) {
+        if meta_bool(v) == Some(false) {
+            return Err(
+                "non-causal lfm3 attention is not implemented; the GGUF must be causal".into(),
+            );
+        }
+    }
+    let n_layer = meta_u64(meta, &k("block_count"))? as usize;
+    let hidden = meta_u64(meta, &k("embedding_length"))? as usize;
+    let ffn = meta_u64(meta, &k("feed_forward_length"))? as usize;
+    let n_heads = meta_u64(meta, &k("attention.head_count"))? as usize;
+    if n_layer == 0 || hidden == 0 || ffn == 0 || n_heads == 0 {
+        return Err("lfm3 metadata has a zero dimension".into());
+    }
+    if hidden % n_heads != 0 {
+        return Err(format!(
+            "embedding_length {hidden} is not divisible by head_count {n_heads}"
+        ));
+    }
+    let head_dim = match meta.get(&k("attention.key_length")).and_then(as_u64) {
+        Some(v) => v as usize,
+        None => hidden / n_heads,
+    };
+    if let Some(v) = meta.get(&k("attention.value_length")).and_then(as_u64) {
+        if v as usize != head_dim {
+            return Err(format!(
+                "value_length {v} != key_length {head_dim}; only equal head widths are supported"
+            ));
+        }
+    }
+    let rope_dim = match meta.get(&k("rope.dimension_count")).and_then(as_u64) {
+        Some(v) => v as usize,
+        None => head_dim,
+    };
+    if rope_dim == 0 || rope_dim % 2 != 0 || rope_dim > head_dim {
+        return Err(format!(
+            "rope.dimension_count {rope_dim} must be even and no wider than the head ({head_dim})"
+        ));
+    }
+    let kv = meta_u64_list(meta, &k("attention.head_count_kv"), n_layer)?;
+    let swa = meta_bool_list(meta, &k("attention.sliding_window_pattern"), n_layer)?;
+    let mut n_kv = 0usize;
+    let mut layers = Vec::with_capacity(n_layer);
+    for i in 0..n_layer {
+        if kv[i] == 0 {
+            layers.push(Mixer::Conv);
+            continue;
+        }
+        if n_kv == 0 {
+            n_kv = kv[i] as usize;
+        } else if kv[i] as usize != n_kv {
+            return Err(format!(
+                "layer {i} has {} kv heads, layer 0's attention group has {n_kv}",
+                kv[i]
+            ));
+        }
+        layers.push(if swa[i] { Mixer::Window } else { Mixer::Full });
+    }
+    if n_kv != 0 && (n_heads % n_kv != 0) {
+        return Err(format!(
+            "head_count {n_heads} is not divisible by head_count_kv {n_kv}"
+        ));
+    }
+    let l_cache = meta_u64(meta, &k("shortconv.l_cache"))? as usize;
+    if l_cache < 2 {
+        return Err(format!(
+            "shortconv.l_cache {l_cache} needs a previous token to shift"
+        ));
+    }
+    let window = meta_u64(meta, &k("attention.sliding_window"))? as usize;
+    if window == 0 {
+        return Err("attention.sliding_window must be at least 1".into());
+    }
+    Ok(LfmConfig {
+        n_layer,
+        hidden,
+        ffn,
+        n_heads,
+        n_kv,
+        head_dim,
+        rope_dim,
+        rope_base: meta_f32(meta, &k("rope.freq_base"))?,
+        rope_base_swa: meta_f32(meta, &k("rope.freq_base_swa"))?,
+        eps: meta_f32(meta, &k("attention.layer_norm_rms_epsilon"))?,
+        window,
+        l_cache,
+        layers,
+    })
+}
+
+fn meta_u64_list(meta: &BTreeMap<String, Value>, key: &str, n: usize) -> Result<Vec<u64>, String> {
+    let v = meta
+        .get(key)
+        .ok_or_else(|| format!("GGUF is missing {key}"))?;
+    if let Some(one) = as_u64(v) {
+        return Ok(vec![one; n]);
+    }
+    let arr = v
+        .as_array()
+        .ok_or_else(|| format!("{key} is not an array"))?;
+    if arr.len() != n {
+        return Err(format!("{key} has {} entries, expected {n}", arr.len()));
+    }
+    arr.iter()
+        .map(|v| as_u64(v).ok_or_else(|| format!("{key} has a non-integer entry")))
+        .collect()
+}
+
+fn meta_bool_list(
+    meta: &BTreeMap<String, Value>,
+    key: &str,
+    n: usize,
+) -> Result<Vec<bool>, String> {
+    let v = meta
+        .get(key)
+        .ok_or_else(|| format!("GGUF is missing {key}"))?;
+    let arr = v
+        .as_array()
+        .ok_or_else(|| format!("{key} is not an array"))?;
+    if arr.len() != n {
+        return Err(format!("{key} has {} entries, expected {n}", arr.len()));
+    }
+    arr.iter()
+        .map(|v| meta_bool(v).ok_or_else(|| format!("{key} has a non-bool entry")))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn meta_1_7b() -> BTreeMap<String, Value> {
+        // The published 1.7B pattern: two convolutions, one full layer, then
+        // five (conv, window, conv, full) groups, then a trailing convolution.
+        let kinds = [
+            "conv", "conv", "full", "conv", "swa", "conv", "full", "conv", "swa", "conv", "full",
+            "conv", "swa", "conv", "full", "conv", "swa", "conv", "full", "conv", "swa", "conv",
+            "full", "conv",
+        ];
+        let kv: Vec<u32> = kinds
+            .iter()
+            .map(|k| if *k == "conv" { 0 } else { 4 })
+            .collect();
+        let swa: Vec<bool> = kinds.iter().map(|k| *k == "swa").collect();
+        let mut m = BTreeMap::new();
+        m.insert("general.architecture".into(), json!("lfm3"));
+        m.insert("lfm3.block_count".into(), json!(24));
+        m.insert("lfm3.embedding_length".into(), json!(2048));
+        m.insert("lfm3.feed_forward_length".into(), json!(7680));
+        m.insert("lfm3.attention.head_count".into(), json!(16));
+        m.insert("lfm3.attention.head_count_kv".into(), json!(kv));
+        m.insert("lfm3.attention.key_length".into(), json!(128));
+        m.insert("lfm3.attention.value_length".into(), json!(128));
+        m.insert("lfm3.rope.dimension_count".into(), json!(128));
+        m.insert("lfm3.rope.freq_base".into(), json!(1.0e6));
+        m.insert("lfm3.rope.freq_base_swa".into(), json!(1.0e4));
+        m.insert(
+            "lfm3.attention.layer_norm_rms_epsilon".into(),
+            json!(1.0e-5),
+        );
+        m.insert("lfm3.attention.sliding_window".into(), json!(256));
+        m.insert("lfm3.attention.sliding_window_pattern".into(), json!(swa));
+        m.insert("lfm3.shortconv.l_cache".into(), json!(7));
+        m
+    }
+
+    #[test]
+    fn lfm3_1_7b_metadata_splits_conv_full_and_window() {
+        let cfg = parse_lfm3(&meta_1_7b()).expect("parse");
+        assert_eq!(cfg.n_layer, 24);
+        assert_eq!(cfg.hidden, 2048);
+        assert_eq!(cfg.ffn, 7680);
+        assert_eq!(cfg.n_heads, 16);
+        assert_eq!(cfg.n_kv, 4);
+        assert_eq!(cfg.head_dim, 128);
+        assert_eq!(cfg.l_cache, 7);
+        assert_eq!(cfg.window, 256);
+        assert_eq!(cfg.layers.iter().filter(|m| **m == Mixer::Conv).count(), 13);
+        assert_eq!(cfg.layers.iter().filter(|m| **m == Mixer::Full).count(), 6);
+        assert_eq!(
+            cfg.layers.iter().filter(|m| **m == Mixer::Window).count(),
+            5
+        );
+        assert_eq!(cfg.layers[0], Mixer::Conv);
+        assert_eq!(cfg.layers[2], Mixer::Full);
+        assert_eq!(cfg.layers[4], Mixer::Window);
+        assert_eq!(cfg.layers[23], Mixer::Conv);
+    }
+
+    #[test]
+    fn non_causal_lfm3_is_refused() {
+        let mut meta = meta_1_7b();
+        meta.insert("lfm3.attention.causal".into(), json!(false));
+        let err = parse_lfm3(&meta).unwrap_err();
+        assert!(err.contains("causal"), "{err}");
+    }
+
+    #[test]
+    fn lfm2_is_not_this_arch() {
+        let mut meta = meta_1_7b();
+        meta.insert("general.architecture".into(), json!("lfm2"));
+        let err = parse_lfm3(&meta).unwrap_err();
+        assert!(err.contains("lfm3"), "{err}");
+    }
+}

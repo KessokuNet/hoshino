@@ -5,9 +5,11 @@
 //! about it.
 
 pub mod gemma4;
+pub mod lfm3;
 pub mod qwen35;
 
 pub use gemma4::Gemma4Arch;
+pub use lfm3::Lfm3Arch;
 pub use qwen35::Qwen35Arch;
 
 /// Why a generation stopped.
