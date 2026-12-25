@@ -87,10 +87,10 @@ fn main() {
             for t in 0..queries {
                 let n = seq - queries + t + 1;
                 Ops::attn_scores(
-                    &c, &one_q, &k, &scores, N_HEADS, N_KV, HEAD_DIM, n, CTX, scale,
+                    &c, &one_q, &k, &scores, N_HEADS, N_KV, HEAD_DIM, n, CTX, scale, 0,
                 );
-                Ops::attn_softmax(&c, &scores, N_HEADS, n, CTX);
-                Ops::attn_output(&c, &scores, &v, &hand, N_HEADS, N_KV, HEAD_DIM, n, CTX);
+                Ops::attn_softmax(&c, &scores, N_HEADS, n, CTX, 0);
+                Ops::attn_output(&c, &scores, &v, &hand, N_HEADS, N_KV, HEAD_DIM, n, CTX, 0);
             }
         });
         let wins = cubek < handrolled;
@@ -146,9 +146,11 @@ fn parity(
     for t in [0, queries - 1] {
         let n = seq - queries + t + 1;
         Ops::copy_f32(c, q, t * ROW, one_q, 0, ROW);
-        Ops::attn_scores(c, one_q, k, scores, N_HEADS, N_KV, HEAD_DIM, n, CTX, scale);
-        Ops::attn_softmax(c, scores, N_HEADS, n, CTX);
-        Ops::attn_output(c, scores, v, hand, N_HEADS, N_KV, HEAD_DIM, n, CTX);
+        Ops::attn_scores(
+            c, one_q, k, scores, N_HEADS, N_KV, HEAD_DIM, n, CTX, scale, 0,
+        );
+        Ops::attn_softmax(c, scores, N_HEADS, n, CTX, 0);
+        Ops::attn_output(c, scores, v, hand, N_HEADS, N_KV, HEAD_DIM, n, CTX, 0);
         let hand_v = read_f32(c, hand, ROW);
         for (g, e) in cubed[t * ROW..(t + 1) * ROW].iter().zip(&hand_v) {
             max_abs = max_abs.max((g - e).abs());

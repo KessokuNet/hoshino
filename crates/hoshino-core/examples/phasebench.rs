@@ -170,15 +170,15 @@ fn main() {
     // a q=1 launch was slower than these three kernels at every length tried.
     let ascore = bench!(attn_ms, 100, FULL_LAYERS, {
         Ops::attn_scores(
-            &c, &qnorm, &kcache, &scores, N_HEADS, N_KV, HEAD_DIM, 64, ctx, 0.0625,
+            &c, &qnorm, &kcache, &scores, N_HEADS, N_KV, HEAD_DIM, 64, ctx, 0.0625, 0,
         );
     });
     let asoft = bench!(attn_ms, 100, FULL_LAYERS, {
-        Ops::attn_softmax(&c, &scores, N_HEADS, 64, ctx);
+        Ops::attn_softmax(&c, &scores, N_HEADS, 64, ctx, 0);
     });
     let aout = bench!(attn_ms, 100, FULL_LAYERS, {
         Ops::attn_output(
-            &c, &scores, &vcache, &attn_raw, N_HEADS, N_KV, HEAD_DIM, 64, ctx,
+            &c, &scores, &vcache, &attn_raw, N_HEADS, N_KV, HEAD_DIM, 64, ctx, 0,
         );
     });
     let agate = bench!(attn_ms, 100, FULL_LAYERS, {

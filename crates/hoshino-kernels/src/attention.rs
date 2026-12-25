@@ -305,11 +305,11 @@ mod tests {
             let cubed = client.empty(n_heads * head_dim * 4);
 
             Ops::attn_scores(
-                &client, &qh, &kh, &scores, n_heads, n_kv, head_dim, seq_len, ctx, scale,
+                &client, &qh, &kh, &scores, n_heads, n_kv, head_dim, seq_len, ctx, scale, 0,
             );
-            Ops::attn_softmax(&client, &scores, n_heads, seq_len, ctx);
+            Ops::attn_softmax(&client, &scores, n_heads, seq_len, ctx, 0);
             Ops::attn_output(
-                &client, &scores, &vh, &hand, n_heads, n_kv, head_dim, seq_len, ctx,
+                &client, &scores, &vh, &hand, n_heads, n_kv, head_dim, seq_len, ctx, 0,
             );
             let mut scratch = DecodeScratch::new();
             decode_attention(
@@ -408,11 +408,11 @@ mod tests {
                 );
                 let qh_t = upload(&client, &q[t * row..(t + 1) * row]);
                 Ops::attn_scores(
-                    &client, &qh_t, &kh, &scores, n_heads, n_kv, head_dim, attended, ctx, scale,
+                    &client, &qh_t, &kh, &scores, n_heads, n_kv, head_dim, attended, ctx, scale, 0,
                 );
-                Ops::attn_softmax(&client, &scores, n_heads, attended, ctx);
+                Ops::attn_softmax(&client, &scores, n_heads, attended, ctx, 0);
                 Ops::attn_output(
-                    &client, &scores, &vh, &hand, n_heads, n_kv, head_dim, attended, ctx,
+                    &client, &scores, &vh, &hand, n_heads, n_kv, head_dim, attended, ctx, 0,
                 );
                 assert_close(&download(&client, &hand, row), &expect);
                 assert_close(&got[t * row..(t + 1) * row], &expect);

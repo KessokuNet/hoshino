@@ -510,11 +510,12 @@ impl Inference {
         Ok(())
     }
 
-    /// One quantized projection for `count` token-major activations.
+    /// One projection for `count` token-major activations.
     ///
-    /// Packed formats go through the tiled matmul (the weight chunk is unpacked
-    /// once and reused across the tile). F32 falls back to a GEMV per token.
-    /// The dequantized matrix is never stored.
+    /// Q4_K, Q5_K and Q6_K shapes the shared-tile kernel covers multiply the
+    /// f32 activations directly. Ragged shapes quantize to Q8 and use the
+    /// token-tile matmul. F32 is a GEMV per token. The dequantized matrix is
+    /// never stored.
     fn project(
         &self,
         name: &str,
@@ -530,11 +531,17 @@ impl Inference {
         };
         let c = &self.client;
         match fmt {
+            QuantFormat::Q4_K | QuantFormat::Q5_K | QuantFormat::Q6_K
+                if Ops::prefill_gemm_covers(out_dim, in_dim, count) =>
+            {
+                Ops::kq_fma(c, fmt, &handle, act, out, out_dim, in_dim, count);
+            }
             QuantFormat::Q4_K
             | QuantFormat::Q5_K
             | QuantFormat::Q6_K
             | QuantFormat::Q8_0
             | QuantFormat::Q4_0 => {
+                Ops::quantize_q8(c, act, q, qs, count * in_dim);
                 Ops::matmul(c, fmt, &handle, q, qs, out, out_dim, in_dim, count);
             }
             QuantFormat::F32 => {
@@ -599,7 +606,6 @@ impl Inference {
                 .handle
                 .clone();
             Ops::rms_norm_heads(&c, &bh, &attn_norm, &bn, count, HIDDEN, HIDDEN, EPS);
-            Ops::quantize_q8(&c, &bn, &bq, &bqs, count * HIDDEN);
             if recurrent {
                 self.prefill_delta(il, start, count)?;
             } else {
@@ -612,7 +618,6 @@ impl Inference {
                 .handle
                 .clone();
             Ops::rms_norm_heads(&c, &bh, &post, &bn, count, HIDDEN, HIDDEN, EPS);
-            Ops::quantize_q8(&c, &bn, &bq, &bqs, count * HIDDEN);
             let bo = self.bo.clone();
             let bo2 = self.bo2.clone();
             let bmid = self.bmid.clone();
@@ -633,7 +638,6 @@ impl Inference {
                 count,
             )?;
             Ops::swiglu(&c, &bo, &bo2, &bmid, count * FFN);
-            Ops::quantize_q8(&c, &bmid, &bq, &bqs, count * FFN);
             self.project(
                 &format!("blk.{il}.ffn_down.weight"),
                 &bmid,
@@ -716,70 +720,27 @@ impl Inference {
             .cloned()
             .ok_or_else(|| format!("missing state for layer {il}"))?;
         let qscale = 1.0f32 / (GDN_DIM as f32).sqrt();
-        for t in 0..count {
-            let pos = start + t;
-            Ops::copy_f32(&c, &bqkv, t * CONV_CHANNELS, &self.qkv, 0, CONV_CHANNELS);
-            Ops::copy_f32(&c, &bz, t * VALUE_DIM, &self.z, 0, VALUE_DIM);
-            Ops::copy_f32(&c, &bbeta, t * N_V_HEADS, &self.beta_in, 0, N_V_HEADS);
-            Ops::copy_f32(&c, &balpha, t * N_V_HEADS, &self.alpha_in, 0, N_V_HEADS);
-            Ops::conv1d_silu(
-                &c,
-                &self.qkv,
-                &ring,
-                &wconv,
-                &self.conv_q,
-                &self.conv_k,
-                &self.conv_v,
-                pos,
-                CONV_CHANNELS,
-                KEY_DIM,
-            );
-            Ops::l2norm_heads(
-                &c,
-                &self.conv_q,
-                &self.gdn_q,
-                N_K_HEADS,
-                GDN_DIM,
-                EPS,
-                qscale,
-            );
-            Ops::l2norm_heads(&c, &self.conv_k, &self.gdn_k, N_K_HEADS, GDN_DIM, EPS, 1.0);
-            Ops::gdn_gates(
-                &c,
-                &self.beta_in,
-                &self.alpha_in,
-                &dt,
-                &a,
-                &self.decay,
-                &self.beta,
-                N_V_HEADS,
-            );
-            Ops::gdn_step(
-                &c,
-                &self.gdn_q,
-                &self.gdn_k,
-                &self.conv_v,
-                &st,
-                &self.gdn_y,
-                &self.decay,
-                &self.beta,
-                N_V_HEADS,
-                GDN_DIM,
-            );
-            Ops::gdn_norm(
-                &c,
-                &self.gdn_y,
-                &self.gdn_inv,
-                &norm_w,
-                &self.z,
-                &self.gdn_norm,
-                N_V_HEADS,
-                GDN_DIM,
-                EPS,
-            );
-            Ops::copy_f32(&c, &self.gdn_norm, 0, &bmid, t * VALUE_DIM, VALUE_DIM);
-        }
-        Ops::quantize_q8(&c, &bmid, &bq, &bqs, count * VALUE_DIM);
+        Ops::gdn_chunk(
+            &c,
+            &bqkv,
+            &bz,
+            &bbeta,
+            &balpha,
+            &ring,
+            &wconv,
+            &dt,
+            &a,
+            &st,
+            &norm_w,
+            &bmid,
+            start,
+            count,
+            CONV_CHANNELS,
+            KEY_DIM,
+            N_V_HEADS,
+            EPS,
+            qscale,
+        );
         self.project(
             &format!("blk.{il}.ssm_out.weight"),
             &bmid,
@@ -914,7 +875,6 @@ impl Inference {
             );
             Ops::copy_f32(&c, &self.attn_gated, 0, &bz, t * attn_dim, attn_dim);
         }
-        Ops::quantize_q8(&c, &bz, &bq, &bqs, count * attn_dim);
         self.project(
             &format!("blk.{il}.attn_output.weight"),
             &bz,
@@ -988,8 +948,9 @@ impl Inference {
             n,
             self.ctx,
             scale,
+            0,
         );
-        Ops::attn_softmax(c, &self.scores, N_HEADS, n, self.ctx);
+        Ops::attn_softmax(c, &self.scores, N_HEADS, n, self.ctx, 0);
         Ops::attn_output(
             c,
             &self.scores,
@@ -1000,6 +961,7 @@ impl Inference {
             HEAD_DIM,
             n,
             self.ctx,
+            0,
         );
         Ops::attn_gate(
             c,

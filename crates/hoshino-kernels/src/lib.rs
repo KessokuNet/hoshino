@@ -1,4 +1,7 @@
 pub mod attention;
+mod gdn;
+mod kq_fma;
+mod lfm3;
 pub mod ops;
 pub mod quant;
 pub use ops::Ops;

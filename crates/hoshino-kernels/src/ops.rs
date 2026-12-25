@@ -865,24 +865,29 @@ pub fn attn_scores(
     seq_len: usize,
     ctx: usize,
     scale: f32,
+    t0: usize,
 ) {
     let idx = CUBE_POS_X as usize;
     let lane = UNIT_POS_X as usize;
     if idx < n_heads * seq_len {
         let h = idx / seq_len;
         let t = idx % seq_len;
-        let kh = h / (n_heads / n_kv);
-        let qbase = h * head_dim;
-        let kbase = t * n_kv * head_dim + kh * head_dim;
-        let mut acc = 0.0f32;
-        let mut d = lane;
-        while d < head_dim {
-            acc += q[qbase + d] * kcache[kbase + d];
-            d += 64usize;
-        }
-        let s = plane_sum(acc);
-        if lane == 0usize {
-            scores[h * ctx + t] = s * scale;
+        // Positions before `t0` are outside a sliding window. The whole cube
+        // shares `t`, so skipping the dot does not diverge the wavefront.
+        if t >= t0 {
+            let kh = h / (n_heads / n_kv);
+            let qbase = h * head_dim;
+            let kbase = t * n_kv * head_dim + kh * head_dim;
+            let mut acc = 0.0f32;
+            let mut d = lane;
+            while d < head_dim {
+                acc += q[qbase + d] * kcache[kbase + d];
+                d += 64usize;
+            }
+            let s = plane_sum(acc);
+            if lane == 0usize {
+                scores[h * ctx + t] = s * scale;
+            }
         }
     }
 }
@@ -890,25 +895,25 @@ pub fn attn_scores(
 /// Softmax over the first `seq_len` scores of each head (one thread per
 /// head; the vector is small enough that this is not a hot spot).
 #[cube(launch)]
-pub fn attn_softmax(scores: &mut [f32], n_heads: usize, seq_len: usize, ctx: usize) {
+pub fn attn_softmax(scores: &mut [f32], n_heads: usize, seq_len: usize, ctx: usize, t0: usize) {
     let h = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
     if h < n_heads {
         let base = h * ctx;
-        let mut mx = scores[base];
-        for t in 1..seq_len {
+        let mut mx = scores[base + t0];
+        for t in (t0 + 1usize)..seq_len {
             let v = scores[base + t];
             if v > mx {
                 mx = v;
             }
         }
         let mut sum = 0.0f32;
-        for t in 0..seq_len {
+        for t in t0..seq_len {
             let e = (scores[base + t] - mx).exp();
             scores[base + t] = e;
             sum += e;
         }
         let inv = 1.0f32 / sum;
-        for t in 0..seq_len {
+        for t in t0..seq_len {
             scores[base + t] = scores[base + t] * inv;
         }
     }
@@ -924,6 +929,7 @@ pub fn attn_output(
     head_dim: usize,
     seq_len: usize,
     ctx: usize,
+    t0: usize,
 ) {
     let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
     let total = n_heads * head_dim;
@@ -932,7 +938,7 @@ pub fn attn_output(
         let d = i % head_dim;
         let kh = h / (n_heads / n_kv);
         let mut acc = 0.0f32;
-        for t in 0..seq_len {
+        for t in t0..seq_len {
             acc += scores[h * ctx + t] * vcache[t * n_kv * head_dim + kh * head_dim + d];
         }
         out[i] = acc;
@@ -1086,6 +1092,183 @@ pub fn gdn_norm_apply(
     }
 }
 
+/// Token-serial Gated DeltaNet for one chunk. Prefill uses the chunked solve
+/// in `gdn`; this kernel remains as the reference that solve is checked
+/// against. One workgroup owns one value head and walks the chunk; the conv
+/// ring for that head lives in shared memory and is written back at the end.
+/// Two value heads share a key head, so only the lower one writes the Q and K
+/// ring slots.
+#[cube(launch)]
+fn gdn_chunk(
+    qkv: &[f32],
+    z: &[f32],
+    beta_in: &[f32],
+    alpha_in: &[f32],
+    ring: &mut [f32],
+    wconv: &[f32],
+    dt_bias: &[f32],
+    a: &[f32],
+    state: &mut [f32],
+    norm_w: &[f32],
+    out: &mut [f32],
+    start: usize,
+    count: usize,
+    channels: usize,
+    key_dim: usize,
+    n_v_heads: usize,
+    eps: f32,
+    qscale: f32,
+) {
+    let hv = CUBE_POS_X as usize;
+    let d = UNIT_POS_X as usize;
+    let dim = 128usize;
+    let qh = hv % 16usize;
+    let mut rq = Shared::<[f32]>::new_slice(512usize);
+    let mut rk = Shared::<[f32]>::new_slice(512usize);
+    let mut rv = Shared::<[f32]>::new_slice(512usize);
+    let mut qv = Shared::<[f32]>::new_slice(128usize);
+    let mut kv = Shared::<[f32]>::new_slice(128usize);
+    let mut vv = Shared::<[f32]>::new_slice(128usize);
+    let mut yv = Shared::<[f32]>::new_slice(128usize);
+    let mut sc = Shared::<[f32]>::new_slice(8usize);
+
+    if hv < n_v_heads && d < dim {
+        for slot in 0..4usize {
+            let base = slot * channels;
+            rq[slot * dim + d] = ring[base + qh * dim + d];
+            rk[slot * dim + d] = ring[base + key_dim + qh * dim + d];
+            rv[slot * dim + d] = ring[base + key_dim * 2usize + hv * dim + d];
+        }
+        sync_cube();
+
+        for t in 0..count {
+            let pos = start + t;
+            let src = t * channels;
+            let cq = qkv[src + qh * dim + d];
+            let ck = qkv[src + key_dim + qh * dim + d];
+            let cv = qkv[src + key_dim * 2usize + hv * dim + d];
+            let qc = qh * dim + d;
+            let kc = key_dim + qh * dim + d;
+            let vc = key_dim * 2usize + hv * dim + d;
+
+            let mut sq = 0.0f32;
+            let mut sk = 0.0f32;
+            let mut sv = 0.0f32;
+            for k in 0..4usize {
+                let wq = wconv[qc * 4usize + k];
+                let wk = wconv[kc * 4usize + k];
+                let wv = wconv[vc * 4usize + k];
+                if k == 3usize {
+                    sq += wq * cq;
+                    sk += wk * ck;
+                    sv += wv * cv;
+                } else if pos >= 3usize - k {
+                    let slot = (pos - (3usize - k)) & 3usize;
+                    sq += wq * rq[slot * dim + d];
+                    sk += wk * rk[slot * dim + d];
+                    sv += wv * rv[slot * dim + d];
+                }
+            }
+            let slot_now = pos & 3usize;
+            rq[slot_now * dim + d] = cq;
+            rk[slot_now * dim + d] = ck;
+            rv[slot_now * dim + d] = cv;
+            qv[d] = sq / (1.0f32 + (-sq).exp());
+            kv[d] = sk / (1.0f32 + (-sk).exp());
+            vv[d] = sv / (1.0f32 + (-sv).exp());
+            sync_cube();
+
+            if d == 0usize {
+                let mut sumq = 0.0f32;
+                let mut sumk = 0.0f32;
+                for i in 0..dim {
+                    let qq = qv[i];
+                    let kk = kv[i];
+                    sumq += qq * qq;
+                    sumk += kk * kk;
+                }
+                sc[0] = qscale / f32::sqrt(sumq + eps);
+                sc[1] = 1.0f32 / f32::sqrt(sumk + eps);
+                let b = beta_in[t * n_v_heads + hv];
+                sc[3] = 1.0f32 / (1.0f32 + (-b).exp());
+                let x = alpha_in[t * n_v_heads + hv] + dt_bias[hv];
+                let sp = if x > 0.0f32 {
+                    x + (1.0f32 + (-x).exp()).ln()
+                } else {
+                    (1.0f32 + x.exp()).ln()
+                };
+                sc[2] = (sp * a[hv]).exp();
+            }
+            sync_cube();
+            qv[d] = qv[d] * sc[0];
+            kv[d] = kv[d] * sc[1];
+            let decay = sc[2];
+            let beta = sc[3];
+            sync_cube();
+
+            let sbase = hv * dim * dim;
+            let mut kv_mem = 0.0f32;
+            // Stride-4 so four state loads stay in flight. The K axis is not
+            // contiguous per lane (adjacent lanes own adjacent columns), so this
+            // is the widest vector the layout allows without a transpose.
+            for kk in 0..32usize {
+                let b = kk * 4usize;
+                let s0 = state[sbase + b * dim + d];
+                let s1 = state[sbase + (b + 1usize) * dim + d];
+                let s2 = state[sbase + (b + 2usize) * dim + d];
+                let s3 = state[sbase + (b + 3usize) * dim + d];
+                kv_mem += s0 * decay * kv[b];
+                kv_mem += s1 * decay * kv[b + 1usize];
+                kv_mem += s2 * decay * kv[b + 2usize];
+                kv_mem += s3 * decay * kv[b + 3usize];
+            }
+            let delta = (vv[d] - kv_mem) * beta;
+            let mut acc = 0.0f32;
+            for kk in 0..32usize {
+                let b = kk * 4usize;
+                let i0 = sbase + b * dim + d;
+                let i1 = sbase + (b + 1usize) * dim + d;
+                let i2 = sbase + (b + 2usize) * dim + d;
+                let i3 = sbase + (b + 3usize) * dim + d;
+                let n0 = state[i0] * decay + kv[b] * delta;
+                let n1 = state[i1] * decay + kv[b + 1usize] * delta;
+                let n2 = state[i2] * decay + kv[b + 2usize] * delta;
+                let n3 = state[i3] * decay + kv[b + 3usize] * delta;
+                state[i0] = n0;
+                state[i1] = n1;
+                state[i2] = n2;
+                state[i3] = n3;
+                acc += n0 * qv[b] + n1 * qv[b + 1usize] + n2 * qv[b + 2usize] + n3 * qv[b + 3usize];
+            }
+            yv[d] = acc;
+            sync_cube();
+
+            if d == 0usize {
+                let mut sum = 0.0f32;
+                for i in 0..dim {
+                    let v = yv[i];
+                    sum += v * v;
+                }
+                sc[4] = 1.0f32 / f32::sqrt(sum / f32::cast_from(dim) + eps);
+            }
+            sync_cube();
+            let zi = z[t * n_v_heads * dim + hv * dim + d];
+            let silu = zi / (1.0f32 + (-zi).exp());
+            out[t * n_v_heads * dim + hv * dim + d] = yv[d] * sc[4] * norm_w[d] * silu;
+            sync_cube();
+        }
+
+        for slot in 0..4usize {
+            let base = slot * channels;
+            if hv < 16usize {
+                ring[base + qh * dim + d] = rq[slot * dim + d];
+                ring[base + key_dim + qh * dim + d] = rk[slot * dim + d];
+            }
+            ring[base + key_dim * 2usize + hv * dim + d] = rv[slot * dim + d];
+        }
+    }
+}
+
 /// Q8-quantize an activation vector: one thread per 32-element block, int8
 /// values sign-extended into `i32` (so the matvec reads them without
 /// unpacking) and one f32 scale per block. The scale maps the block's largest
@@ -1189,7 +1372,7 @@ fn grid(n: usize) -> (CubeCount, CubeDim) {
     )
 }
 
-fn arg(handle: &Handle, _len: usize) -> BufferArg {
+pub(crate) fn arg(handle: &Handle, _len: usize) -> BufferArg {
     // cubecl 0.12's `BufferBinding::from(TensorBinding)` sets
     // `BufferExtent::Handle`, which derives the kernel-visible length from the
     // handle's byte size and the kernel's element size. One `arg()` therefore
@@ -1462,6 +1645,55 @@ impl Ops {
         launch_matmul(client, fmt, w, y, ys, out, out_dim, in_dim, m);
     }
 
+    /// Q4_K / Q5_K / Q6_K prefill tile: f32 activations, packed weights,
+    /// shared K-slice. [`q4k_tile_covers`] is the shape gate. Ragged shapes and
+    /// every other format stay on [`Self::matmul`].
+    pub fn kq_fma(
+        client: &Client,
+        fmt: QuantFormat,
+        w: &Handle,
+        a: &Handle,
+        out: &Handle,
+        out_dim: usize,
+        in_dim: usize,
+        m: usize,
+    ) {
+        let tag = match fmt {
+            QuantFormat::Q4_K => crate::kq_fma::FMT_Q4K,
+            QuantFormat::Q5_K => crate::kq_fma::FMT_Q5K,
+            QuantFormat::Q6_K => crate::kq_fma::FMT_Q6K,
+            _ => panic!("kq_fma does not cover {}", fmt.name),
+        };
+        if crate::kq_fma::covers(out_dim, in_dim) {
+            crate::kq_fma::launch(client, w, a, out, out_dim, in_dim, m, tag);
+        } else {
+            crate::kq_fma::short_launch(client, w, a, out, out_dim, in_dim, m, tag);
+        }
+    }
+
+    /// Big 128×64 tile, or the short-row kernel for projections narrower than 64.
+    pub fn prefill_gemm_covers(out_dim: usize, in_dim: usize, m: usize) -> bool {
+        crate::kq_fma::covers(out_dim, in_dim) || crate::kq_fma::short_covers(out_dim, in_dim, m)
+    }
+
+    pub fn kq_fma_q4k(
+        client: &Client,
+        w: &Handle,
+        a: &Handle,
+        out: &Handle,
+        out_dim: usize,
+        in_dim: usize,
+        m: usize,
+    ) {
+        Self::kq_fma(client, QuantFormat::Q4_K, w, a, out, out_dim, in_dim, m);
+    }
+
+    /// `true` when [`Self::kq_fma`] can take the shape (N multiple of 64,
+    /// K multiple of the 256-element superblock).
+    pub fn q4k_tile_covers(out_dim: usize, in_dim: usize) -> bool {
+        crate::kq_fma::covers(out_dim, in_dim)
+    }
+
     /// Q4_K-only convenience wrapper (used by early perf probes).
     pub fn matmul_q4k(
         client: &Client,
@@ -1660,6 +1892,7 @@ impl Ops {
         seq_len: usize,
         ctx: usize,
         scale: f32,
+        t0: usize,
     ) {
         let count = CubeCount::Static((n_heads * seq_len) as u32, 1, 1);
         let block = CubeDim::new_1d(64);
@@ -1677,6 +1910,7 @@ impl Ops {
                 seq_len,
                 ctx,
                 scale,
+                t0,
             );
         }
     }
@@ -1687,6 +1921,7 @@ impl Ops {
         n_heads: usize,
         seq_len: usize,
         ctx: usize,
+        t0: usize,
     ) {
         let (count, block) = grid(n_heads);
         unsafe {
@@ -1698,6 +1933,7 @@ impl Ops {
                 n_heads,
                 seq_len,
                 ctx,
+                t0,
             );
         }
     }
@@ -1712,6 +1948,7 @@ impl Ops {
         head_dim: usize,
         seq_len: usize,
         ctx: usize,
+        t0: usize,
     ) {
         let total = n_heads * head_dim;
         let (count, block) = grid(total);
@@ -1728,8 +1965,48 @@ impl Ops {
                 head_dim,
                 seq_len,
                 ctx,
+                t0,
             );
         }
+    }
+
+    /// Gated short convolution for one token. See [`crate::lfm3`].
+    pub fn short_conv(
+        client: &Client,
+        bcx: &Handle,
+        state: &Handle,
+        conv: &Handle,
+        out: &Handle,
+        channels: usize,
+        kk: usize,
+    ) {
+        crate::lfm3::launch_short_conv(client, bcx, state, conv, out, channels, kk);
+    }
+
+    /// Interleaved RoPE with a per-pair divisor. See [`crate::lfm3`].
+    pub fn rope_norm(
+        client: &Client,
+        x: &Handle,
+        freq: &Handle,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos: usize,
+        theta: f32,
+    ) {
+        crate::lfm3::launch_rope_norm(client, x, freq, n_heads, head_dim, rope_dim, pos, theta);
+    }
+
+    /// Per-head sigmoid gate: one logit broadcast across the head.
+    pub fn head_sigmoid(
+        client: &Client,
+        attn: &Handle,
+        logit: &Handle,
+        out: &Handle,
+        n_heads: usize,
+        head_dim: usize,
+    ) {
+        crate::lfm3::launch_head_gate(client, attn, logit, out, n_heads, head_dim);
     }
 
     /// One-token causal attention through cubek. Same operands as
@@ -1930,6 +2207,85 @@ impl Ops {
                 dim,
             );
         }
+    }
+
+    /// Whole-chunk Gated DeltaNet. The conv is still per token; the state
+    /// update is a 32-token lower-triangular solve instead of a scan. `qkv` is
+    /// `[count, channels]`, `z` and `out` are `[count, n_v_heads * 128]`,
+    /// `beta_in` and `alpha_in` are `[count, n_v_heads]`.
+    pub fn gdn_chunk(
+        client: &Client,
+        qkv: &Handle,
+        z: &Handle,
+        beta_in: &Handle,
+        alpha_in: &Handle,
+        ring: &Handle,
+        wconv: &Handle,
+        dt_bias: &Handle,
+        a: &Handle,
+        state: &Handle,
+        norm_w: &Handle,
+        out: &Handle,
+        start: usize,
+        count: usize,
+        channels: usize,
+        key_dim: usize,
+        n_v_heads: usize,
+        eps: f32,
+        qscale: f32,
+    ) {
+        crate::gdn::prefill(
+            client, qkv, z, beta_in, alpha_in, ring, wconv, dt_bias, a, state, norm_w, out, start,
+            count, channels, key_dim, n_v_heads, eps, qscale,
+        );
+    }
+
+    /// The token-serial chunk kernel. Prefill uses [`Self::gdn_chunk`]; this
+    /// stays so the chunked solve can be checked against it.
+    pub(crate) fn gdn_chunk_serial(
+        client: &Client,
+        qkv: &Handle,
+        z: &Handle,
+        beta_in: &Handle,
+        alpha_in: &Handle,
+        ring: &Handle,
+        wconv: &Handle,
+        dt_bias: &Handle,
+        a: &Handle,
+        state: &Handle,
+        norm_w: &Handle,
+        out: &Handle,
+        start: usize,
+        count: usize,
+        channels: usize,
+        key_dim: usize,
+        n_v_heads: usize,
+        eps: f32,
+        qscale: f32,
+    ) {
+        gdn_chunk::launch(
+            client,
+            CubeCount::Static(n_v_heads as u32, 1, 1),
+            CubeDim::new_1d(128),
+            arg(qkv, count * channels),
+            arg(z, count * n_v_heads * 128),
+            arg(beta_in, count * n_v_heads),
+            arg(alpha_in, count * n_v_heads),
+            arg(ring, 4 * channels),
+            arg(wconv, channels * 4),
+            arg(dt_bias, n_v_heads),
+            arg(a, n_v_heads),
+            arg(state, n_v_heads * 128 * 128),
+            arg(norm_w, 128),
+            arg(out, count * n_v_heads * 128),
+            start,
+            count,
+            channels,
+            key_dim,
+            n_v_heads,
+            eps,
+            qscale,
+        );
     }
 
     pub fn argmax(
