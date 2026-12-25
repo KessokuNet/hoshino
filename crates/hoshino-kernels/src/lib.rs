@@ -1,4 +1,5 @@
 pub mod attention;
+pub mod dory;
 mod gdn;
 pub mod hadamard;
 mod kq_fma;
