@@ -1024,7 +1024,10 @@ pub fn kv_store(
 }
 
 /// QK^T for one (head, position): a 64-lane plane dots the head over
-/// `head_dim`; previously one thread walked `head_dim` per pair.
+/// `head_dim`; previously one thread walked `head_dim` per pair. Position is
+/// `CUBE_POS_X` and head is `CUBE_POS_Y` so that a long context stays inside
+/// wgpu's 65535-cube-per-dimension limit (a flat `n_heads * seq_len` axis
+/// fails at ~4k tokens on 16 heads).
 #[cube(launch)]
 pub fn attn_scores(
     q: &[f32],
@@ -1038,11 +1041,10 @@ pub fn attn_scores(
     scale: f32,
     t0: usize,
 ) {
-    let idx = CUBE_POS_X as usize;
+    let t = CUBE_POS_X as usize;
+    let h = CUBE_POS_Y as usize;
     let lane = UNIT_POS_X as usize;
-    if idx < n_heads * seq_len {
-        let h = idx / seq_len;
-        let t = idx % seq_len;
+    if h < n_heads && t < seq_len {
         // Positions before `t0` are outside a sliding window. The whole cube
         // shares `t`, so skipping the dot does not diverge the wavefront.
         if t >= t0 {
@@ -2155,7 +2157,7 @@ impl Ops {
         scale: f32,
         t0: usize,
     ) {
-        let count = CubeCount::Static((n_heads * seq_len) as u32, 1, 1);
+        let count = CubeCount::Static(seq_len as u32, n_heads as u32, 1);
         let block = CubeDim::new_1d(64);
         unsafe {
             attn_scores::launch(
