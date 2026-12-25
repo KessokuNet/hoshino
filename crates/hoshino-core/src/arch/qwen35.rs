@@ -33,6 +33,10 @@ pub const CONV_CHANNELS: usize = 2 * KEY_DIM + VALUE_DIM;
 pub const FULL_ATTN_INTERVAL: usize = 4;
 /// Prompt tokens scored by one prefill matmul. Decode stays one-token GEMV.
 const PREFILL_CHUNK: usize = 256;
+/// The Q2 tile pays for a split-K partial and a Q8 round trip. Below this
+/// many tokens the token-tile matmul is faster (5 tokens: 686 ms vs 574 ms
+/// on Bonsai-2-9B) and already matches decode.
+const Q2_TILE_MIN: usize = 32;
 const ARGMAX_CHUNKS: usize = 256;
 
 type Rt = cubecl::wgpu::WgpuRuntime<cubecl::wgpu::AutoCompiler>;
@@ -160,6 +164,8 @@ pub struct Inference {
     bn: Handle,
     bq: Handle,
     bqs: Handle,
+    /// Q8-rounded activations for the Q2/PQ2 prefill tile, which dots f32.
+    bqact: Handle,
     bproj: Handle,
     bqkv: Handle,
     bz: Handle,
@@ -369,6 +375,7 @@ impl Inference {
             bn: alloc_f32(c, PREFILL_CHUNK * n_embd),
             bq: alloc_f32(c, PREFILL_CHUNK * n_ff),
             bqs: alloc_f32(c, PREFILL_CHUNK * (n_ff / 32)),
+            bqact: alloc_f32(c, PREFILL_CHUNK * n_ff),
             bproj: alloc_f32(c, PREFILL_CHUNK * n_embd),
             bqkv: alloc_f32(c, PREFILL_CHUNK * CONV_CHANNELS),
             bz: alloc_f32(c, PREFILL_CHUNK * VALUE_DIM),
@@ -782,9 +789,10 @@ impl Inference {
     /// One projection for `count` token-major activations.
     ///
     /// Q4_K, Q5_K and Q6_K shapes the shared-tile kernel covers multiply the
-    /// f32 activations directly. Ragged shapes quantize to Q8 and use the
-    /// token-tile matmul. F32 is a GEMV per token. The dequantized matrix is
-    /// never stored.
+    /// f32 activations directly. Q2_0 and PQ2_0 do too, after rounding to the
+    /// Q8 codes decode's matvec consumes, so the two paths see the same
+    /// activation. Ragged shapes quantize to Q8 and use the token-tile matmul.
+    /// F32 is a GEMV per token. The dequantized matrix is never stored.
     fn project(
         &self,
         name: &str,
@@ -804,6 +812,14 @@ impl Inference {
                 if Ops::prefill_gemm_covers(out_dim, in_dim, count) =>
             {
                 Ops::kq_fma(c, fmt, &handle, act, out, out_dim, in_dim, count);
+            }
+            QuantFormat::Q2_0 | QuantFormat::PQ2_0
+                if count >= Q2_TILE_MIN && Ops::prefill_gemm_covers(out_dim, in_dim, count) =>
+            {
+                let n = count * in_dim;
+                Ops::quantize_q8(c, act, q, qs, n);
+                Ops::dequant_q8(c, q, qs, &self.bqact, n);
+                Ops::kq_fma(c, fmt, &handle, &self.bqact, out, out_dim, in_dim, count);
             }
             QuantFormat::Q4_K
             | QuantFormat::Q5_K
@@ -854,9 +870,10 @@ impl Inference {
         let bproj = self.bproj.clone();
         for t in 0..count {
             self.embed_at(&c, start + t)?;
-            self.unfold_rows(&self.hidden, 1, self.n_embd)?;
             Ops::copy_f32(&c, &self.hidden, 0, &bh, t * self.n_embd, self.n_embd);
         }
+        // One butterfly for the chunk. A launch per token was dispatch, not math.
+        self.unfold_rows(&bh, count, self.n_embd)?;
 
         for il in 0..N_LAYER {
             let recurrent = (il + 1) % FULL_ATTN_INTERVAL != 0;

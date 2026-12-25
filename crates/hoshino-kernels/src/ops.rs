@@ -1467,6 +1467,17 @@ pub fn quantize_q8(x: &[f32], y: &mut [i32], ys: &mut [f32], n: usize) {
     }
 }
 
+/// Inverse of [`quantize_q8`]: `out[i] = y[i] * ys[i / 32]`. The prefill tile
+/// dots f32, and decode's matvec dots these same rounded codes, so the tile
+/// has to see the rounded values rather than the original activation.
+#[cube(launch)]
+pub fn dequant_q8(y: &[i32], ys: &[f32], out: &mut [f32], n: usize) {
+    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    if i < n {
+        out[i] = f32::cast_from(y[i]) * ys[i / 32usize];
+    }
+}
+
 #[cube(launch)]
 pub fn argmax1(logits: &[f32], vals: &mut [f32], idxs: &mut [u32], n: usize, chunks: usize) {
     let c = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
@@ -1843,9 +1854,10 @@ impl Ops {
         launch_matmul(client, fmt, w, y, ys, out, out_dim, in_dim, m);
     }
 
-    /// Q4_K / Q5_K / Q6_K prefill tile: f32 activations, packed weights,
-    /// shared K-slice. [`q4k_tile_covers`] is the shape gate. Ragged shapes and
-    /// every other format stay on [`Self::matmul`].
+    /// Q4_K / Q5_K / Q6_K / Q2_0 / PQ2_0 prefill tile: f32 activations, packed
+    /// weights, shared K-slice. [`prefill_gemm_covers`] is the shape gate.
+    /// Ragged shapes and every other format stay on [`Self::matmul`]. Q2_0 and
+    /// PQ2_0 callers round the activation to Q8 first; the tile does not.
     pub fn kq_fma(
         client: &Client,
         fmt: QuantFormat,
@@ -1860,6 +1872,8 @@ impl Ops {
             QuantFormat::Q4_K => crate::kq_fma::FMT_Q4K,
             QuantFormat::Q5_K => crate::kq_fma::FMT_Q5K,
             QuantFormat::Q6_K => crate::kq_fma::FMT_Q6K,
+            QuantFormat::Q2_0 => crate::kq_fma::FMT_Q2_0,
+            QuantFormat::PQ2_0 => crate::kq_fma::FMT_PQ2_0,
             _ => panic!("kq_fma does not cover {}", fmt.name),
         };
         if crate::kq_fma::covers(out_dim, in_dim) {
@@ -1918,6 +1932,23 @@ impl Ops {
                 arg(x, n),
                 arg(y, n / 4),
                 arg(ys, n / 32),
+                n,
+            );
+        }
+    }
+
+    /// Write the f32 values [`Self::quantize_q8`] rounded to. `n` is a multiple
+    /// of 32, the same count that was quantized.
+    pub fn dequant_q8(client: &Client, y: &Handle, ys: &Handle, out: &Handle, n: usize) {
+        let (count, block) = grid(n);
+        unsafe {
+            dequant_q8::launch(
+                client,
+                count,
+                block,
+                arg(y, n),
+                arg(ys, n / 32),
+                arg(out, n),
                 n,
             );
         }
