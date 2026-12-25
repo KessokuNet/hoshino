@@ -12,8 +12,9 @@ repository: see `.agents/private/` on the host.
 
 - `crates/hoshino-core` — front-end: `ModelArch` trait and report types,
   buffer/allocator discipline (256-token grid, byte budget, warmup, staged
-  copies), and the architectures under `src/arch/` (`qwen35.rs`, `gemma4.rs`
-  stub).
+  copies), and the architectures under `src/arch/`. `qwen35` and `lfm3`
+  generate; the rest of infr's set is a stub, listed in
+  [`docs/architectures.md`](docs/architectures.md).
 - `crates/hoshino-gguf` — GGUF parsing only: tensor table, metadata, vocabulary
   and chat-template accessors.
 - `crates/hoshino-hub` — the model store: resolves `--model` paths or

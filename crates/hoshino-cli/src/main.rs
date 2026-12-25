@@ -2,7 +2,7 @@ mod serve;
 
 use clap::{Args, Parser, Subcommand};
 use hoshino_core::ModelArch;
-use hoshino_core::arch::{Lfm3Arch, Qwen35Arch};
+use hoshino_core::arch::{Lfm3Arch, Qwen35Arch, planned};
 use hoshino_gguf::metadata_str;
 use hoshino_hub::{ModelSpec, ModelStore};
 use hoshino_kernels::probe_client;
@@ -368,9 +368,12 @@ fn load_arch(
             arch.setup(gguf, ctx)?;
             Ok(Box::new(arch))
         }
-        other => Err(format!(
-            "unsupported model architecture '{other}', expected qwen35 or lfm3"
-        )),
+        other => match planned(other) {
+            Some(arch) => Err(arch.unimplemented()),
+            None => Err(format!(
+                "unsupported model architecture '{other}', expected qwen35 or lfm3"
+            )),
+        },
     }
 }
 

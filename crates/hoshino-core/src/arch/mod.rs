@@ -6,10 +6,12 @@
 
 pub mod gemma4;
 pub mod lfm3;
+mod plan;
 pub mod qwen35;
 
 pub use gemma4::Gemma4Arch;
 pub use lfm3::Lfm3Arch;
+pub use plan::{PLANNED, Planned, planned};
 pub use qwen35::Qwen35Arch;
 
 /// Why a generation stopped.

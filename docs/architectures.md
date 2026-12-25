@@ -1,0 +1,42 @@
+# Architectures
+
+Infr's `arch::ALL` is the list. A GGUF is dispatched on `general.architecture`,
+and that string also prefixes its metadata keys. Names infr does not run are
+not added here. LFM2 is one of those: it is a different model, and it is not in
+that list. `qwen3next` is not either; its DeltaNet head layout is not Qwen3.5's,
+and infr rejects the file rather than running it.
+
+Two architectures generate:
+
+| architecture | what runs |
+|---|---|
+| `qwen35` | dense Qwen3.5 / 3.6: gated DeltaNet hybrid, full attention every few layers. `serve` is this one only. |
+| `lfm3` | Liquid LFM3: gated short convolution or QK-norm attention (full or sliding window) per layer, interleaved RoPE, per-head sigmoid. |
+
+Everything else infr runs is a stub. Loading one fails with the reason in
+`crates/hoshino-core/src/arch/plan.rs` instead of as an unknown architecture.
+
+The order below is the order the missing pieces stack. A later row waits on an
+earlier one.
+
+1. **The plain block.** RMS pre-norm, separate Q/K/V, interleaved or NEOX RoPE,
+   SwiGLU. `llama`, then `qwen2` (biases and the rotate-half permute), `qwen3`
+   (QK-norm, no recurrent mixer), `smollm3` (rope skipped on a fixed step),
+   `ernie4_5` (optional q/k/v bias). `bitnet` and `bitnet-b1.58` are this block
+   plus two extra RMSNorms and ternary weights (`TQ1_0` / `i2_s`). The ternary
+   formats are not an architecture of their own.
+2. **A router on that block.** `qwen3moe`, `ernie4_5-moe`, `deepseek` (softmax
+   MoE, ungated shared expert), `llama4` (sigmoid MoE, dense shared expert,
+   iRoPE). `qwen35moe` is the running Qwen3.5 mixer with a routed expert and a
+   sigmoid-gated shared expert on every layer.
+3. **Gemma.** `gemma3` (sliding window, dual RoPE, GeGLU), then `gemma4`
+   (per-layer dims, V-norm, softcap, freq factors). `gemma-embedding2` is that
+   block run bidirectionally. `diffusion-gemma` is a diffusion loop, not another
+   decoder.
+4. **DeepSeek attention, which does not reuse the plain block.** `deepseek2`
+   (multi-head latent attention), `deepseek32` (that, plus an indexer), and
+   `deepseek4` (hyper-connections, compressed attention, hash routing). V4 is
+   not a flag on V2.
+5. **`qwen4exp` last.** Hyper-connections replace its norms, and it adds n-gram
+   embeddings and a lightning indexer. Infr refuses to load it on Vulkan until
+   those exist there too.

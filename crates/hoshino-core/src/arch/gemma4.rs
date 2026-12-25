@@ -1,5 +1,5 @@
-//! Gemma4 stub: the milestone-1 scope has no Gemma work, so this module is
-//! only a placeholder for future archs.
+//! Gemma4 stub. The reason it does not generate lives with the other planned
+//! architectures in [`super::plan`].
 
 use crate::ModelArch;
 
@@ -32,6 +32,8 @@ impl ModelArch for Gemma4Arch {
         _max_tokens: usize,
         _quiet: bool,
     ) -> Result<crate::GenReport, String> {
-        Err("gemma4 arch is not implemented in milestone 1".into())
+        Err(super::planned("gemma4")
+            .expect("gemma4 is a planned architecture")
+            .unimplemented())
     }
 }
