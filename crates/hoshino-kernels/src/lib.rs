@@ -1,4 +1,5 @@
 pub mod attention;
+pub mod backend;
 pub mod dory;
 mod gdn;
 pub mod hadamard;

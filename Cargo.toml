@@ -14,6 +14,8 @@ members = [
 [workspace.dependencies]
 cubecl = { version = "=0.12.0-pre.4", features = ["wgpu", "vulkan", "stdlib"] }
 cubecl-runtime = "=0.12.0-pre.4"
+burn = { version = "=0.23.0-pre.4", default-features = false, features = ["std", "wgpu", "vulkan", "extension"] }
+burn-cubecl = { version = "=0.23.0-pre.4", default-features = false, features = ["std"] }
 gguf-rs = { path = "third_party/gguf-rs", features = ["mmap"] }
 hf-hub = { version = "1", default-features = false, features = ["blocking", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
