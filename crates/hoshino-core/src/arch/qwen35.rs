@@ -758,7 +758,10 @@ impl Inference {
             EPS,
         );
         let head_name = self.output_name.clone();
-        if self.wants_fold(&head_name) {
+        // A tied head is the latent embedding. It is not on the forward weight
+        // list, but it was stored in that basis, so the residual is folded.
+        let tied = self.hadamard.as_ref().is_some_and(|h| h.fold_head);
+        if tied || self.wants_fold(&head_name) {
             self.fold_rows(&self.norm, 1, self.n_embd)?;
         }
         self.quantize_act(&self.norm, self.n_embd);

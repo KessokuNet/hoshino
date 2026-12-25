@@ -16,6 +16,9 @@ pub struct Hadamard {
     /// (`sign_mode = explicit-post`). The embedding inverse always does.
     pub signs_after: bool,
     pub latent_embd: bool,
+    /// Version 2 ties the output head to the latent embedding: there is no
+    /// `output.weight`, and the head still reads a folded activation.
+    pub fold_head: bool,
     /// `(hd, nk, rep)` when `gdn_v_grouped` asks for a permute and it is not
     /// the identity.
     pub gdn: Option<(usize, usize, usize)>,
@@ -110,6 +113,25 @@ impl Hadamard {
             }
             widths.insert(width, ());
         }
+        let tied = md
+            .get("prism.hadamard.tied_output")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if (version == 2) != tied {
+            return Err(
+                "prism.hadamard version 2 requires tied_output; version 1 forbids it".into(),
+            );
+        }
+        let has_output = gguf.tensors.iter().any(|t| t.name == "output.weight");
+        if tied && has_output {
+            return Err("prism.hadamard.tied_output requires output.weight to be absent".into());
+        }
+        if tied && !latent_embd {
+            return Err("prism.hadamard.tied_output requires a latent token embedding".into());
+        }
+        if latent_embd && !has_output && !tied {
+            return Err("a tied Hadamard output requires version 2 and tied_output=true".into());
+        }
         let gdn_grouped = md
             .get("prism.hadamard.gdn_v_grouped")
             .and_then(Value::as_bool)
@@ -139,6 +161,7 @@ impl Hadamard {
             block,
             signs_after,
             latent_embd,
+            fold_head: tied,
             gdn,
             folded,
             signs,
