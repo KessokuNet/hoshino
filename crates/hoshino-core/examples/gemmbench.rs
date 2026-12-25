@@ -31,7 +31,9 @@ fn main() {
         let mut padded = bytes.clone();
         padded.extend_from_slice(&[0u8; 4]);
         let w = c.create_from_slice(&padded);
-        let x: Vec<f32> = (0..in_dim).map(|i| ((i % 17) as f32 - 8.0) * 0.01).collect();
+        let x: Vec<f32> = (0..in_dim)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.01)
+            .collect();
         let xb: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
         let xh = c.create_from_slice(&xb);
         let yh = c.empty(in_dim * 4);

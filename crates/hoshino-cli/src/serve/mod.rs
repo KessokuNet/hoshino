@@ -9,8 +9,8 @@ pub mod error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use hoshino_core::arch::Qwen35Arch;
 use hoshino_chat::ChatTemplate;
+use hoshino_core::arch::Qwen35Arch;
 use hoshino_hub::{ModelSpec, ModelStore};
 use hoshino_text::PromptTokenizer;
 use tower_http::limit::RequestBodyLimitLayer;
@@ -25,7 +25,11 @@ use crate::serve::engine::{Engine, TokenEvent};
 /// Load the model, bind the listener, warm up, then serve until SIGTERM.
 pub async fn run(cfg: ServeConfig) -> Result<(), String> {
     let store = ModelStore::from_env()?;
-    let spec = ModelSpec::from_args(cfg.model.as_deref(), cfg.repo.as_deref(), cfg.file.as_deref())?;
+    let spec = ModelSpec::from_args(
+        cfg.model.as_deref(),
+        cfg.repo.as_deref(),
+        cfg.file.as_deref(),
+    )?;
     let resolved = store.resolve(&spec)?;
     tracing::info!(
         model = %resolved.path.display(),
@@ -110,7 +114,8 @@ async fn shutdown_signal() {
         let _ = tokio::signal::ctrl_c().await;
     };
     let terminate = async {
-        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        if let Ok(mut sig) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         {
             sig.recv().await;
         }

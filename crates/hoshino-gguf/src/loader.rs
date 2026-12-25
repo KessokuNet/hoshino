@@ -25,8 +25,9 @@ pub struct GgufFile {
 }
 
 pub fn open_gguf(path: &Path) -> Result<GgufFile, String> {
-    let mut container = get_gguf_container_array_size(&path.to_string_lossy(), TOKENIZER_ARRAY_BOUND)
-        .map_err(|e| format!("failed to open GGUF {}: {e}", path.display()))?;
+    let mut container =
+        get_gguf_container_array_size(&path.to_string_lossy(), TOKENIZER_ARRAY_BOUND)
+            .map_err(|e| format!("failed to open GGUF {}: {e}", path.display()))?;
     let model = container
         .decode()
         .map_err(|e| format!("failed to decode GGUF {}: {e}", path.display()))?;
@@ -96,15 +97,27 @@ pub fn validate_qwen35_q4_k_m(file: &GgufFile) -> Result<(), String> {
     let family = metadata_str(&file.metadata, "general.architecture")
         .ok_or("GGUF is missing general.architecture")?;
     if family != "qwen35" {
-        return Err(format!("unsupported model architecture '{family}', expected qwen35"));
+        return Err(format!(
+            "unsupported model architecture '{family}', expected qwen35"
+        ));
     }
     let file_type = metadata_u64(&file.metadata, "general.file_type")
         .ok_or("GGUF is missing general.file_type")?;
     if file_type != 15 {
-        return Err(format!("unsupported quantization file_type {file_type}, expected 15 (Q4_K_M)"));
+        return Err(format!(
+            "unsupported quantization file_type {file_type}, expected 15 (Q4_K_M)"
+        ));
     }
     for tensor in &file.tensors {
-        if !matches!(tensor.kind, ggml_kind::F32 | ggml_kind::F16 | ggml_kind::Q8_0 | ggml_kind::Q4_K | ggml_kind::Q5_K | ggml_kind::Q6_K) {
+        if !matches!(
+            tensor.kind,
+            ggml_kind::F32
+                | ggml_kind::F16
+                | ggml_kind::Q8_0
+                | ggml_kind::Q4_K
+                | ggml_kind::Q5_K
+                | ggml_kind::Q6_K
+        ) {
             return Err(format!(
                 "tensor {} uses unsupported GGML type {}",
                 tensor.name, tensor.kind
@@ -147,5 +160,3 @@ fn read_range(path: &Path, offset: u64, size: u64) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("read {}: {e}", path.display()))?;
     Ok(buf)
 }
-
-

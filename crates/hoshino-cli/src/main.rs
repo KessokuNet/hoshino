@@ -1,8 +1,8 @@
 mod serve;
 
 use clap::{Args, Parser, Subcommand};
-use hoshino_core::arch::Qwen35Arch;
 use hoshino_core::ModelArch;
+use hoshino_core::arch::Qwen35Arch;
 use hoshino_hub::{ModelSpec, ModelStore};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -133,7 +133,11 @@ fn run_once(args: RunArgs) {
         eprintln!("a prompt is required (or use `hoshino serve`)");
         std::process::exit(2);
     };
-    let (path, model_id) = match resolve_model(args.model.as_deref(), args.repo.as_deref(), args.file.as_deref()) {
+    let (path, model_id) = match resolve_model(
+        args.model.as_deref(),
+        args.repo.as_deref(),
+        args.file.as_deref(),
+    ) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("{e}");

@@ -14,8 +14,8 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use futures_util::stream::Stream;
-use hoshino_core::StopReason;
 use hoshino_chat::{ChatMessage, ChatTemplate};
+use hoshino_core::StopReason;
 use hoshino_text::PromptTokenizer;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -93,7 +93,11 @@ pub fn router(state: Arc<AppState>) -> Router {
 
 async fn health(State(state): State<Arc<AppState>>) -> Response {
     if state.ready.load(Ordering::Relaxed) {
-        (StatusCode::OK, Json(json!({"status": "ok", "model": state.model_id}))).into_response()
+        (
+            StatusCode::OK,
+            Json(json!({"status": "ok", "model": state.model_id})),
+        )
+            .into_response()
     } else {
         (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -178,10 +182,7 @@ async fn chat(
         .render(&req.messages, true, req.enable_thinking.unwrap_or(false))
         .map_err(|e| ApiError::invalid(e))?;
     let ids = encode(&state, &prompt)?;
-    let max_tokens = req
-        .max_completion_tokens
-        .or(req.max_tokens)
-        .unwrap_or(256);
+    let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(256);
     let (rx, cancel) = state.start(ids, max_tokens)?;
     if req.stream {
         Ok(sse_response(chat_stream(state, rx, cancel)))
@@ -319,7 +320,9 @@ async fn collect(
     Err(ApiError::internal("engine closed the stream"))
 }
 
-fn sse_response(stream: impl Stream<Item = Result<Event, axum::Error>> + Send + 'static) -> Response {
+fn sse_response(
+    stream: impl Stream<Item = Result<Event, axum::Error>> + Send + 'static,
+) -> Response {
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
         .into_response()
@@ -359,40 +362,45 @@ fn native_stream(
     mut rx: mpsc::UnboundedReceiver<TokenEvent>,
     cancel: Arc<AtomicBool>,
 ) -> impl Stream<Item = Result<Event, axum::Error>> + Send + 'static {
-    futures_util::stream::unfold((rx, state, cancel, false), |(mut rx, state, cancel, done)| async move {
-        if done {
-            return None;
-        }
-        let ev = rx.recv().await?;
-        let (event, done) = match ev {
-            TokenEvent::Token(t) => {
-                let text = state.tokenizer.decode(&[t]);
-                (Event::default().data(json!({"token": t, "text": text}).to_string()), false)
+    futures_util::stream::unfold(
+        (rx, state, cancel, false),
+        |(mut rx, state, cancel, done)| async move {
+            if done {
+                return None;
             }
-            TokenEvent::Done {
-                stop,
-                prompt_tokens,
-                gen_tokens,
-            } => (
-                Event::default().data(
-                    json!({
-                        "done": true,
-                        "stop_reason": stop_reason_str(stop),
-                        "prompt_tokens": prompt_tokens,
-                        "gen_tokens": gen_tokens,
-                    })
-                    .to_string(),
+            let ev = rx.recv().await?;
+            let (event, done) = match ev {
+                TokenEvent::Token(t) => {
+                    let text = state.tokenizer.decode(&[t]);
+                    (
+                        Event::default().data(json!({"token": t, "text": text}).to_string()),
+                        false,
+                    )
+                }
+                TokenEvent::Done {
+                    stop,
+                    prompt_tokens,
+                    gen_tokens,
+                } => (
+                    Event::default().data(
+                        json!({
+                            "done": true,
+                            "stop_reason": stop_reason_str(stop),
+                            "prompt_tokens": prompt_tokens,
+                            "gen_tokens": gen_tokens,
+                        })
+                        .to_string(),
+                    ),
+                    true,
                 ),
-                true,
-            ),
-            TokenEvent::Failed(e) => (
-                Event::default().data(json!({"error": e}).to_string()),
-                true,
-            ),
-        };
-        let _ = cancel.load(Ordering::Relaxed);
-        Some((Ok(event), (rx, state, cancel, done)))
-    })
+                TokenEvent::Failed(e) => {
+                    (Event::default().data(json!({"error": e}).to_string()), true)
+                }
+            };
+            let _ = cancel.load(Ordering::Relaxed);
+            Some((Ok(event), (rx, state, cancel, done)))
+        },
+    )
 }
 
 fn chat_stream(
@@ -432,10 +440,7 @@ fn chat_stream(
                         })
                         .to_string(),
                     );
-                    Some((
-                        Ok(event),
-                        (rx, state, cancel, decoder, false, false),
-                    ))
+                    Some((Ok(event), (rx, state, cancel, decoder, false, false)))
                 }
                 TokenEvent::Done { stop, .. } => {
                     let event = Event::default().data(
@@ -451,14 +456,10 @@ fn chat_stream(
                         })
                         .to_string(),
                     );
-                    Some((
-                        Ok(event),
-                        (rx, state, cancel, decoder, true, false),
-                    ))
+                    Some((Ok(event), (rx, state, cancel, decoder, true, false)))
                 }
                 TokenEvent::Failed(e) => Some((
-                    Ok(Event::default()
-                        .data(json!({"error": {"message": e}}).to_string())),
+                    Ok(Event::default().data(json!({"error": {"message": e}}).to_string())),
                     (rx, state, cancel, decoder, true, true),
                 )),
             }
@@ -574,7 +575,9 @@ mod tests {
         )
         .await;
         assert_eq!(missing.status(), 404);
-        let body = axum::body::to_bytes(missing.into_body(), 4096).await.unwrap();
+        let body = axum::body::to_bytes(missing.into_body(), 4096)
+            .await
+            .unwrap();
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["error"]["code"], "model_not_found");
     }

@@ -24,7 +24,11 @@ pub struct AllocationLedger {
 
 impl AllocationLedger {
     pub fn new(limit: usize) -> Self {
-        Self { limit, used: 0, high_water: 0 }
+        Self {
+            limit,
+            used: 0,
+            high_water: 0,
+        }
     }
 
     pub fn reserve(&mut self, bytes: usize) -> Result<(), String> {
@@ -48,7 +52,12 @@ impl AllocationLedger {
 pub fn plan_buffers(weights: usize, kv_cache: usize) -> BufferPlan {
     let staging = PREFILL_CHUNK * 2560 * 4 * 4;
     let activations = PREFILL_CHUNK * 9216 * 4 * 2;
-    BufferPlan { weights, kv_cache, staging, activations }
+    BufferPlan {
+        weights,
+        kv_cache,
+        staging,
+        activations,
+    }
 }
 
 pub fn check_budget(plan: &BufferPlan, limit: usize) -> Result<AllocationLedger, String> {
@@ -57,7 +66,10 @@ pub fn check_budget(plan: &BufferPlan, limit: usize) -> Result<AllocationLedger,
     Ok(ledger)
 }
 
-pub fn plan_within_budget(plan: BufferPlan, limit: usize) -> Result<(BufferPlan, AllocationLedger), String> {
+pub fn plan_within_budget(
+    plan: BufferPlan,
+    limit: usize,
+) -> Result<(BufferPlan, AllocationLedger), String> {
     let ledger = check_budget(&plan, limit)?;
     Ok((plan, ledger))
 }

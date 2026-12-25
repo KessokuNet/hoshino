@@ -26,10 +26,18 @@ fn arg(handle: &cubecl_runtime::server::Handle, len: usize) -> BufferArg {
 }
 
 fn main() {
-    let path = PathBuf::from(std::env::args().nth(1).expect("usage: readbench <model.gguf>"));
+    let path = PathBuf::from(
+        std::env::args()
+            .nth(1)
+            .expect("usage: readbench <model.gguf>"),
+    );
     let gguf = loader::open_gguf(&path).unwrap();
     let c: Client = probe_client();
-    for name in ["blk.0.ffn_gate.weight", "blk.0.ffn_down.weight", "token_embd.weight"] {
+    for name in [
+        "blk.0.ffn_gate.weight",
+        "blk.0.ffn_down.weight",
+        "token_embd.weight",
+    ] {
         let t = gguf.tensor(name).unwrap();
         let bytes = gguf.read_tensor_bytes_at(t).unwrap();
         let mut padded = bytes.clone();

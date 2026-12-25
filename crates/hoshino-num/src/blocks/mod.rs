@@ -88,10 +88,14 @@ pub fn scale_min_k4(scales: &[u8], j: usize) -> (u8, u8) {
 
 /// Dequantize one packed row (`in_dim` elements of GGML `kind`) to f32.
 pub fn dequant_row(kind: u32, bytes: &[u8], in_dim: usize) -> Result<Vec<f32>, String> {
-    let need = row_bytes(kind, in_dim)
-        .ok_or_else(|| format!("unsupported ggml kind {kind} or in_dim {in_dim} not block-aligned"))?;
+    let need = row_bytes(kind, in_dim).ok_or_else(|| {
+        format!("unsupported ggml kind {kind} or in_dim {in_dim} not block-aligned")
+    })?;
     if bytes.len() < need {
-        return Err(format!("kind {kind} row of {in_dim} needs {need} bytes, got {}", bytes.len()));
+        return Err(format!(
+            "kind {kind} row of {in_dim} needs {need} bytes, got {}",
+            bytes.len()
+        ));
     }
     let mut out = vec![0.0f32; in_dim];
     match kind {
@@ -152,7 +156,10 @@ pub fn dequant_matvec_q4k(weights: &[u8], x: &[f32], out: &mut [f32]) -> Result<
         let row = &weights[r * nb * Q4_K_BLOCK_BYTES..(r + 1) * nb * Q4_K_BLOCK_BYTES];
         let mut acc = 0.0f32;
         for b in 0..nb {
-            dequant_q4_k(&row[b * Q4_K_BLOCK_BYTES..(b + 1) * Q4_K_BLOCK_BYTES], &mut block);
+            dequant_q4_k(
+                &row[b * Q4_K_BLOCK_BYTES..(b + 1) * Q4_K_BLOCK_BYTES],
+                &mut block,
+            );
             acc = dot_ordered(&block, &x[b * QK_K..(b + 1) * QK_K], acc);
         }
         out[r] = acc;
@@ -169,7 +176,10 @@ pub fn dequant_matvec_q8_0(weights: &[u8], x: &[f32], out: &mut [f32]) -> Result
         let row = &weights[r * nb * Q8_0_BLOCK_BYTES..(r + 1) * nb * Q8_0_BLOCK_BYTES];
         let mut acc = 0.0f32;
         for b in 0..nb {
-            dequant_q8_0(&row[b * Q8_0_BLOCK_BYTES..(b + 1) * Q8_0_BLOCK_BYTES], &mut block);
+            dequant_q8_0(
+                &row[b * Q8_0_BLOCK_BYTES..(b + 1) * Q8_0_BLOCK_BYTES],
+                &mut block,
+            );
             acc = dot_ordered(&block, &x[b * QK8_0..(b + 1) * QK8_0], acc);
         }
         out[r] = acc;
@@ -190,7 +200,11 @@ pub fn dequant_matmul_q4k(
     }
     let in_dim = x.len() / rows;
     if out.len() < rows * out_dim {
-        return Err(format!("out len {} < rows*out_dim {}", out.len(), rows * out_dim));
+        return Err(format!(
+            "out len {} < rows*out_dim {}",
+            out.len(),
+            rows * out_dim
+        ));
     }
     let mut row_out = vec![0.0f32; out_dim];
     for r in 0..rows {
@@ -209,11 +223,16 @@ fn dims_for(
 ) -> Result<(usize, usize), String> {
     let in_dim = x.len();
     if in_dim == 0 || in_dim % elems != 0 {
-        return Err(format!("in_dim {in_dim} not a multiple of block size {elems}"));
+        return Err(format!(
+            "in_dim {in_dim} not a multiple of block size {elems}"
+        ));
     }
     let row = in_dim / elems * block_bytes;
     if row == 0 || weights.len() % row != 0 {
-        return Err(format!("weights len {} not a multiple of row bytes {row}", weights.len()));
+        return Err(format!(
+            "weights len {} not a multiple of row bytes {row}",
+            weights.len()
+        ));
     }
     let out_dim = weights.len() / row;
     if out.len() < out_dim {
@@ -271,7 +290,9 @@ mod tests {
     fn q4_k_scales_above_4() {
         // j=4..7 read the top bits of scales[j-4] and low nibble of scales[j+4];
         // j=0 here only, so just check scale_min_k4 packing against ggml.
-        let scales: [u8; 12] = [0xFF, 0x00, 0x40, 0x80, 0xFF, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE];
+        let scales: [u8; 12] = [
+            0xFF, 0x00, 0x40, 0x80, 0xFF, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE,
+        ];
         assert_eq!(scale_min_k4(&scales, 0), (63, 63));
         // j=4: d = (scales[8]&0xF)|((scales[0]>>6)<<4) = 8|48=56; m = (scales[8]>>4)|((scales[4]>>6)<<4) = 7|48=55
         assert_eq!(scale_min_k4(&scales, 4), (56, 55));
@@ -384,7 +405,11 @@ mod tests {
         let mut out = [0.0f32; 1];
         dequant_matvec_q8_0(&b, &x, &mut out).unwrap();
         let row = dequant_row(ggml::Q8_0, &b, QK8_0).unwrap();
-        let expect: f32 = row.iter().zip(&x).map(|(w, v)| w * v).fold(0.0f32, |a, v| a + v);
+        let expect: f32 = row
+            .iter()
+            .zip(&x)
+            .map(|(w, v)| w * v)
+            .fold(0.0f32, |a, v| a + v);
         // fold order is sequential, same as fused
         assert_eq!(out[0].to_bits(), expect.to_bits());
     }
@@ -401,9 +426,15 @@ mod tests {
 
     #[test]
     fn scalar_rows() {
-        let f32row: Vec<u8> = [1.5f32, -2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let f32row: Vec<u8> = [1.5f32, -2.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
         assert_eq!(dequant_row(ggml::F32, &f32row, 2).unwrap(), vec![1.5, -2.0]);
-        let bf: Vec<u8> = [0x3f80u16, 0xbf80].iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bf: Vec<u8> = [0x3f80u16, 0xbf80]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
         assert_eq!(dequant_row(ggml::BF16, &bf, 2).unwrap(), vec![1.0, -1.0]);
         let h: Vec<u8> = [0x3c00u16].iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(dequant_row(ggml::F16, &h, 1).unwrap(), vec![1.0]);

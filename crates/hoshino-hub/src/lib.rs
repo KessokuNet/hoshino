@@ -98,8 +98,8 @@ impl ModelStore {
     pub fn from_env() -> Result<Self, String> {
         let client = HFClientSync::new().map_err(|e| format!("Hugging Face client: {e}"))?;
         let cache = hf_hub::resolve_cache_dir();
-        let offline = std::env::var("HOSHINO_OFFLINE").is_ok()
-            || std::env::var("HF_HUB_OFFLINE").is_ok();
+        let offline =
+            std::env::var("HOSHINO_OFFLINE").is_ok() || std::env::var("HF_HUB_OFFLINE").is_ok();
         Ok(Self {
             client,
             cache,

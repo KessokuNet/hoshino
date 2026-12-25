@@ -87,8 +87,8 @@ pub fn k4_scale_min(s0: u32, s1: u32, s2: u32, j: usize) -> (u32, u32) {
     } else {
         let sc = (k4_byte(s0, s1, s2, j + 4usize) & 0x0Fu32)
             | ((k4_byte(s0, s1, s2, j - 4usize) >> 6u32) << 4u32);
-        let mn = (k4_byte(s0, s1, s2, j + 4usize) >> 4u32)
-            | ((k4_byte(s0, s1, s2, j) >> 6u32) << 4u32);
+        let mn =
+            (k4_byte(s0, s1, s2, j + 4usize) >> 4u32) | ((k4_byte(s0, s1, s2, j) >> 6u32) << 4u32);
         (sc, mn)
     }
 }

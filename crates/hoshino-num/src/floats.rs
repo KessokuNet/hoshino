@@ -173,7 +173,10 @@ mod tests {
     #[test]
     fn f16_roundtrip() {
         for v in [0.0f32, 1.0, -2.5, 0.1, 65504.0] {
-            assert_eq!(F16::from_f32(v).to_f32().to_bits(), half_f16::from_f32(v).to_f32().to_bits());
+            assert_eq!(
+                F16::from_f32(v).to_f32().to_bits(),
+                half_f16::from_f32(v).to_f32().to_bits()
+            );
         }
         assert_eq!(f32_to_f16(1.0), 0x3c00);
         assert_eq!(F16::from_bits(0x3c00), F16(0x3c00));

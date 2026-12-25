@@ -1,12 +1,12 @@
-use hoshino_gguf::loader::{GgufFile, metadata_u64};
 use crate::ModelArch;
-use hoshino_kernels::ops::Ops;
-use hoshino_num::QuantFormat;
-use hoshino_kernels::quant;
 use cubecl::prelude::*;
 use cubecl_runtime::client::Client;
-use cubecl_runtime::server::Handle;
 use cubecl_runtime::runtime::Runtime as _;
+use cubecl_runtime::server::Handle;
+use hoshino_gguf::loader::{GgufFile, metadata_u64};
+use hoshino_kernels::ops::Ops;
+use hoshino_kernels::quant;
+use hoshino_num::QuantFormat;
 use std::collections::HashMap;
 use std::path::Path;
 use std::time::Instant;
@@ -193,8 +193,10 @@ pub fn vram_used_mb() -> f64 {
 impl Inference {
     pub fn load(path: &Path, gguf: &GgufFile, ctx: usize, eos_id: u32) -> Result<Self, String> {
         let client = Rt::client(&cubecl::wgpu::WgpuDevice::default());
-        let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        let map = unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("mmap {}: {e}", path.display()))?;
+        let file =
+            std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+        let map = unsafe { memmap2::Mmap::map(&file) }
+            .map_err(|e| format!("mmap {}: {e}", path.display()))?;
 
         let mut weights = HashMap::new();
         for t in &gguf.tensors {
@@ -204,7 +206,11 @@ impl Inference {
                 return Err(format!("tensor {} extends past file end", t.name));
             }
             let in_dim = t.shape[0] as usize;
-            let out_dim = if t.shape.len() > 1 { t.shape[1] as usize } else { 1 };
+            let out_dim = if t.shape.len() > 1 {
+                t.shape[1] as usize
+            } else {
+                1
+            };
             // One spare word past the tensor end: the Q6_K/Q8_0/Q4_0 block
             // loaders read across word boundaries (`hoshino_num::cube::word_at`).
             let mut padded = map[start..end].to_vec();
@@ -215,8 +221,9 @@ impl Inference {
                 t.name.clone(),
                 Weight {
                     handle,
-                    format: QuantFormat::from_kind(t.kind)
-                        .ok_or_else(|| format!("tensor {} has unsupported kind {}", t.name, t.kind))?,
+                    format: QuantFormat::from_kind(t.kind).ok_or_else(|| {
+                        format!("tensor {} has unsupported kind {}", t.name, t.kind)
+                    })?,
                     in_dim,
                     out_dim,
                     bytes: t.size as usize,
@@ -571,7 +578,15 @@ impl Inference {
         );
 
         let qscale = 1.0f32 / (GDN_DIM as f32).sqrt();
-        Ops::l2norm_heads(c, &self.conv_q, &self.gdn_q, N_K_HEADS, GDN_DIM, EPS, qscale);
+        Ops::l2norm_heads(
+            c,
+            &self.conv_q,
+            &self.gdn_q,
+            N_K_HEADS,
+            GDN_DIM,
+            EPS,
+            qscale,
+        );
         Ops::l2norm_heads(c, &self.conv_k, &self.gdn_k, N_K_HEADS, GDN_DIM, EPS, 1.0);
 
         Ops::gdn_gates(
@@ -618,7 +633,11 @@ impl Inference {
     }
 
     pub fn read_tok(&self) -> u32 {
-        let bytes: Vec<u8> = self.client.read_one(self.tok_out.clone()).map(|b| b.to_vec()).unwrap_or_default();
+        let bytes: Vec<u8> = self
+            .client
+            .read_one(self.tok_out.clone())
+            .map(|b| b.to_vec())
+            .unwrap_or_default();
         if bytes.len() >= 4 {
             u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
         } else {
@@ -627,7 +646,11 @@ impl Inference {
     }
 
     pub fn read_ids(&self) -> Vec<u32> {
-        let bytes: Vec<u8> = self.client.read_one(self.ids.clone()).map(|b| b.to_vec()).unwrap_or_default();
+        let bytes: Vec<u8> = self
+            .client
+            .read_one(self.ids.clone())
+            .map(|b| b.to_vec())
+            .unwrap_or_default();
         bytes
             .chunks_exact(4)
             .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
@@ -824,7 +847,6 @@ impl Inference {
 }
 
 pub use crate::GenReport;
-
 
 pub fn eos_from_gguf(gguf: &GgufFile) -> u32 {
     metadata_u64(&gguf.metadata, "tokenizer.ggml.eos_token_id").unwrap_or(248046) as u32

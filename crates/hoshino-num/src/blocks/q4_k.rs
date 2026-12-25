@@ -8,7 +8,7 @@
 
 use cubecl::prelude::*;
 
-use crate::blocks::{scale_min_k4, QK_K};
+use crate::blocks::{QK_K, scale_min_k4};
 use crate::cube::{f16_bits_to_f32, k4_scale_min};
 use crate::floats::f16_at;
 
@@ -129,7 +129,13 @@ pub fn load_q4k_chunk(w: &[Vector<u32, Const<4>>], base: usize, c: usize) -> Q4K
 impl Q4KChunk {
     /// Dot of the chunk's 32 elements against a Q8-quantized activation row
     /// (`y` int8 values in `i32` vectors, `ys` per-32-element block scales).
-    pub fn dot_q8(&self, y: &[Vector<i32, Const<4>>], ys: &[f32], xbase: usize, sbase: usize) -> f32 {
+    pub fn dot_q8(
+        &self,
+        y: &[Vector<i32, Const<4>>],
+        ys: &[f32],
+        xbase: usize,
+        sbase: usize,
+    ) -> f32 {
         let lo_off = usize::cast_from(self.lo_off);
         let off = (xbase + lo_off) / 4usize;
         let blk = sbase + lo_off / 32usize;
@@ -171,7 +177,13 @@ impl Q4KWord {
     /// Both sub-blocks accumulate as integers (the nibbles are never
     /// converted to float one by one): the super-scale/min pair only touches
     /// the two sums.
-    pub fn dot_q8(&self, y: &[Vector<i32, Const<4>>], ys: &[f32], xbase: usize, sbase: usize) -> f32 {
+    pub fn dot_q8(
+        &self,
+        y: &[Vector<i32, Const<4>>],
+        ys: &[f32],
+        xbase: usize,
+        sbase: usize,
+    ) -> f32 {
         let lo_off = usize::cast_from(self.lo_off);
         let off = (xbase + lo_off) / 4usize;
         let blk = sbase + lo_off / 32usize;
@@ -193,8 +205,7 @@ impl Q4KWord {
             s2_lo += ylo;
             s2_hi += yhi;
         }
-        ys[blk]
-            * (self.d_lo * f32::cast_from(s1_lo) - self.m_lo * f32::cast_from(s2_lo))
+        ys[blk] * (self.d_lo * f32::cast_from(s1_lo) - self.m_lo * f32::cast_from(s2_lo))
             + ys[blk + 1usize]
                 * (self.d_hi * f32::cast_from(s1_hi) - self.m_hi * f32::cast_from(s2_hi))
     }

@@ -28,7 +28,8 @@ impl ChatMessage {
 }
 
 /// ChatML fallback for a GGUF that carries no `tokenizer.chat_template`.
-pub const DEFAULT_CHAT_TEMPLATE: &str = "{% for message in messages %}<|im_start|>{{ message.role }}
+pub const DEFAULT_CHAT_TEMPLATE: &str =
+    "{% for message in messages %}<|im_start|>{{ message.role }}
 {{ message.content }}<|im_end|>
 {% endfor %}{% if add_generation_prompt %}<|im_start|>assistant
 {% endif %}";
@@ -140,13 +141,12 @@ mod tests {
     fn fallback_template_is_chatml() {
         let t = ChatTemplate::new(DEFAULT_CHAT_TEMPLATE.to_string()).unwrap();
         let out = t
-            .render(
-                &[ChatMessage::new("user", "hi")],
-                true,
-                false,
-            )
+            .render(&[ChatMessage::new("user", "hi")], true, false)
             .unwrap();
-        assert_eq!(out, "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n");
+        assert_eq!(
+            out,
+            "<|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+        );
     }
 
     #[test]
@@ -155,7 +155,10 @@ mod tests {
             std::env::var("HOSHINO_Q4K_GGUF").unwrap_or_else(|_| DEFAULT_MODEL.into()),
         );
         if !path.exists() {
-            eprintln!("skipping chat template check: {} not present", path.display());
+            eprintln!(
+                "skipping chat template check: {} not present",
+                path.display()
+            );
             return;
         }
         let file = hoshino_gguf::open_gguf(&path).expect("open real GGUF");

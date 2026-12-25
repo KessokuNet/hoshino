@@ -3,12 +3,10 @@
 
 use cubecl::prelude::*;
 use cubecl_runtime::client::Client;
-use cubecl_runtime::runtime::Runtime as _;
 use cubecl_runtime::server::Handle;
 
 use hoshino_num::{
-    QuantFormat, load_q4_0_word, load_q4k_chunk, load_q5k_chunk, load_q6k_word,
-    load_q8_0_word,
+    QuantFormat, load_q4_0_word, load_q4k_chunk, load_q5k_chunk, load_q6k_word, load_q8_0_word,
 };
 
 /// Rows a single matvec workgroup computes: one 64-lane plane per row, four
@@ -52,7 +50,11 @@ pub fn matvec_q4k(
     if row < out_dim {
         // Clamp the second row so a trailing odd row reuses the last one
         // instead of reading past the tensor.
-        let row2 = if row + 1usize < out_dim { row + 1usize } else { row };
+        let row2 = if row + 1usize < out_dim {
+            row + 1usize
+        } else {
+            row
+        };
         let nb = in_dim / 256usize;
         let base0 = row * nb * 9usize;
         let base1 = row2 * nb * 9usize;
@@ -94,7 +96,11 @@ pub fn matvec_q5k(
     if row < out_dim {
         // Clamp the second row so a trailing odd row reuses the last one
         // instead of reading past the tensor.
-        let row2 = if row + 1usize < out_dim { row + 1usize } else { row };
+        let row2 = if row + 1usize < out_dim {
+            row + 1usize
+        } else {
+            row
+        };
         let nb = in_dim / 256usize;
         let base0 = row * nb * 11usize;
         let base1 = row2 * nb * 11usize;
@@ -145,8 +151,10 @@ pub fn matvec_q6k(
             let blk = wi / 32usize;
             let wi0 = wi % 32usize;
             let blk_off = blk * 210usize;
-            acc0 += load_q6k_word(w, base0 + blk_off, wi0).dot_q8(y, ys, blk * 256usize, blk * 8usize);
-            acc1 += load_q6k_word(w, base1 + blk_off, wi0).dot_q8(y, ys, blk * 256usize, blk * 8usize);
+            acc0 +=
+                load_q6k_word(w, base0 + blk_off, wi0).dot_q8(y, ys, blk * 256usize, blk * 8usize);
+            acc1 +=
+                load_q6k_word(w, base1 + blk_off, wi0).dot_q8(y, ys, blk * 256usize, blk * 8usize);
             wi += 64usize;
         }
         let s0 = plane_sum(acc0);
@@ -169,23 +177,31 @@ pub fn matvec_q8_0(
 ) {
     let tid = UNIT_POS_X as usize;
     let lane = tid % 64usize;
-    let row = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
         * ROWS_PER_GROUP
-        + tid / 64usize;
+        + tid / 64usize)
+        * ROWS_PER_LANE;
     if row < out_dim {
+        let row2 = clamp_row(row + 1usize, out_dim);
         let nb = in_dim / 32usize;
-        let rowbase = row * nb * 34usize;
-        let mut acc = 0.0f32;
+        let base0 = row * nb * 34usize;
+        let base1 = row2 * nb * 34usize;
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
         let mut wi = lane;
         while wi < nb * 8usize {
             let b = wi / 8usize;
-            let wd = load_q8_0_word(w, rowbase + b * 34usize, wi % 8usize);
-            acc += wd.dot_q8(y, ys, b * 32usize, b);
+            let wi0 = wi % 8usize;
+            let blk_off = b * 34usize;
+            acc0 += load_q8_0_word(w, base0 + blk_off, wi0).dot_q8(y, ys, b * 32usize, b);
+            acc1 += load_q8_0_word(w, base1 + blk_off, wi0).dot_q8(y, ys, b * 32usize, b);
             wi += 64usize;
         }
-        let s = plane_sum(acc);
+        let s0 = plane_sum(acc0);
+        let s1 = plane_sum(acc1);
         if lane == 0usize {
-            out[row] = s;
+            out[row] = s0;
+            out[row2] = s1;
         }
     }
 }
@@ -201,23 +217,31 @@ pub fn matvec_q4_0(
 ) {
     let tid = UNIT_POS_X as usize;
     let lane = tid % 64usize;
-    let row = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
         * ROWS_PER_GROUP
-        + tid / 64usize;
+        + tid / 64usize)
+        * ROWS_PER_LANE;
     if row < out_dim {
+        let row2 = clamp_row(row + 1usize, out_dim);
         let nb = in_dim / 32usize;
-        let rowbase = row * nb * 18usize;
-        let mut acc = 0.0f32;
+        let base0 = row * nb * 18usize;
+        let base1 = row2 * nb * 18usize;
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
         let mut wi = lane;
         while wi < nb * 4usize {
             let b = wi / 4usize;
-            let wd = load_q4_0_word(w, rowbase + b * 18usize, wi % 4usize);
-            acc += wd.dot_q8(y, ys, b * 32usize, b);
+            let wi0 = wi % 4usize;
+            let blk_off = b * 18usize;
+            acc0 += load_q4_0_word(w, base0 + blk_off, wi0).dot_q8(y, ys, b * 32usize, b);
+            acc1 += load_q4_0_word(w, base1 + blk_off, wi0).dot_q8(y, ys, b * 32usize, b);
             wi += 64usize;
         }
-        let s = plane_sum(acc);
+        let s0 = plane_sum(acc0);
+        let s1 = plane_sum(acc1);
         if lane == 0usize {
-            out[row] = s;
+            out[row] = s0;
+            out[row2] = s1;
         }
     }
 }
@@ -226,8 +250,7 @@ pub fn matvec_q4_0(
 pub fn matvec_f32(w: &[f32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim: usize) {
     let tid = UNIT_POS_X as usize;
     let lane = tid % 64usize;
-    let row = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
-        * ROWS_PER_GROUP
+    let row = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * ROWS_PER_GROUP
         + tid / 64usize;
     if row < out_dim {
         let rowbase = row * in_dim;
@@ -254,6 +277,261 @@ pub fn embed_q6k(ids: &[u32], idx: usize, w: &[u32], out: &mut [f32], dim: usize
         let b = i / 32usize;
         let wd = load_q6k_word(w, row * nb * 210usize + b * 210usize, i % 32usize);
         wd.store(out, b * 256usize);
+    }
+}
+
+/// Batched Q4_K matvec: one output row per (row, token) pair. `y`/`ys` hold
+/// `m` Q8-quantized activation vectors laid out contiguously (`token * in_dim`
+/// / `token * in_dim/32`). For `m == 1` this is the decode GEMV path; for
+/// larger `m` it gives prefill a real matmul-shaped launch (weight reads are
+/// shared across tokens by the cache, and the launch amortizes dispatch).
+#[cube(launch)]
+pub fn matmul_q4k(
+    w: &[Vector<u32, Const<4>>],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let tok = CUBE_POS_Z as usize;
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+        * ROWS_PER_GROUP
+        + tid / 64usize)
+        * ROWS_PER_LANE;
+    if row < out_dim && tok < m {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        let nb = in_dim / 256usize;
+        let base0 = row * nb * 9usize;
+        let base1 = row2 * nb * 9usize;
+        let chunk = lane % 8usize;
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut b = lane / 8usize;
+        let xbase = tok * in_dim;
+        let sbase = tok * (in_dim / 32usize);
+        while b < nb {
+            let wd0 = load_q4k_chunk(w, base0 + b * 9usize, chunk);
+            let wd1 = load_q4k_chunk(w, base1 + b * 9usize, chunk);
+            acc0 += wd0.dot_q8(y, ys, xbase + b * 256usize, sbase + b * 8usize);
+            acc1 += wd1.dot_q8(y, ys, xbase + b * 256usize, sbase + b * 8usize);
+            b += 8usize;
+        }
+        let s0 = plane_sum(acc0);
+        let s1 = plane_sum(acc1);
+        if lane == 0usize {
+            out[tok * out_dim + row] = s0;
+            out[tok * out_dim + row2] = s1;
+        }
+    }
+}
+
+#[cube(launch)]
+pub fn matmul_q5k(
+    w: &[Vector<u32, Const<4>>],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let tok = CUBE_POS_Z as usize;
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+        * ROWS_PER_GROUP
+        + tid / 64usize)
+        * ROWS_PER_LANE;
+    if row < out_dim && tok < m {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        let nb = in_dim / 256usize;
+        let base0 = row * nb * 11usize;
+        let base1 = row2 * nb * 11usize;
+        let chunk = lane % 8usize;
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut b = lane / 8usize;
+        let xbase = tok * in_dim;
+        let sbase = tok * (in_dim / 32usize);
+        while b < nb {
+            let wd0 = load_q5k_chunk(w, base0 + b * 11usize, chunk);
+            let wd1 = load_q5k_chunk(w, base1 + b * 11usize, chunk);
+            acc0 += wd0.dot_q8(y, ys, xbase + b * 256usize, sbase + b * 8usize);
+            acc1 += wd1.dot_q8(y, ys, xbase + b * 256usize, sbase + b * 8usize);
+            b += 8usize;
+        }
+        let s0 = plane_sum(acc0);
+        let s1 = plane_sum(acc1);
+        if lane == 0usize {
+            out[tok * out_dim + row] = s0;
+            out[tok * out_dim + row2] = s1;
+        }
+    }
+}
+
+#[cube(launch)]
+pub fn matmul_q6k(
+    w: &[u32],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let tok = CUBE_POS_Z as usize;
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+        * ROWS_PER_GROUP
+        + tid / 64usize)
+        * ROWS_PER_LANE;
+    if row < out_dim && tok < m {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        let nb = in_dim / 256usize;
+        let base0 = row * nb * 210usize;
+        let base1 = row2 * nb * 210usize;
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut wi = lane;
+        let xbase = tok * in_dim;
+        let sbase = tok * (in_dim / 32usize);
+        while wi < nb * 32usize {
+            let blk = wi / 32usize;
+            let wi0 = wi % 32usize;
+            let blk_off = blk * 210usize;
+            acc0 += load_q6k_word(w, base0 + blk_off, wi0).dot_q8(
+                y,
+                ys,
+                xbase + blk * 256usize,
+                sbase + blk * 8usize,
+            );
+            acc1 += load_q6k_word(w, base1 + blk_off, wi0).dot_q8(
+                y,
+                ys,
+                xbase + blk * 256usize,
+                sbase + blk * 8usize,
+            );
+            wi += 64usize;
+        }
+        let s0 = plane_sum(acc0);
+        let s1 = plane_sum(acc1);
+        if lane == 0usize {
+            out[tok * out_dim + row] = s0;
+            out[tok * out_dim + row2] = s1;
+        }
+    }
+}
+
+#[cube(launch)]
+pub fn matmul_q8_0(
+    w: &[u32],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let tok = CUBE_POS_Z as usize;
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+        * ROWS_PER_GROUP
+        + tid / 64usize)
+        * ROWS_PER_LANE;
+    if row < out_dim && tok < m {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        let nb = in_dim / 32usize;
+        let base0 = row * nb * 34usize;
+        let base1 = row2 * nb * 34usize;
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut wi = lane;
+        let xbase = tok * in_dim;
+        let sbase = tok * (in_dim / 32usize);
+        while wi < nb * 8usize {
+            let b = wi / 8usize;
+            let wi0 = wi % 8usize;
+            let blk_off = b * 34usize;
+            acc0 += load_q8_0_word(w, base0 + blk_off, wi0).dot_q8(
+                y,
+                ys,
+                xbase + b * 32usize,
+                sbase + b,
+            );
+            acc1 += load_q8_0_word(w, base1 + blk_off, wi0).dot_q8(
+                y,
+                ys,
+                xbase + b * 32usize,
+                sbase + b,
+            );
+            wi += 64usize;
+        }
+        let s0 = plane_sum(acc0);
+        let s1 = plane_sum(acc1);
+        if lane == 0usize {
+            out[tok * out_dim + row] = s0;
+            out[tok * out_dim + row2] = s1;
+        }
+    }
+}
+
+#[cube(launch)]
+pub fn matmul_q4_0(
+    w: &[u32],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let tok = CUBE_POS_Z as usize;
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+        * ROWS_PER_GROUP
+        + tid / 64usize)
+        * ROWS_PER_LANE;
+    if row < out_dim && tok < m {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        let nb = in_dim / 32usize;
+        let base0 = row * nb * 18usize;
+        let base1 = row2 * nb * 18usize;
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut wi = lane;
+        let xbase = tok * in_dim;
+        let sbase = tok * (in_dim / 32usize);
+        while wi < nb * 4usize {
+            let b = wi / 4usize;
+            let wi0 = wi % 4usize;
+            let blk_off = b * 18usize;
+            acc0 += load_q4_0_word(w, base0 + blk_off, wi0).dot_q8(
+                y,
+                ys,
+                xbase + b * 32usize,
+                sbase + b,
+            );
+            acc1 += load_q4_0_word(w, base1 + blk_off, wi0).dot_q8(
+                y,
+                ys,
+                xbase + b * 32usize,
+                sbase + b,
+            );
+            wi += 64usize;
+        }
+        let s0 = plane_sum(acc0);
+        let s1 = plane_sum(acc1);
+        if lane == 0usize {
+            out[tok * out_dim + row] = s0;
+            out[tok * out_dim + row2] = s1;
+        }
     }
 }
 
@@ -294,14 +572,7 @@ pub fn rms_norm_heads(
 
 /// Per-head L2 norm followed by a fixed scale: one 64-lane plane per head.
 #[cube(launch)]
-pub fn l2norm_heads(
-    x: &[f32],
-    out: &mut [f32],
-    n_heads: usize,
-    dim: usize,
-    eps: f32,
-    scale: f32,
-) {
+pub fn l2norm_heads(x: &[f32], out: &mut [f32], n_heads: usize, dim: usize, eps: f32, scale: f32) {
     let h = CUBE_POS_X as usize;
     let lane = UNIT_POS_X as usize;
     if h < n_heads {
@@ -357,7 +628,11 @@ pub fn rope_apply(
         let h = i / pairs;
         let p = i % pairs;
         let base = h * head_dim;
-        let theta = f32::cast_from(pos) / f32::powf(freq_base, 2.0f32 * f32::cast_from(p) / f32::cast_from(rope_dim));
+        let theta = f32::cast_from(pos)
+            / f32::powf(
+                freq_base,
+                2.0f32 * f32::cast_from(p) / f32::cast_from(rope_dim),
+            );
         let c = f32::cos(theta);
         let s = f32::sin(theta);
         let x0 = x[base + p];
@@ -668,12 +943,7 @@ pub fn argmax1(logits: &[f32], vals: &mut [f32], idxs: &mut [u32], n: usize, chu
 }
 
 #[cube(launch)]
-pub fn argmax2(
-    vals: &[f32],
-    idxs: &[u32],
-    tok_out: &mut [u32],
-    chunks: usize,
-) {
+pub fn argmax2(vals: &[f32], idxs: &[u32], tok_out: &mut [u32], chunks: usize) {
     let c = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
     if c == 0usize {
         let mut best = vals[0];
@@ -710,11 +980,7 @@ pub fn zero_fill(buf: &mut [f32], n: usize) {
 /// instead of reading past the weights.
 #[cube]
 fn clamp_row(row: usize, out_dim: usize) -> usize {
-    if row < out_dim {
-        row
-    } else {
-        out_dim - 1usize
-    }
+    if row < out_dim { row } else { out_dim - 1usize }
 }
 
 fn grid(n: usize) -> (CubeCount, CubeDim) {
@@ -833,6 +1099,129 @@ fn launch_matvec(
     }
 }
 
+fn launch_matmul_q4k(
+    client: &Client,
+    w: &Handle,
+    y: &Handle,
+    ys: &Handle,
+    out: &Handle,
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+) {
+    let groups = out_dim.div_ceil(ROWS_PER_GROUP * ROWS_PER_LANE);
+    let gx = groups.min(65535);
+    let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, m as u32);
+    let dim = CubeDim::new_1d(64 * ROWS_PER_GROUP as u32);
+    let vectors = out_dim * QuantFormat::Q4_K.row_vectors(in_dim);
+    unsafe {
+        matmul_q4k::launch(
+            client,
+            count,
+            dim,
+            arg(w, vectors),
+            arg(y, in_dim * m),
+            arg(ys, in_dim / 32 * m),
+            arg(out, out_dim * m),
+            out_dim,
+            in_dim,
+            m,
+        );
+    }
+}
+
+fn launch_matmul(
+    client: &Client,
+    fmt: QuantFormat,
+    w: &Handle,
+    y: &Handle,
+    ys: &Handle,
+    out: &Handle,
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+) {
+    let groups = out_dim.div_ceil(ROWS_PER_GROUP * ROWS_PER_LANE);
+    let gx = groups.min(65535);
+    let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, m as u32);
+    let dim = CubeDim::new_1d(64 * ROWS_PER_GROUP as u32);
+    let words = out_dim * fmt.row_words(in_dim);
+    let vectors = out_dim * fmt.row_vectors(in_dim);
+    unsafe {
+        match fmt {
+            QuantFormat::Q4_K => matmul_q4k::launch(
+                client,
+                count,
+                dim,
+                arg(w, vectors),
+                arg(y, in_dim * m),
+                arg(ys, in_dim / 32 * m),
+                arg(out, out_dim * m),
+                out_dim,
+                in_dim,
+                m,
+            ),
+            QuantFormat::Q5_K => matmul_q5k::launch(
+                client,
+                count,
+                dim,
+                arg(w, vectors),
+                arg(y, in_dim * m),
+                arg(ys, in_dim / 32 * m),
+                arg(out, out_dim * m),
+                out_dim,
+                in_dim,
+                m,
+            ),
+            QuantFormat::Q6_K => matmul_q6k::launch(
+                client,
+                count,
+                dim,
+                arg(w, words),
+                arg(y, in_dim * m),
+                arg(ys, in_dim / 32 * m),
+                arg(out, out_dim * m),
+                out_dim,
+                in_dim,
+                m,
+            ),
+            QuantFormat::Q8_0 => matmul_q8_0::launch(
+                client,
+                count,
+                dim,
+                arg(w, words),
+                arg(y, in_dim * m),
+                arg(ys, in_dim / 32 * m),
+                arg(out, out_dim * m),
+                out_dim,
+                in_dim,
+                m,
+            ),
+            QuantFormat::Q4_0 => matmul_q4_0::launch(
+                client,
+                count,
+                dim,
+                arg(w, words),
+                arg(y, in_dim * m),
+                arg(ys, in_dim / 32 * m),
+                arg(out, out_dim * m),
+                out_dim,
+                in_dim,
+                m,
+            ),
+            // F32: no batched kernel yet; decode stays GEMV and prefill can fall back.
+            QuantFormat::F32 => {
+                let _ = (client, w, y, ys, out, out_dim, in_dim, m);
+                panic!("batched matmul not implemented for F32");
+            }
+            _ => {
+                let _ = (client, w, y, ys, out, out_dim, in_dim, m);
+                panic!("batched matmul not implemented for this format");
+            }
+        };
+    }
+}
+
 pub struct Ops;
 
 impl Ops {
@@ -853,8 +1242,40 @@ impl Ops {
         launch_matvec(client, fmt, w, y, ys, out, out_dim, in_dim);
     }
 
-    /// Q8-quantize `n` activation values (a multiple of 32) into `y` (int8 in
-    /// i32 lanes) and `ys` (one f32 scale per 32-element block).
+    /// Batched quantized matvec (prefill GEMM shape): `out[t * out_dim + r] =
+    /// dot(dequant(w row r), y[t])` for `m` activation vectors laid out
+    /// contiguously in `y` / `ys` (token-major). `m == 1` is equivalent to the
+    /// decode GEMV path; decode keeps using `matvec`/per-token calls.
+    pub fn matmul(
+        client: &Client,
+        fmt: QuantFormat,
+        w: &Handle,
+        y: &Handle,
+        ys: &Handle,
+        out: &Handle,
+        out_dim: usize,
+        in_dim: usize,
+        m: usize,
+    ) {
+        launch_matmul(client, fmt, w, y, ys, out, out_dim, in_dim, m);
+    }
+
+    /// Q4_K-only convenience wrapper (used by early perf probes).
+    pub fn matmul_q4k(
+        client: &Client,
+        w: &Handle,
+        y: &Handle,
+        ys: &Handle,
+        out: &Handle,
+        out_dim: usize,
+        in_dim: usize,
+        m: usize,
+    ) {
+        launch_matmul_q4k(client, w, y, ys, out, out_dim, in_dim, m);
+    }
+
+    /// Q8-quantize `n` activation values (a multiple of 32) into `y` (int8
+    /// in i32 lanes) and `ys` (one f32 scale per 32-element block).
     pub fn quantize_q8(client: &Client, x: &Handle, y: &Handle, ys: &Handle, n: usize) {
         let (count, block) = grid(n / 32);
         unsafe {
@@ -923,7 +1344,15 @@ impl Ops {
         }
     }
 
-    pub fn l2norm_heads(client: &Client, x: &Handle, out: &Handle, n_heads: usize, dim: usize, eps: f32, scale: f32) {
+    pub fn l2norm_heads(
+        client: &Client,
+        x: &Handle,
+        out: &Handle,
+        n_heads: usize,
+        dim: usize,
+        eps: f32,
+        scale: f32,
+    ) {
         let count = CubeCount::Static(n_heads as u32, 1, 1);
         let block = CubeDim::new_1d(64);
         unsafe {
@@ -951,7 +1380,15 @@ impl Ops {
     pub fn swiglu(client: &Client, gate: &Handle, up: &Handle, out: &Handle, n: usize) {
         let (count, block) = grid(n);
         unsafe {
-            swiglu::launch(client, count, block, arg(gate, n), arg(up, n), arg(out, n), n);
+            swiglu::launch(
+                client,
+                count,
+                block,
+                arg(gate, n),
+                arg(up, n),
+                arg(out, n),
+                n,
+            );
         }
     }
 
@@ -1042,7 +1479,13 @@ impl Ops {
         }
     }
 
-    pub fn attn_softmax(client: &Client, scores: &Handle, n_heads: usize, seq_len: usize, ctx: usize) {
+    pub fn attn_softmax(
+        client: &Client,
+        scores: &Handle,
+        n_heads: usize,
+        seq_len: usize,
+        ctx: usize,
+    ) {
         let (count, block) = grid(n_heads);
         unsafe {
             attn_softmax::launch(
@@ -1087,7 +1530,14 @@ impl Ops {
         }
     }
 
-    pub fn attn_gate(client: &Client, attn: &Handle, qfull: &Handle, out: &Handle, n_heads: usize, head_dim: usize) {
+    pub fn attn_gate(
+        client: &Client,
+        attn: &Handle,
+        qfull: &Handle,
+        out: &Handle,
+        n_heads: usize,
+        head_dim: usize,
+    ) {
         let total = n_heads * head_dim;
         let (count, block) = grid(total);
         unsafe {

@@ -7,7 +7,7 @@
 // read the same block layouts (consts from `hoshino-num`).
 
 pub use hoshino_num::{
-    Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK8_0, QK_K,
+    Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK_K, QK8_0,
     dequant_q4_k, dequant_q5_k, dequant_q6_k, dequant_q8_0, f16_at, f16_to_f32, scale_min_k4,
 };
 
@@ -78,10 +78,27 @@ mod tests {
         let ys = client.empty(8 * 4);
         let out = client.empty(2 * 4);
         crate::ops::Ops::quantize_q8(&client, &xh, &y, &ys, 256);
-        crate::ops::Ops::matvec(&client, hoshino_num::QuantFormat::Q4_K, &w, &y, &ys, &out, 2, 256);
+        crate::ops::Ops::matvec(
+            &client,
+            hoshino_num::QuantFormat::Q4_K,
+            &w,
+            &y,
+            &ys,
+            &out,
+            2,
+            256,
+        );
         let got: Vec<u8> = client.read_one(out).expect("read out").to_vec();
-        let got: Vec<f32> = got.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
-        assert_eq!(got.len(), 2, "cube Vulkan matvec produced {} values", got.len());
+        let got: Vec<f32> = got
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        assert_eq!(
+            got.len(),
+            2,
+            "cube Vulkan matvec produced {} values",
+            got.len()
+        );
 
         let row = hoshino_num::dequant_row(hoshino_num::ggml::Q4_K, &blk, 256).unwrap();
         let abs: f32 = row.iter().zip(&x).map(|(w, v)| (w * v).abs()).sum();

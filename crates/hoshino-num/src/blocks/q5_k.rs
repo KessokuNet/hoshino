@@ -7,7 +7,7 @@
 
 use cubecl::prelude::*;
 
-use crate::blocks::{scale_min_k4, QK_K};
+use crate::blocks::{QK_K, scale_min_k4};
 use crate::cube::{f16_bits_to_f32, k4_scale_min};
 use crate::floats::f16_at;
 
@@ -142,7 +142,13 @@ pub fn load_q5k_chunk(w: &[Vector<u32, Const<4>>], base: usize, c: usize) -> Q5K
 #[cube]
 impl Q5KChunk {
     /// Dot of the chunk's 32 elements against a Q8-quantized activation row.
-    pub fn dot_q8(&self, y: &[Vector<i32, Const<4>>], ys: &[f32], xbase: usize, sbase: usize) -> f32 {
+    pub fn dot_q8(
+        &self,
+        y: &[Vector<i32, Const<4>>],
+        ys: &[f32],
+        xbase: usize,
+        sbase: usize,
+    ) -> f32 {
         let lo_off = usize::cast_from(self.lo_off);
         let off = (xbase + lo_off) / 4usize;
         let blk = sbase + lo_off / 32usize;
@@ -160,9 +166,8 @@ impl Q5KChunk {
             for e in 0..4usize {
                 let sh = u32::cast_from(e * 8usize);
                 let b = (bh >> sh) & 0xFFu32;
-                let qlo = i32::cast_from(
-                    ((qw >> sh) & 0x0Fu32) + 16u32 * ((b >> self.slot) & 1u32),
-                );
+                let qlo =
+                    i32::cast_from(((qw >> sh) & 0x0Fu32) + 16u32 * ((b >> self.slot) & 1u32));
                 let qhi = i32::cast_from(
                     ((qw >> (sh + 4u32)) & 0x0Fu32) + 16u32 * ((b >> (self.slot + 1u32)) & 1u32),
                 );
@@ -186,7 +191,13 @@ impl Q5KWord {
     /// (`y` int8 values in `i32`, `ys` per-32-element block scales); `xbase`
     /// and `sbase` locate the block's element 0 in `y` and its first block
     /// scale in `ys`. Both sub-blocks accumulate as integers.
-    pub fn dot_q8(&self, y: &[Vector<i32, Const<4>>], ys: &[f32], xbase: usize, sbase: usize) -> f32 {
+    pub fn dot_q8(
+        &self,
+        y: &[Vector<i32, Const<4>>],
+        ys: &[f32],
+        xbase: usize,
+        sbase: usize,
+    ) -> f32 {
         let lo_off = usize::cast_from(self.lo_off);
         let off = (xbase + lo_off) / 4usize;
         let blk = sbase + lo_off / 32usize;
@@ -200,9 +211,8 @@ impl Q5KWord {
         for k in 0..4usize {
             let sh = u32::cast_from(k * 8usize);
             let bh = (self.qh >> sh) & 0xFFu32;
-            let qlo = i32::cast_from(
-                ((self.q >> sh) & 0x0Fu32) + 16u32 * ((bh >> self.slot) & 1u32),
-            );
+            let qlo =
+                i32::cast_from(((self.q >> sh) & 0x0Fu32) + 16u32 * ((bh >> self.slot) & 1u32));
             let qhi = i32::cast_from(
                 ((self.q >> (sh + 4u32)) & 0x0Fu32) + 16u32 * ((bh >> (self.slot + 1u32)) & 1u32),
             );
@@ -213,8 +223,7 @@ impl Q5KWord {
             s2_lo += ylo;
             s2_hi += yhi;
         }
-        ys[blk]
-            * (self.d_lo * f32::cast_from(s1_lo) - self.m_lo * f32::cast_from(s2_lo))
+        ys[blk] * (self.d_lo * f32::cast_from(s1_lo) - self.m_lo * f32::cast_from(s2_lo))
             + ys[blk + 1usize]
                 * (self.d_hi * f32::cast_from(s1_hi) - self.m_hi * f32::cast_from(s2_hi))
     }

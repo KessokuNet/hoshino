@@ -1,5 +1,5 @@
-pub mod quant;
 pub mod ops;
+pub mod quant;
 pub use ops::Ops;
 
 pub fn probe_client() -> cubecl_runtime::client::Client {

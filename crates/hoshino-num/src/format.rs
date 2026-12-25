@@ -11,8 +11,8 @@
 //! tile-quant schemes that library implements.
 
 use crate::blocks::{
-    Q4_0_BLOCK_BYTES, Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK4_0,
-    QK8_0, QK_K, ggml,
+    Q4_0_BLOCK_BYTES, Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK_K,
+    QK4_0, QK8_0, ggml,
 };
 
 /// A packed weight format: `ggml_type` id, name, and its block geometry.
@@ -38,7 +38,12 @@ impl QuantFormat {
     pub const Q5_K: Self = Self::new(ggml::Q5_K, "Q5_K", QK_K, Q5_K_BLOCK_BYTES);
     pub const Q6_K: Self = Self::new(ggml::Q6_K, "Q6_K", QK_K, Q6_K_BLOCK_BYTES);
 
-    pub const fn new(kind: u32, name: &'static str, block_elems: usize, block_bytes: usize) -> Self {
+    pub const fn new(
+        kind: u32,
+        name: &'static str,
+        block_elems: usize,
+        block_bytes: usize,
+    ) -> Self {
         Self {
             kind,
             name,

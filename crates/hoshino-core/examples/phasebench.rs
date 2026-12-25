@@ -153,7 +153,9 @@ fn main() {
         Ops::gdn_gates(&c, &inv, &inv, &scale, &scale, &inv, &beta, N_V_HEADS);
     });
     let gdn = bench!(attn_ms, 100, RECURRENT_LAYERS, {
-        Ops::gdn_step(&c, &gq, &gk, &cv, &state, &gy, &inv, &beta, N_V_HEADS, GDN_DIM);
+        Ops::gdn_step(
+            &c, &gq, &gk, &cv, &state, &gy, &inv, &beta, N_V_HEADS, GDN_DIM,
+        );
     });
     let gnorm = bench!(attn_ms, 100, RECURRENT_LAYERS, {
         Ops::gdn_norm(&c, &gy, &inv, &qnormw, &gy, &gy, N_V_HEADS, GDN_DIM, 1e-6);
@@ -165,13 +167,17 @@ fn main() {
         Ops::kv_store(&c, &kraw, &vattn, &kcache, &vcache, 5, N_KV, HEAD_DIM, ctx);
     });
     let ascore = bench!(attn_ms, 100, FULL_LAYERS, {
-        Ops::attn_scores(&c, &qnorm, &kcache, &scores, N_HEADS, N_KV, HEAD_DIM, 64, ctx, 0.0625);
+        Ops::attn_scores(
+            &c, &qnorm, &kcache, &scores, N_HEADS, N_KV, HEAD_DIM, 64, ctx, 0.0625,
+        );
     });
     let asoft = bench!(attn_ms, 100, FULL_LAYERS, {
         Ops::attn_softmax(&c, &scores, N_HEADS, 64, ctx);
     });
     let aout = bench!(attn_ms, 100, FULL_LAYERS, {
-        Ops::attn_output(&c, &scores, &vcache, &attn_raw, N_HEADS, N_KV, HEAD_DIM, 64, ctx);
+        Ops::attn_output(
+            &c, &scores, &vcache, &attn_raw, N_HEADS, N_KV, HEAD_DIM, 64, ctx,
+        );
     });
     let agate = bench!(attn_ms, 100, FULL_LAYERS, {
         Ops::attn_gate(&c, &attn_raw, &qfull, &attn_gated, N_HEADS, HEAD_DIM);
@@ -179,10 +185,25 @@ fn main() {
 
     let total = matvec_ms + attn_ms + other_ms;
     println!("token budget (ctx={ctx}, 24 recurrent + 8 full-attn layers)");
-    println!("  matvec (weights)      {:8.2} ms  {:5.1}%", matvec_ms, 100.0 * matvec_ms / total);
-    println!("  attention + gdn       {:8.2} ms  {:5.1}%", attn_ms, 100.0 * attn_ms / total);
-    println!("  norms + other         {:8.2} ms  {:5.1}%", other_ms, 100.0 * other_ms / total);
-    println!("  total                 {:8.2} ms  (echoes decode_ms_per_tok)", total);
+    println!(
+        "  matvec (weights)      {:8.2} ms  {:5.1}%",
+        matvec_ms,
+        100.0 * matvec_ms / total
+    );
+    println!(
+        "  attention + gdn       {:8.2} ms  {:5.1}%",
+        attn_ms,
+        100.0 * attn_ms / total
+    );
+    println!(
+        "  norms + other         {:8.2} ms  {:5.1}%",
+        other_ms,
+        100.0 * other_ms / total
+    );
+    println!(
+        "  total                 {:8.2} ms  (echoes decode_ms_per_tok)",
+        total
+    );
     println!(
         "  per-op: rms {rms:.4} quant {quant:.4} swiglu {swiglu:.4} add {add:.4} \
          conv {conv:.4} l2 {l2:.4} gates {gates:.4} gdn {gdn:.4} gnorm {gnorm:.4} \

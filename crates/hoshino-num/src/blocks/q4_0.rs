@@ -62,7 +62,13 @@ pub fn load_q4_0_word(w: &[u32], base: usize, wi: usize) -> Q4_0Word {
 impl Q4_0Word {
     /// Dot of this word's 8 elements against a Q8-quantized activation row
     /// (`y` int8 values in `i32`, `ys` per-32-element block scales).
-    pub fn dot_q8(&self, y: &[Vector<i32, Const<4>>], ys: &[f32], xbase: usize, sbase: usize) -> f32 {
+    pub fn dot_q8(
+        &self,
+        y: &[Vector<i32, Const<4>>],
+        ys: &[f32],
+        xbase: usize,
+        sbase: usize,
+    ) -> f32 {
         let off = (xbase + usize::cast_from(self.lo_off)) / 4usize;
         let vlo = y[off];
         let vhi = y[off + 4usize];
@@ -81,9 +87,5 @@ impl Q4_0Word {
 #[cube]
 fn s4(bits: u32) -> i32 {
     let v = i32::cast_from(bits);
-    if v > 7i32 {
-        v - 16i32
-    } else {
-        v
-    }
+    if v > 7i32 { v - 16i32 } else { v }
 }
