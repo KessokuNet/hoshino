@@ -15,8 +15,10 @@ members = [
 cubecl = { version = "=0.12.0-pre.4", features = ["wgpu", "vulkan", "stdlib"] }
 cubecl-runtime = "=0.12.0-pre.4"
 # `vulkan` pins Device::vulkan and implies the wgpu runtime; do not also select Device::wgpu.
-# Host RAM is `flex` (with `simd`). `autotune` stays off: with `fusion` it returns the wrong
-# token on variable-subgroup wgpu (tracel-ai/burn#5257, tracel-ai/cubecl#1451).
+# Host RAM is `flex` (with `simd`). `autotune` returns the wrong token with `fusion`
+# on variable-subgroup wgpu (tracel-ai/burn#5257, tracel-ai/cubecl#1451): RADV Polaris
+# reports one subgroup width (64), so the dispatch picks a single width and greedy
+# tokens match the pre-Burn build; revisit if a card reports a 32..64 range.
 # This pin has no `tracing` feature. Spans use the `tracing` crate; `instrument` stays off.
 burn = { version = "=0.23.0-pre.4", default-features = false, features = [
     "std",
@@ -26,6 +28,7 @@ burn = { version = "=0.23.0-pre.4", default-features = false, features = [
     "simd",
     "template",
     "fusion",
+    "autotune",
     "cubecl",
     "remote",
     "remote-server",
