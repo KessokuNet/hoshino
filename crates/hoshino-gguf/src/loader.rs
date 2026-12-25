@@ -57,6 +57,41 @@ pub fn metadata_u64(metadata: &BTreeMap<String, Value>, key: &str) -> Option<u64
     metadata.get(key).and_then(Value::as_u64)
 }
 
+impl GgufFile {
+    /// The `tokenizer.ggml.tokens` array: the model's vocabulary, in id order.
+    pub fn vocab(&self) -> Result<Vec<String>, String> {
+        array_strings(&self.metadata, "tokenizer.ggml.tokens")
+    }
+
+    /// The `tokenizer.ggml.merges` array, in rank order.
+    pub fn merges(&self) -> Result<Vec<String>, String> {
+        array_strings(&self.metadata, "tokenizer.ggml.merges")
+    }
+
+    /// The `tokenizer.chat_template` jinja source, when the GGUF carries one.
+    pub fn chat_template(&self) -> Option<&str> {
+        metadata_str(&self.metadata, "tokenizer.chat_template")
+    }
+
+    /// End-of-sequence token id (`tokenizer.ggml.eos_token_id`).
+    pub fn eos_id(&self) -> Option<u32> {
+        metadata_u64(&self.metadata, "tokenizer.ggml.eos_token_id").map(|v| v as u32)
+    }
+}
+
+/// A `tokenizer.ggml.*` array of strings; fails when it is missing (gguf-rs
+/// truncates arrays by default, so a short array must not be read as complete).
+fn array_strings(metadata: &BTreeMap<String, Value>, key: &str) -> Result<Vec<String>, String> {
+    let arr = metadata
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("tokenizer array {key} is missing or incomplete"))?;
+    arr.iter()
+        .map(|v| v.as_str().map(str::to_string))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| format!("tokenizer array {key} contains a non-string entry"))
+}
+
 pub fn validate_qwen35_q4_k_m(file: &GgufFile) -> Result<(), String> {
     let family = metadata_str(&file.metadata, "general.architecture")
         .ok_or("GGUF is missing general.architecture")?;
@@ -113,8 +148,4 @@ fn read_range(path: &Path, offset: u64, size: u64) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-pub async fn open_gguf_async(path: PathBuf) -> Result<GgufFile, String> {
-    tokio::task::spawn_blocking(move || open_gguf(&path))
-        .await
-        .map_err(|e| format!("GGUF load task failed: {e}"))?
-}
+

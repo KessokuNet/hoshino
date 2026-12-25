@@ -1,0 +1,10 @@
+[package]
+name = "hoshino-text"
+version = "0.1.0"
+edition = "2024"
+description = "Text encoding for hoshino: a BPE tokenizer built from GGUF vocabulary metadata."
+
+[dependencies]
+tokenizers = { workspace = true }
+serde_json = { workspace = true }
+hoshino-gguf = { path = "../hoshino-gguf" }

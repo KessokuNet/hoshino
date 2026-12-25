@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use hoshino_core::arch::Qwen35Arch;
-use hoshino_gguf::{ChatTemplate, PromptTokenizer};
+use hoshino_chat::ChatTemplate;
+use hoshino_hub::{ModelSpec, ModelStore};
+use hoshino_text::PromptTokenizer;
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 
@@ -22,23 +24,23 @@ use crate::serve::engine::{Engine, TokenEvent};
 
 /// Load the model, bind the listener, warm up, then serve until SIGTERM.
 pub async fn run(cfg: ServeConfig) -> Result<(), String> {
-    let path = hoshino_gguf::resolve_model_path(
-        cfg.model.as_deref(),
-        cfg.repo.as_deref(),
-        cfg.file.as_deref(),
-    )?;
-    tracing::info!(model = %path.display(), "loading model");
-    let gguf = hoshino_gguf::open_gguf(&path)?;
+    let store = ModelStore::from_env()?;
+    let spec = ModelSpec::from_args(cfg.model.as_deref(), cfg.repo.as_deref(), cfg.file.as_deref())?;
+    let resolved = store.resolve(&spec)?;
+    tracing::info!(
+        model = %resolved.path.display(),
+        id = %resolved.id,
+        cache = %store.cache_dir().display(),
+        offline = store.is_offline(),
+        "loading model"
+    );
+    let gguf = hoshino_gguf::open_gguf(&resolved.path)?;
     hoshino_gguf::validate_qwen35_q4_k_m(&gguf)?;
     let tokenizer = Arc::new(PromptTokenizer::from_gguf(&gguf)?);
     let template = Arc::new(ChatTemplate::from_gguf(&gguf)?);
     let fim = fim_markers(&gguf);
-    let eos_id = hoshino_gguf::loader::metadata_u64(&gguf.metadata, "tokenizer.ggml.eos_token_id")
-        .unwrap_or(248046) as u32;
-    let model_id = path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "hoshino".to_string());
+    let eos_id = gguf.eos_id().unwrap_or(248046);
+    let model_id = resolved.id.clone();
 
     let mut arch = Qwen35Arch::new(&gguf, eos_id);
     arch.setup(&gguf, cfg.ctx)?;
@@ -90,8 +92,8 @@ pub async fn run(cfg: ServeConfig) -> Result<(), String> {
 }
 
 fn fim_markers(file: &hoshino_gguf::GgufFile) -> Option<FimMarkers> {
-    let tokens = file.metadata.get("tokenizer.ggml.tokens")?.as_array()?;
-    let has = |s: &str| tokens.iter().any(|t| t.as_str() == Some(s));
+    let tokens = file.vocab().ok()?;
+    let has = |s: &str| tokens.iter().any(|t| t == s);
     if has("<|fim_prefix|>") && has("<|fim_suffix|>") && has("<|fim_middle|>") {
         Some(FimMarkers {
             prefix: "<|fim_prefix|>".into(),

@@ -3,6 +3,7 @@ mod serve;
 use clap::{Args, Parser, Subcommand};
 use hoshino_core::arch::Qwen35Arch;
 use hoshino_core::ModelArch;
+use hoshino_hub::{ModelSpec, ModelStore};
 use std::path::PathBuf;
 use std::time::Duration;
 use tracing::info;
@@ -132,18 +133,14 @@ fn run_once(args: RunArgs) {
         eprintln!("a prompt is required (or use `hoshino serve`)");
         std::process::exit(2);
     };
-    let path = match hoshino_gguf::resolve_model_path(
-        args.model.as_deref(),
-        args.repo.as_deref(),
-        args.file.as_deref(),
-    ) {
-        Ok(path) => path,
+    let (path, model_id) = match resolve_model(args.model.as_deref(), args.repo.as_deref(), args.file.as_deref()) {
+        Ok(v) => v,
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);
         }
     };
-    info!(path = %path.display(), "resolved model");
+    info!(path = %path.display(), model = %model_id, "resolved model");
     let gguf = match hoshino_gguf::open_gguf(&path) {
         Ok(g) => g,
         Err(e) => {
@@ -155,17 +152,14 @@ fn run_once(args: RunArgs) {
         eprintln!("{e}");
         std::process::exit(1);
     }
-    let tok = match hoshino_gguf::PromptTokenizer::from_gguf(&gguf) {
+    let tok = match hoshino_text::PromptTokenizer::from_gguf(&gguf) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);
         }
     };
-    let eos_id = {
-        let v = hoshino_gguf::loader::metadata_u64(&gguf.metadata, "tokenizer.ggml.eos_token_id");
-        v.unwrap_or(248046) as u32
-    };
+    let eos_id = gguf.eos_id().unwrap_or(248046);
     let prompt_ids = match tok.encode(&prompt) {
         Ok(ids) => ids,
         Err(e) => {
@@ -206,4 +200,16 @@ fn run_once(args: RunArgs) {
             std::process::exit(1);
         }
     }
+}
+
+/// Resolve `--model` / `--repo`+`--file` through the model store.
+fn resolve_model(
+    model: Option<&std::path::Path>,
+    repo: Option<&str>,
+    file: Option<&str>,
+) -> Result<(std::path::PathBuf, String), String> {
+    let spec = ModelSpec::from_args(model, repo, file)?;
+    let store = ModelStore::from_env()?;
+    let resolved = store.resolve(&spec)?;
+    Ok((resolved.path, resolved.id))
 }

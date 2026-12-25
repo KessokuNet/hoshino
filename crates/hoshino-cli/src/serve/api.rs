@@ -15,7 +15,8 @@ use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
 use futures_util::stream::Stream;
 use hoshino_core::StopReason;
-use hoshino_gguf::{ChatMessage, ChatTemplate, PromptTokenizer};
+use hoshino_chat::{ChatMessage, ChatTemplate};
+use hoshino_text::PromptTokenizer;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -475,6 +476,20 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use tower::ServiceExt;
 
+    const TINY_TOKENIZER: &str = r#"{
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [],
+        "normalizer": null,
+        "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+        "post_processor": null,
+        "decoder": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": false},
+        "model": {"type": "BPE", "dropout": null, "unk_token": null, "continuing_subword_prefix": null,
+                  "end_of_word_suffix": null, "fuse_unk": false, "byte_fallback": false,
+                  "vocab": {"a": 0, "b": 1, "ab": 2, "<unk>": 3}, "merges": ["a b"]}
+    }"#;
+
     struct FakeEngine;
 
     impl GenerationHandle for FakeEngine {
@@ -499,16 +514,9 @@ mod tests {
             engine: Arc::new(FakeEngine),
             model_id: "test-model".into(),
             template: Arc::new(ChatTemplate::new("{{ messages|length }}".into()).unwrap()),
-            tokenizer: Arc::new(
-                hoshino_gguf::PromptTokenizer::from_file(
-                    &hoshino_gguf::default_tokenizer_path(),
-                )
-                .unwrap_or_else(|_| {
-                    // The token PATH tests do not need a real tokenizer; only
-                    // health/models/validation run in this module.
-                    panic!("no tokenizer fixture; run with the HF cache present")
-                }),
-            ),
+            // These router tests never reach the tokenizer (health, model
+            // list, validation), but AppState needs one.
+            tokenizer: Arc::new(PromptTokenizer::from_json(TINY_TOKENIZER).unwrap()),
             ctx: 128,
             ready: Arc::new(AtomicBool::new(ready)),
             fim: None,

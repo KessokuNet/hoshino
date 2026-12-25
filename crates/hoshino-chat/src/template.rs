@@ -9,7 +9,7 @@
 use minijinja::{Environment, Error, ErrorKind, Value};
 use serde::{Deserialize, Serialize};
 
-use crate::loader::{GgufFile, metadata_str};
+use hoshino_gguf::GgufFile;
 
 /// One message of the conversation, as a chat template sees it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,7 +77,8 @@ pub struct ChatTemplate {
 impl ChatTemplate {
     /// Read `tokenizer.chat_template` from the GGUF, or the ChatML fallback.
     pub fn from_gguf(file: &GgufFile) -> Result<Self, String> {
-        let source = metadata_str(&file.metadata, "tokenizer.chat_template")
+        let source = file
+            .chat_template()
             .unwrap_or(DEFAULT_CHAT_TEMPLATE)
             .to_string();
         Self::new(source)
@@ -157,7 +158,7 @@ mod tests {
             eprintln!("skipping chat template check: {} not present", path.display());
             return;
         }
-        let file = crate::open_gguf(&path).expect("open real GGUF");
+        let file = hoshino_gguf::open_gguf(&path).expect("open real GGUF");
         let t = ChatTemplate::from_gguf(&file).expect("parse GGUF chat template");
         let msgs = [
             ChatMessage::new("system", "You are helpful."),

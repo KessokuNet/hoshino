@@ -85,7 +85,7 @@ impl Qwen35Arch {
         inf.generate_stream(prompt_ids, max_tokens, quiet, on_token)
     }
 
-    pub fn decode_text(&self, ids: &[u32], tok: &hoshino_gguf::tokenizer::PromptTokenizer) -> String {
+    pub fn decode_text(&self, ids: &[u32], tok: &hoshino_text::PromptTokenizer) -> String {
         let _ = self;
         String::new()
     }
@@ -808,7 +808,7 @@ impl Inference {
         Ok(())
     }
 
-    pub fn decode_text(&self, ids: &[u32], tok: &hoshino_gguf::tokenizer::PromptTokenizer) -> String {
+    pub fn decode_text(&self, ids: &[u32], tok: &hoshino_text::PromptTokenizer) -> String {
         tok.decode(ids)
     }
 

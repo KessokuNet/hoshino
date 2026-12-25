@@ -14,7 +14,15 @@ repository: see `.agents/private/` on the host.
   buffer/allocator discipline (256-token grid, byte budget, warmup, staged
   copies), and the architectures under `src/arch/` (`qwen35.rs`, `gemma4.rs`
   stub).
-- `crates/hoshino-gguf` — GGUF loader, model path resolution, tokenizer wiring.
+- `crates/hoshino-gguf` — GGUF parsing only: tensor table, metadata, vocabulary
+  and chat-template accessors.
+- `crates/hoshino-hub` — the model store: resolves `--model` paths or
+  `owner/name` repo ids and downloads through the official `hf-hub` client, so
+  the Hub's own env contract (`HF_HUB_CACHE`, `HF_HOME`, `HF_ENDPOINT`,
+  `HF_TOKEN`, `HF_HUB_OFFLINE`) applies unchanged.
+- `crates/hoshino-text` — the BPE tokenizer built from GGUF vocabulary metadata.
+- `crates/hoshino-chat` — chat prompt rendering: GGUF chat templates (jinja) and
+  the OpenAI-shaped message type.
 - `crates/hoshino-num` — number types and GGML block formats: F16/BF16
   (`half`), F8E4M3/F8E5M2 (`float8`), and one module per quantized format
   (`blocks/q4_k`, `q5_k`, `q6_k`, `q8_0`, `q4_0`) holding its layout constants,

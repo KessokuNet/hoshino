@@ -9,6 +9,26 @@ This project is a specialized inference engine for legacy GPUs (Vulkan/RADV,
 gfx803), not a generic runner. Design choices follow from that; say the
 hardware reason in a comment when you encode one.
 
+## One responsibility per crate
+
+Each crate owns exactly one concern, and a change that blurs that split is a
+change to the split, not a shortcut. The current boundaries:
+
+| crate | owns |
+|---|---|
+| `hoshino-gguf` | parsing the GGUF container: tensor table, metadata, vocab/merge/chat-template *accessors*. Nothing else. |
+| `hoshino-hub` | the model store: resolving a model spec and downloading through the HF Hub client and its cache/env contract. |
+| `hoshino-text` | turning text into token ids (the BPE tokenizer built from GGUF vocab metadata). |
+| `hoshino-chat` | turning messages into prompt text (GGUF chat templates via minijinja). |
+| `hoshino-num` | number types and quantized block formats, host oracle + `#[cube]` word types. |
+| `hoshino-kernels` | the `#[cube]` kernels and their launch wrappers. |
+| `hoshino-core` | the model architectures, forward pass, buffer discipline. |
+| `hoshino-cli` | the binary: `run`, `serve`, HTTP API. |
+
+So: GGUF parsing never learns about the Hub, the cache, tokenization or prompt
+rendering; chat templating never reads a GGUF byte itself; a download never
+knows what a tensor is.
+
 ## Layout
 
 - Workspace crates live under `crates/hoshino-*`. Model architectures are

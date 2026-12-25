@@ -1,0 +1,9 @@
+[package]
+name = "hoshino-hub"
+version = "0.1.0"
+edition = "2024"
+description = "Model store for hoshino: resolve and download GGUF files through the Hugging Face Hub client and its cache."
+
+[dependencies]
+hf-hub = { workspace = true }
+tracing = { workspace = true }

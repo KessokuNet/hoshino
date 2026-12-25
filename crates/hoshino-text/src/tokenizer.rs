@@ -1,4 +1,4 @@
-use crate::loader::{GgufFile, metadata_u64};
+use hoshino_gguf::GgufFile;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -10,6 +10,16 @@ pub struct PromptTokenizer {
 }
 
 impl PromptTokenizer {
+    /// Build from a `tokenizer.json` document (tests, or a cached repo file).
+    pub fn from_json(spec: &str) -> Result<Self, String> {
+        let tokenizer = tokenizers::from_str(spec)
+            .map_err(|e| format!("failed to load tokenizer json: {e}"))?;
+        Ok(Self {
+            tokenizer,
+            eos_id: 248046,
+        })
+    }
+
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let tokenizer = tokenizers::from_file(path)
             .map_err(|e| format!("failed to load tokenizer {}: {e}", path.display()))?;
@@ -25,8 +35,7 @@ impl PromptTokenizer {
             .map_err(|e| format!("failed to build tokenizer from GGUF: {e}"))?;
         Ok(Self {
             tokenizer,
-            eos_id: metadata_u64(&file.metadata, "tokenizer.ggml.eos_token_id")
-                .unwrap_or(248046) as u32,
+            eos_id: file.eos_id().unwrap_or(248046),
         })
     }
 
@@ -49,13 +58,17 @@ impl PromptTokenizer {
     }
 }
 
+/// Optional `tokenizer.json` next to the model, used by tests that need a
+/// tokenizer without a GGUF.
 pub fn default_tokenizer_path() -> PathBuf {
-    crate::model_path::cache_dir().join("Qwen3.5-4B").join("tokenizer.json")
+    std::env::var_os("HOSHINO_TOKENIZER_JSON")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/dev/null"))
 }
 
 fn tokenizer_spec_from_gguf(file: &GgufFile) -> Result<Value, String> {
-    let tokens = array_strings(&file.metadata, "tokenizer.ggml.tokens")?;
-    let merges = array_strings(&file.metadata, "tokenizer.ggml.merges")?;
+    let tokens = file.vocab()?;
+    let merges = file.merges()?;
     let mut vocab = BTreeMap::new();
     for (i, token) in tokens.iter().enumerate() {
         vocab.insert(token.clone(), i);
@@ -116,17 +129,6 @@ fn is_control_token(token: &str) -> bool {
     token.starts_with("<|") && token.ends_with("|>")
 }
 
-fn array_strings(metadata: &BTreeMap<String, Value>, key: &str) -> Result<Vec<String>, String> {
-    let arr = metadata
-        .get(key)
-        .and_then(Value::as_array)
-        .ok_or_else(|| format!("tokenizer array {key} is missing or incomplete"))?;
-    arr.iter()
-        .map(|v| v.as_str().map(str::to_string))
-        .collect::<Option<Vec<_>>>()
-        .ok_or_else(|| format!("tokenizer array {key} contains a non-string entry"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,12 +147,15 @@ mod tests {
 
     #[test]
     fn control_tokens_are_single_ids() {
-        let path = PathBuf::from("/mnt/scratch/hf/hub/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf");
+        let path = PathBuf::from(match std::env::var("HOSHINO_Q4K_GGUF") {
+            Ok(p) => p,
+            Err(_) => return,
+        });
         if !path.is_file() {
             eprintln!("skipping: {} absent", path.display());
             return;
         }
-        let file = crate::loader::open_gguf(&path).expect("open GGUF");
+        let file = hoshino_gguf::open_gguf(&path).expect("open GGUF");
         let tok = PromptTokenizer::from_gguf(&file).expect("build from GGUF");
         let prompt = "<|im_start|>user\nhi<|im_end|>\n";
         let ids = tok.encode(prompt).expect("encode");
@@ -163,12 +168,15 @@ mod tests {
 
     #[test]
     fn gguf_spec_builds_vocab() {
-        let path = PathBuf::from("/mnt/scratch/hf/hub/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf");
+        let path = PathBuf::from(match std::env::var("HOSHINO_Q4K_GGUF") {
+            Ok(p) => p,
+            Err(_) => return,
+        });
         if !path.is_file() {
             eprintln!("skipping: {} absent", path.display());
             return;
         }
-        let file = crate::loader::open_gguf(&path).expect("open GGUF");
+        let file = hoshino_gguf::open_gguf(&path).expect("open GGUF");
         let tok = PromptTokenizer::from_gguf(&file).expect("build from GGUF");
         let ids = tok.encode("hello").expect("encode");
         assert!(!ids.is_empty());

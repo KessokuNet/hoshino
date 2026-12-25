@@ -7,6 +7,7 @@ edition = "2024"
 cubecl = { workspace = true }
 cubecl-runtime = { workspace = true }
 hoshino-gguf = { path = "../hoshino-gguf" }
+hoshino-text = { path = "../hoshino-text" }
 hoshino-kernels = { path = "../hoshino-kernels" }
 memmap2 = { workspace = true }
 serde_json = { workspace = true }

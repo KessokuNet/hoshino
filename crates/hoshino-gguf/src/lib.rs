@@ -1,9 +1,12 @@
-pub mod chat_template;
-pub mod loader;
-pub mod model_path;
-pub mod tokenizer;
+//! GGUF parsing for hoshino: tensor table, metadata and the helpers to read
+//! the vocabulary, merges and chat template out of it.
+//!
+//! Nothing here knows about the Hugging Face cache (`hoshino-hub`), how text
+//! is tokenized (`hoshino-text`) or how a prompt is rendered
+//! (`hoshino-chat`) — this crate only parses the file format.
 
-pub use chat_template::{ChatMessage, ChatTemplate};
-pub use loader::{open_gguf, validate_qwen35_q4_k_m, TensorInfo, GgufFile};
-pub use model_path::{cache_dir, resolve_model_path};
-pub use tokenizer::{PromptTokenizer, default_tokenizer_path};
+pub mod loader;
+
+pub use loader::{
+    GgufFile, TensorInfo, metadata_str, metadata_u64, open_gguf, validate_qwen35_q4_k_m,
+};

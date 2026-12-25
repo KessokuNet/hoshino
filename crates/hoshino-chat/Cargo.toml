@@ -1,0 +1,11 @@
+[package]
+name = "hoshino-chat"
+version = "0.1.0"
+edition = "2024"
+description = "Chat prompt rendering for hoshino: GGUF chat templates (jinja) with an OpenAI-shaped message type."
+
+[dependencies]
+minijinja = { workspace = true }
+minijinja-contrib = { workspace = true }
+serde = { workspace = true }
+hoshino-gguf = { path = "../hoshino-gguf" }

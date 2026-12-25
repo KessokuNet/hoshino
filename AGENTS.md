@@ -57,8 +57,9 @@ into tracked files.
 ## Commands
 
 ```bash
-cargo test -p hoshino-num                       # num oracle (fast, CPU only)
-cargo test -p hoshino-kernels quant::tests        # incl. #[cube] CPU-backend vs oracle
-cargo test --workspace                            # full suite
-cargo build --release --workspace                 # build (use systemd-run MemoryMax + pueue on shared hosts)
+cargo test -p hoshino-num                       # quant block oracle (fast, CPU only)
+cargo test -p hoshino-text -p hoshino-chat       # tokenizer + chat template
+cargo test -p hoshino-kernels                    # incl. the #[ignore]d GPU-vs-oracle test
+cargo test --workspace                           # full suite
+cargo build --release --workspace                # build (systemd-run MemoryMax + pueue on shared hosts)
 ```

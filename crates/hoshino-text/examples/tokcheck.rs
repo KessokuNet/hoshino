@@ -1,4 +1,5 @@
-use hoshino_gguf::{loader, PromptTokenizer};
+use hoshino_gguf::loader;
+use hoshino_text::PromptTokenizer;
 use std::path::Path;
 fn main() {
     let path = Path::new("/mnt/scratch/hf/hub/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf");

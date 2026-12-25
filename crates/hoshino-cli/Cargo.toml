@@ -6,6 +6,9 @@ edition = "2024"
 [dependencies]
 hoshino-core = { path = "../hoshino-core" }
 hoshino-gguf = { path = "../hoshino-gguf" }
+hoshino-hub = { path = "../hoshino-hub" }
+hoshino-text = { path = "../hoshino-text" }
+hoshino-chat = { path = "../hoshino-chat" }
 clap = { workspace = true }
 axum = { workspace = true }
 futures-util = { workspace = true }
