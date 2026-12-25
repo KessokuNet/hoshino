@@ -4,14 +4,16 @@ Infr's `arch::ALL` is the list. A GGUF is dispatched on `general.architecture`,
 and that string also prefixes its metadata keys. Names infr does not run are
 not added here. LFM2 is one of those: it is a different model, and it is not in
 that list. `qwen3next` is not either; its DeltaNet head layout is not Qwen3.5's,
-and infr rejects the file rather than running it.
+and infr rejects the file rather than running it. `dory2` is the exception:
+it is not in infr's set, and it does run here.
 
-Two architectures generate:
+Three architectures generate:
 
 | architecture | what runs |
 |---|---|
 | `qwen35` | dense Qwen3.5 / 3.6: gated DeltaNet hybrid, full attention every few layers. |
 | `lfm3` | Liquid LFM3: gated short convolution or QK-norm attention (full or sliding window) per layer, interleaved RoPE, per-head sigmoid. |
+| `dory2` | NVIDIA Dory 2.0: input block, a recurrent block repeated `num_loops` times, then an output block. Layers are Gated Delta Product (`M`), full attention (`*`) or squared-ReLU MLP (`-`). `HOSHINO_DORY_LOOPS` overrides the loop count (the 4B file stores 4; the card recommends 2). `HOSHINO_DORY_KV` is `last_loop` or `per_loop`; the 4B file's default is `per_loop`. |
 
 `hoshino` and `hoshino serve` both load through `load_arch`. An architecture is served as soon as that function returns it; a stub is refused there, before the listener binds.
 

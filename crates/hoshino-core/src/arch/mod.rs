@@ -4,12 +4,14 @@
 //! `hoshino-kernels`; the front-end picks one by name and knows nothing else
 //! about it.
 
+pub mod dory2;
 pub mod gemma4;
 mod hadamard;
 pub mod lfm3;
 mod plan;
 pub mod qwen35;
 
+pub use dory2::Dory2Arch;
 pub use gemma4::Gemma4Arch;
 pub use lfm3::Lfm3Arch;
 pub use plan::{PLANNED, Planned, planned};

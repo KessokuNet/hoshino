@@ -3,7 +3,8 @@
 //! The names are llama.cpp's `general.architecture` strings, the same list as
 //! infr's `arch::ALL`. A name here is recognized so a GGUF fails with what it
 //! is waiting on, instead of as an unknown architecture. `qwen35` and `lfm3`
-//! are absent on purpose: those load and run.
+//! are absent on purpose: those load and run. `dory2` also runs; it is not in
+//! infr's set, so it is not a row here either.
 
 /// One GGUF architecture that does not run here yet.
 pub struct Planned {
@@ -22,7 +23,8 @@ impl Planned {
     }
 }
 
-/// Infr's set minus the two architectures that already generate.
+/// Infr's set minus the architectures that already generate. `dory2` is not
+/// in that set.
 pub const PLANNED: &[Planned] = &[
     Planned {
         name: "llama",

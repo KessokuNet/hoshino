@@ -369,10 +369,18 @@ pub(crate) fn load_arch(
             arch.setup(gguf, ctx)?;
             Ok(Box::new(arch))
         }
+        "dory2" => {
+            let eos_id = gguf
+                .eos_id()
+                .ok_or("GGUF is missing tokenizer.ggml.eos_token_id")?;
+            let mut arch = hoshino_core::Dory2Arch::new(eos_id);
+            arch.setup(gguf, ctx)?;
+            Ok(Box::new(arch))
+        }
         other => match planned(other) {
             Some(arch) => Err(arch.unimplemented()),
             None => Err(format!(
-                "unsupported model architecture '{other}', expected qwen35 or lfm3"
+                "unsupported model architecture '{other}', expected qwen35, lfm3 or dory2"
             )),
         },
     }
