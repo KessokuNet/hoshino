@@ -95,6 +95,28 @@ impl Pq2Slice {
     }
 }
 
+/// Write this slice's 32 codes as f32 weights. Embedding lookup materializes
+/// one row; the matmul path does not.
+#[cube]
+pub fn store_pq2_slice(slice: Pq2Slice, out: &mut [f32], elem: usize) {
+    let base = elem + usize::cast_from(slice.off);
+    store_pq2_word(slice.lo, out, base, slice.d);
+    store_pq2_word(slice.hi, out, base + 16usize, slice.d);
+}
+
+#[cube]
+fn store_pq2_word(word: u32, out: &mut [f32], base: usize, d: f32) {
+    #[unroll]
+    for b in 0..4usize {
+        let byte = (word >> u32::cast_from(b * 8usize)) & 0xFFu32;
+        #[unroll]
+        for k in 0..4usize {
+            let code = (byte >> u32::cast_from(k * 2usize)) & 3u32;
+            out[base + b * 4usize + k] = (f32::cast_from(code) - 1.0f32) * d;
+        }
+    }
+}
+
 /// Integer dot of one word (16 codes) against 16 activation lanes.
 #[cube]
 fn pq2_word_dot(word: u32, y: &[Vector<i32, Const<4>>], base: usize) -> i32 {

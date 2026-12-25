@@ -101,15 +101,16 @@ pub fn validate_qwen35_q4_k_m(file: &GgufFile) -> Result<(), String> {
             "unsupported model architecture '{family}', expected qwen35"
         ));
     }
-    if file.metadata.contains_key("prism.hadamard.version") {
-        return Err(
-            "weights are stored in a folded Hadamard basis (prism.hadamard); the PQ2_0 kernel does not apply that activation transform yet"
-                .into(),
-        );
-    }
     let file_type = metadata_u64(&file.metadata, "general.file_type")
         .ok_or("GGUF is missing general.file_type")?;
-    if file_type != 15 {
+    let folded = file.metadata.contains_key("prism.hadamard.version");
+    let q2 = file
+        .tensors
+        .iter()
+        .any(|t| t.kind == ggml_kind::Q2_0 || t.kind == ggml_kind::PQ2_0);
+    // Q4_K_M stays the checked path. Q2_0 / PQ2_0 (and a folded basis, which
+    // those files carry) are the other weights this arch runs.
+    if file_type != 15 && !q2 && !folded {
         return Err(format!(
             "unsupported quantization file_type {file_type}, expected 15 (Q4_K_M)"
         ));
@@ -120,6 +121,8 @@ pub fn validate_qwen35_q4_k_m(file: &GgufFile) -> Result<(), String> {
             ggml_kind::F32
                 | ggml_kind::F16
                 | ggml_kind::Q8_0
+                | ggml_kind::Q2_0
+                | ggml_kind::PQ2_0
                 | ggml_kind::Q4_K
                 | ggml_kind::Q5_K
                 | ggml_kind::Q6_K

@@ -7,7 +7,7 @@ use cubecl_runtime::server::Handle;
 
 use hoshino_num::{
     QuantFormat, load_pq2_slice, load_q4_0_word, load_q4k_chunk, load_q5k_chunk, load_q6k_word,
-    load_q8_0_word,
+    load_q8_0_word, store_pq2_slice,
 };
 
 /// Rows a single matvec workgroup computes: one 64-lane plane per row, four
@@ -253,13 +253,17 @@ pub fn matvec_q4_0(
 }
 
 #[cube(launch)]
-pub fn matvec_pq2_0(
+/// Q2_0 (group 64, 18 bytes) and PQ2_0 (group 128, 34 bytes). `elems` and
+/// `block_bytes` are the only difference; both dots are the 2-bit plane select.
+pub fn matvec_q2bits(
     w: &[u32],
     y: &[Vector<i32, Const<4>>],
     ys: &[f32],
     out: &mut [f32],
     out_dim: usize,
     in_dim: usize,
+    elems: usize,
+    block_bytes: usize,
 ) {
     let tid = UNIT_POS_X as usize;
     let lane = tid % 64usize;
@@ -269,20 +273,21 @@ pub fn matvec_pq2_0(
         * ROWS_PER_LANE;
     if row < out_dim {
         let row2 = clamp_row(row + 1usize, out_dim);
-        // 128 codes per block, four 32-code slices. The slice index, not a
-        // dequantized weight, is what a lane walks.
-        let nb = in_dim / 128usize;
-        let base0 = row * nb * 34usize;
-        let base1 = row2 * nb * 34usize;
+        let slices = elems / 32usize;
+        let nb = in_dim / elems;
+        let base0 = row * nb * block_bytes;
+        let base1 = row2 * nb * block_bytes;
         let mut acc0 = 0.0f32;
         let mut acc1 = 0.0f32;
         let mut wi = lane;
-        while wi < nb * 4usize {
-            let b = wi / 4usize;
-            let si = wi % 4usize;
-            let blk = b * 34usize;
-            acc0 += load_pq2_slice(w, base0 + blk, si).dot_q8(y, ys, b * 128usize, b * 4usize + si);
-            acc1 += load_pq2_slice(w, base1 + blk, si).dot_q8(y, ys, b * 128usize, b * 4usize + si);
+        while wi < nb * slices {
+            let b = wi / slices;
+            let si = wi % slices;
+            let blk = b * block_bytes;
+            let x = b * elems;
+            let s = b * slices + si;
+            acc0 += load_pq2_slice(w, base0 + blk, si).dot_q8(y, ys, x, s);
+            acc1 += load_pq2_slice(w, base1 + blk, si).dot_q8(y, ys, x, s);
             wi += 64usize;
         }
         let s0 = plane_sum(acc0);
@@ -291,6 +296,129 @@ pub fn matvec_pq2_0(
             out[row] = s0;
             out[row2] = s1;
         }
+    }
+}
+
+/// Prefill GEMM for Q2_0 and PQ2_0. A lane loads each 32-code slice once and
+/// dots it against [`TOKENS_PER_TILE`] tokens, so the packed row is not read
+/// again per token.
+#[cube(launch)]
+pub fn matmul_q2bits(
+    w: &[u32],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+    elems: usize,
+    block_bytes: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let t0 = (CUBE_POS_Z as usize) * TOKENS_PER_TILE;
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+        * ROWS_PER_GROUP
+        + tid / 64usize)
+        * ROWS_PER_LANE;
+    if row < out_dim && t0 < m {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        let slices = elems / 32usize;
+        let nb = in_dim / elems;
+        let base0 = row * nb * block_bytes;
+        let base1 = row2 * nb * block_bytes;
+        let scales = in_dim / 32usize;
+        let mut a0 = 0.0f32;
+        let mut a1 = 0.0f32;
+        let mut a2 = 0.0f32;
+        let mut a3 = 0.0f32;
+        let mut b0 = 0.0f32;
+        let mut b1 = 0.0f32;
+        let mut b2 = 0.0f32;
+        let mut b3 = 0.0f32;
+        let mut wi = lane;
+        while wi < nb * slices {
+            let b = wi / slices;
+            let si = wi % slices;
+            let blk = b * block_bytes;
+            let s0 = load_pq2_slice(w, base0 + blk, si);
+            let s1 = load_pq2_slice(w, base1 + blk, si);
+            let xoff = b * elems;
+            let soff = b * slices + si;
+            if t0 < m {
+                a0 += s0.dot_q8(y, ys, t0 * in_dim + xoff, t0 * scales + soff);
+                b0 += s1.dot_q8(y, ys, t0 * in_dim + xoff, t0 * scales + soff);
+            }
+            if t0 + 1usize < m {
+                let t = t0 + 1usize;
+                a1 += s0.dot_q8(y, ys, t * in_dim + xoff, t * scales + soff);
+                b1 += s1.dot_q8(y, ys, t * in_dim + xoff, t * scales + soff);
+            }
+            if t0 + 2usize < m {
+                let t = t0 + 2usize;
+                a2 += s0.dot_q8(y, ys, t * in_dim + xoff, t * scales + soff);
+                b2 += s1.dot_q8(y, ys, t * in_dim + xoff, t * scales + soff);
+            }
+            if t0 + 3usize < m {
+                let t = t0 + 3usize;
+                a3 += s0.dot_q8(y, ys, t * in_dim + xoff, t * scales + soff);
+                b3 += s1.dot_q8(y, ys, t * in_dim + xoff, t * scales + soff);
+            }
+            wi += 64usize;
+        }
+        let ra0 = plane_sum(a0);
+        let ra1 = plane_sum(a1);
+        let ra2 = plane_sum(a2);
+        let ra3 = plane_sum(a3);
+        let rb0 = plane_sum(b0);
+        let rb1 = plane_sum(b1);
+        let rb2 = plane_sum(b2);
+        let rb3 = plane_sum(b3);
+        if lane == 0usize {
+            if t0 < m {
+                out[t0 * out_dim + row] = ra0;
+                out[t0 * out_dim + row2] = rb0;
+            }
+            if t0 + 1usize < m {
+                let t = t0 + 1usize;
+                out[t * out_dim + row] = ra1;
+                out[t * out_dim + row2] = rb1;
+            }
+            if t0 + 2usize < m {
+                let t = t0 + 2usize;
+                out[t * out_dim + row] = ra2;
+                out[t * out_dim + row2] = rb2;
+            }
+            if t0 + 3usize < m {
+                let t = t0 + 3usize;
+                out[t * out_dim + row] = ra3;
+                out[t * out_dim + row2] = rb3;
+            }
+        }
+    }
+}
+
+/// One embedding row. `elems` / `block_bytes` select Q2_0 or PQ2_0.
+#[cube(launch)]
+pub fn embed_q2bits(
+    ids: &[u32],
+    idx: usize,
+    w: &[u32],
+    out: &mut [f32],
+    dim: usize,
+    elems: usize,
+    block_bytes: usize,
+) {
+    let slice = CUBE_POS_X as usize * 64usize + UNIT_POS_X as usize;
+    let nslice = dim / 32usize;
+    if slice < nslice {
+        let row = ids[idx] as usize;
+        let per = elems / 32usize;
+        let b = slice / per;
+        let si = slice % per;
+        let nb = dim / elems;
+        let base = row * nb * block_bytes + b * block_bytes;
+        store_pq2_slice(load_pq2_slice(w, base, si), out, b * elems);
     }
 }
 
@@ -1475,7 +1603,7 @@ fn launch_matvec(
                 out_dim,
                 in_dim,
             ),
-            QuantFormat::PQ2_0 => matvec_pq2_0::launch(
+            QuantFormat::Q2_0 | QuantFormat::PQ2_0 => matvec_q2bits::launch(
                 client,
                 count,
                 dim,
@@ -1485,6 +1613,8 @@ fn launch_matvec(
                 arg(out, out_dim),
                 out_dim,
                 in_dim,
+                fmt.block_elems,
+                fmt.block_bytes,
             ),
             QuantFormat::Q8_0 => matvec_q8_0::launch(
                 client,
@@ -1647,6 +1777,20 @@ fn launch_matmul(
                 in_dim,
                 m,
             ),
+            QuantFormat::Q2_0 | QuantFormat::PQ2_0 => matmul_q2bits::launch(
+                client,
+                count,
+                dim,
+                arg(w, words),
+                arg(y, in_dim * m),
+                arg(ys, in_dim / 32 * m),
+                arg(out, out_dim * m),
+                out_dim,
+                in_dim,
+                m,
+                fmt.block_elems,
+                fmt.block_bytes,
+            ),
             // F32: no batched kernel yet; decode stays GEMV and prefill can fall back.
             QuantFormat::F32 => {
                 let _ = (client, w, y, ys, out, out_dim, in_dim, m);
@@ -1775,6 +1919,38 @@ impl Ops {
                 arg(y, n / 4),
                 arg(ys, n / 32),
                 n,
+            );
+        }
+    }
+
+    /// Q2_0 or PQ2_0 embedding row. `fmt` supplies the block geometry.
+    pub fn embed_q2(
+        client: &Client,
+        fmt: QuantFormat,
+        ids: &Handle,
+        ids_len: usize,
+        idx: usize,
+        w: &Handle,
+        w_words: usize,
+        out: &Handle,
+        dim: usize,
+    ) {
+        let nslice = dim / 32;
+        let groups = nslice.div_ceil(64).max(1);
+        let gx = groups.min(65535);
+        let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, 1);
+        unsafe {
+            embed_q2bits::launch(
+                client,
+                count,
+                CubeDim::new_1d(64),
+                arg(ids, ids_len),
+                idx,
+                arg(w, w_words),
+                arg(out, dim),
+                dim,
+                fmt.block_elems,
+                fmt.block_bytes,
             );
         }
     }
@@ -2474,6 +2650,32 @@ impl Ops {
                 val,
             );
         }
+    }
+
+    /// In-place block Hadamard. See [`crate::hadamard`].
+    pub fn hadamard(
+        client: &Client,
+        x: &Handle,
+        signs: &Handle,
+        rows: usize,
+        width: usize,
+        block: usize,
+        signs_after: bool,
+    ) {
+        crate::hadamard::hadamard(client, x, signs, rows, width, block, signs_after);
+    }
+
+    /// Tiled GDN value heads to the grouped order a folded `ssm_out` expects.
+    pub fn gdn_regroup(
+        client: &Client,
+        src: &Handle,
+        dst: &Handle,
+        rows: usize,
+        hd: usize,
+        nk: usize,
+        rep: usize,
+    ) {
+        crate::hadamard::regroup(client, src, dst, rows, hd, nk, rep);
     }
 
     /// Copy `n` floats from `src[src_off]` to `dst[dst_off]`.

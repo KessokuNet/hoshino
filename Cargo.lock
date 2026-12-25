@@ -2575,8 +2575,6 @@ dependencies = [
 [[package]]
 name = "gguf-rs"
 version = "0.1.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4fe63187bdd8b46ac3d07e987e663e1a3225e1f64d01125752e0d8f4574743b9"
 dependencies = [
  "anyhow",
  "byteorder",
@@ -2587,6 +2585,7 @@ dependencies = [
  "serde",
  "serde_json",
  "simple_logger",
+ "tokio",
 ]
 
 [[package]]

@@ -1,5 +1,6 @@
 pub mod attention;
 mod gdn;
+pub mod hadamard;
 mod kq_fma;
 mod lfm3;
 pub mod ops;

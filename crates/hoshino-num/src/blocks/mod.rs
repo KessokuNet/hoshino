@@ -10,6 +10,7 @@
 use crate::floats::{bf16_at, f16_at, f32_at};
 
 pub mod pq2_0;
+pub mod q2_0;
 pub mod q4_0;
 pub mod q4_k;
 pub mod q5_k;
@@ -17,6 +18,7 @@ pub mod q6_k;
 pub mod q8_0;
 
 pub use pq2_0::*;
+pub use q2_0::*;
 pub use q4_0::*;
 pub use q4_k::*;
 pub use q5_k::*;
@@ -35,6 +37,8 @@ pub mod ggml {
     pub const Q5_K: u32 = 13;
     pub const Q6_K: u32 = 14;
     pub const BF16: u32 = 30;
+    /// Upstream Q2_0, group 64. Prism's group-128 form is [`PQ2_0`].
+    pub const Q2_0: u32 = 42;
     /// Prism PQ2_0. Not upstream Q2_0 (group 64); the published files use 142.
     pub const PQ2_0: u32 = 142;
 }
@@ -45,6 +49,7 @@ pub fn elems_per_block(kind: u32) -> Option<usize> {
     match kind {
         ggml::Q4_0 => Some(QK4_0),
         ggml::Q8_0 => Some(QK8_0),
+        ggml::Q2_0 => Some(QK2_0),
         ggml::PQ2_0 => Some(QK_PQ2_0),
         ggml::Q4_K | ggml::Q5_K | ggml::Q6_K => Some(QK_K),
         _ => None,
@@ -59,6 +64,7 @@ pub fn block_bytes(kind: u32) -> Option<usize> {
         ggml::F16 | ggml::BF16 => Some(2),
         ggml::Q4_0 => Some(Q4_0_BLOCK_BYTES),
         ggml::Q8_0 => Some(Q8_0_BLOCK_BYTES),
+        ggml::Q2_0 => Some(Q2_0_BLOCK_BYTES),
         ggml::PQ2_0 => Some(PQ2_0_BLOCK_BYTES),
         ggml::Q4_K => Some(Q4_K_BLOCK_BYTES),
         ggml::Q5_K => Some(Q5_K_BLOCK_BYTES),
@@ -128,6 +134,11 @@ pub fn dequant_row(kind: u32, bytes: &[u8], in_dim: usize) -> Result<Vec<f32>, S
         ggml::Q8_0 => {
             for (i, c) in bytes[..need].chunks_exact(Q8_0_BLOCK_BYTES).enumerate() {
                 dequant_q8_0(c, &mut out[i * QK8_0..(i + 1) * QK8_0]);
+            }
+        }
+        ggml::Q2_0 => {
+            for (i, c) in bytes[..need].chunks_exact(Q2_0_BLOCK_BYTES).enumerate() {
+                dequant_q2_0(c, &mut out[i * QK2_0..(i + 1) * QK2_0]);
             }
         }
         ggml::PQ2_0 => {

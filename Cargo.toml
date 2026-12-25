@@ -14,7 +14,7 @@ members = [
 [workspace.dependencies]
 cubecl = { version = "=0.12.0-pre.4", features = ["wgpu", "vulkan", "stdlib"] }
 cubecl-runtime = "=0.12.0-pre.4"
-gguf-rs = { version = "0.1.8", features = ["mmap"] }
+gguf-rs = { path = "third_party/gguf-rs", features = ["mmap"] }
 hf-hub = { version = "1", default-features = false, features = ["blocking", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 minijinja = { version = "2", features = ["preserve_order", "fuel", "loop_controls", "json"] }

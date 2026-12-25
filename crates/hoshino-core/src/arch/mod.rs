@@ -5,6 +5,7 @@
 //! about it.
 
 pub mod gemma4;
+mod hadamard;
 pub mod lfm3;
 mod plan;
 pub mod qwen35;

@@ -167,6 +167,192 @@ mod tests {
         }
     }
 
+    /// Q2_0 is the same bit-plane dot as PQ2_0, at group 64.
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn cube_matvec_q2_0_matches_num_oracle_on_vulkan() {
+        let client = crate::probe_client();
+        // Eight rows, so a plane that forgets ROWS_PER_LANE writes the wrong
+        // pair. Two blocks per row, so the second block is not word-aligned.
+        let mut rows = Vec::new();
+        for r in 0..8 {
+            for b in 0..2 {
+                let mut blk = vec![0u8; hoshino_num::Q2_0_BLOCK_BYTES];
+                let scale = 0.25 + (r as f32) * 0.1 + (b as f32) * 0.05;
+                blk[0..2].copy_from_slice(&hoshino_num::f32_to_f16(scale).to_le_bytes());
+                blk[2] = 0xE4 ^ (r as u8).wrapping_mul(17);
+                blk[3] = 0x1B ^ (b as u8).wrapping_mul(29);
+                rows.extend_from_slice(&blk);
+            }
+        }
+        rows.extend_from_slice(&[0u8; 4]);
+        // Wide enough that a lane walks more than one slice, and tall enough
+        // for more than one workgroup. The 8x128 case above hides both.
+        let (out_dim, in_dim) = (16usize, 4096usize);
+        let mut wide = Vec::with_capacity(out_dim * (in_dim / 64) * hoshino_num::Q2_0_BLOCK_BYTES);
+        for r in 0..out_dim {
+            for b in 0..(in_dim / 64) {
+                let mut blk = vec![0u8; hoshino_num::Q2_0_BLOCK_BYTES];
+                let scale = 0.05 + ((r * 3 + b) % 17) as f32 * 0.02;
+                blk[0..2].copy_from_slice(&hoshino_num::f32_to_f16(scale).to_le_bytes());
+                blk[2] = 0xE4 ^ (r as u8).wrapping_mul(3);
+                blk[3] = 0x1B ^ (b as u8);
+                blk[4] = (r as u8).wrapping_add(b as u8);
+                wide.extend_from_slice(&blk);
+            }
+        }
+        wide.extend_from_slice(&[0u8; 4]);
+        let xw: Vec<f32> = (0..in_dim)
+            .map(|i| ((i * 13) % 29) as f32 * 0.01 - 0.1)
+            .collect();
+        let xwb: Vec<u8> = xw.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let ww = client.create_from_slice(&wide);
+        let xwh = client.create_from_slice(&xwb);
+        let yw = client.empty(in_dim * 4);
+        let ysw = client.empty((in_dim / 32) * 4);
+        let outw = client.empty(out_dim * 4);
+        crate::ops::Ops::quantize_q8(&client, &xwh, &yw, &ysw, in_dim);
+        crate::ops::Ops::matvec(
+            &client,
+            hoshino_num::QuantFormat::Q2_0,
+            &ww,
+            &yw,
+            &ysw,
+            &outw,
+            out_dim,
+            in_dim,
+        );
+        let gotw: Vec<f32> = client
+            .read_one(outw)
+            .expect("read wide")
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let rb = (in_dim / 64) * hoshino_num::Q2_0_BLOCK_BYTES;
+        for (r, g) in gotw.iter().enumerate() {
+            let row = hoshino_num::dequant_row(
+                hoshino_num::ggml::Q2_0,
+                &wide[r * rb..(r + 1) * rb],
+                in_dim,
+            )
+            .unwrap();
+            let abs: f32 = row.iter().zip(&xw).map(|(w, v)| (w * v).abs()).sum();
+            let want: f32 = row.iter().zip(&xw).map(|(w, v)| w * v).sum();
+            assert!(
+                (g - want).abs() <= 2e-3 * abs.max(1.0),
+                "wide row {r}: cube {g} vs oracle {want}"
+            );
+        }
+
+        let x: Vec<f32> = (0..128).map(|i| (i as f32) * 0.03 - 0.4).collect();
+        let xbytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let w = client.create_from_slice(&rows);
+        let xh = client.create_from_slice(&xbytes);
+        let y = client.empty(128 * 4);
+        let ys = client.empty(4 * 4);
+        let out = client.empty(8 * 4);
+        crate::ops::Ops::quantize_q8(&client, &xh, &y, &ys, 128);
+        crate::ops::Ops::matvec(
+            &client,
+            hoshino_num::QuantFormat::Q2_0,
+            &w,
+            &y,
+            &ys,
+            &out,
+            8,
+            128,
+        );
+        let got: Vec<f32> = client
+            .read_one(out)
+            .expect("read out")
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        let row_bytes = 2 * hoshino_num::Q2_0_BLOCK_BYTES;
+        for (r, g) in got.iter().enumerate() {
+            let blk = &rows[r * row_bytes..(r + 1) * row_bytes];
+            let row = hoshino_num::dequant_row(hoshino_num::ggml::Q2_0, blk, 128).unwrap();
+            let abs: f32 = row.iter().zip(&x).map(|(w, v)| (w * v).abs()).sum();
+            let want: f32 = row.iter().zip(&x).map(|(w, v)| w * v).sum();
+            assert!(
+                (g - want).abs() <= 2e-3 * abs.max(1.0),
+                "row {r}: cube Vulkan {g} vs oracle {want}"
+            );
+        }
+    }
+
+    /// The Q2_0 token tile matches one GEMV per token, including a short tail.
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn cube_matmul_q2_0_tile_matches_matvec() {
+        let client = crate::probe_client();
+        let mut blk = vec![0u8; hoshino_num::Q2_0_BLOCK_BYTES];
+        blk[0..2].copy_from_slice(&hoshino_num::f32_to_f16(0.25).to_le_bytes());
+        blk[2] = 0xE4;
+        blk[3] = 0x1B;
+        let weights: Vec<u8> = blk.iter().copied().chain(blk.iter().copied()).collect();
+        let m = 5usize;
+        let in_dim = 64usize;
+        let out_dim = 2usize;
+        let mut x = Vec::new();
+        for t in 0..m {
+            for i in 0..in_dim {
+                x.push((i as f32) * 0.02 - 0.5 + t as f32 * 0.11);
+            }
+        }
+        let xbytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let w = client.create_from_slice(&weights);
+        let xh = client.create_from_slice(&xbytes);
+        let y = client.empty(m * in_dim * 4);
+        let ys = client.empty(m * (in_dim / 32) * 4);
+        let batched = client.empty(m * out_dim * 4);
+        let one = client.empty(in_dim * 4);
+        let one_s = client.empty((in_dim / 32) * 4);
+        let single = client.empty(out_dim * 4);
+        crate::ops::Ops::quantize_q8(&client, &xh, &y, &ys, m * in_dim);
+        crate::ops::Ops::matmul(
+            &client,
+            hoshino_num::QuantFormat::Q2_0,
+            &w,
+            &y,
+            &ys,
+            &batched,
+            out_dim,
+            in_dim,
+            m,
+        );
+        let got: Vec<f32> = client
+            .read_one(batched)
+            .expect("read matmul")
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for t in 0..m {
+            crate::ops::Ops::copy_f32(&client, &xh, t * in_dim, &one, 0, in_dim);
+            crate::ops::Ops::quantize_q8(&client, &one, &one, &one_s, in_dim);
+            crate::ops::Ops::matvec(
+                &client,
+                hoshino_num::QuantFormat::Q2_0,
+                &w,
+                &one,
+                &one_s,
+                &single,
+                out_dim,
+                in_dim,
+            );
+            let row: Vec<f32> = client
+                .read_one(single.clone())
+                .expect("read matvec")
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            for r in 0..out_dim {
+                let g = got[t * out_dim + r];
+                assert!((g - row[r]).abs() < 1e-4, "t {t} r {r}: {g} vs {}", row[r]);
+            }
+        }
+    }
+
     /// Tiled prefill matmul against one GEMV per token, including a tail tile
     /// (`m` is not a multiple of the token tile).
     #[test]
