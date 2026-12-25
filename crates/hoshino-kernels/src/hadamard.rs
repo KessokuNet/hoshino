@@ -12,6 +12,13 @@ use cubecl_runtime::server::Handle;
 
 use crate::ops::arg;
 
+/// Largest block the shared tile holds. Prism's Qwen3.5 folds are 4096.
+pub const BLOCK_MAX: usize = 4096;
+
+/// Four waves. A 64-lane group is one wave and leaves the butterfly's shared
+/// loads waiting; four cover that latency without growing the 16 KB tile.
+const LANES: usize = 256;
+
 #[cube(launch)]
 fn hadamard_blocks(
     x: &mut [f32],
@@ -21,48 +28,54 @@ fn hadamard_blocks(
     block: usize,
     signs_after: u32,
 ) {
+    // One block, staged once. A scalar lane re-read the same elements from
+    // VRAM at every stage, and that was the whole decode step.
+    let mut tile = Shared::<[f32]>::new_slice(BLOCK_MAX);
     let gid = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
-    if gid < n_blocks && UNIT_POS_X == 0u32 {
+    let lane = UNIT_POS_X as usize;
+    if gid < n_blocks {
         let per = width / block;
         let row = gid / per;
         let bi = gid % per;
         let base = row * width + bi * block;
         let sign_base = bi * block;
-        if signs_after == 0u32 {
-            let mut i = 0usize;
-            while i < block {
-                x[base + i] *= signs[sign_base + i];
-                i += 1usize;
+        let mut i = lane;
+        while i < block {
+            let mut v = x[base + i];
+            if signs_after == 0u32 {
+                v *= signs[sign_base + i];
             }
+            tile[i] = v;
+            i += LANES;
         }
+        sync_cube();
+
         let mut len = 1usize;
         while len < block {
-            let mut i = 0usize;
-            while i < block {
-                let mut j = 0usize;
-                while j < len {
-                    let a = x[base + i + j];
-                    let c = x[base + i + j + len];
-                    x[base + i + j] = a + c;
-                    x[base + i + j + len] = a - c;
-                    j += 1usize;
-                }
-                i += len + len;
+            let mut p = lane;
+            let pairs = block / 2usize;
+            while p < pairs {
+                let j = p % len;
+                let at = (p / len) * (len + len) + j;
+                let a = tile[at];
+                let c = tile[at + len];
+                tile[at] = a + c;
+                tile[at + len] = a - c;
+                p += LANES;
             }
+            sync_cube();
             len += len;
         }
+
         let scale = 1.0f32 / f32::sqrt(f32::cast_from(block));
-        let mut i = 0usize;
+        let mut i = lane;
         while i < block {
-            x[base + i] *= scale;
-            i += 1usize;
-        }
-        if signs_after != 0u32 {
-            let mut i = 0usize;
-            while i < block {
-                x[base + i] *= signs[sign_base + i];
-                i += 1usize;
+            let mut v = tile[i] * scale;
+            if signs_after != 0u32 {
+                v *= signs[sign_base + i];
             }
+            x[base + i] = v;
+            i += LANES;
         }
     }
 }
@@ -108,12 +121,18 @@ pub fn hadamard(
     block: usize,
     signs_after: bool,
 ) {
+    assert!(
+        block.is_power_of_two() && block <= BLOCK_MAX && width.is_multiple_of(block),
+        "hadamard block {block} width {width} does not fit the {BLOCK_MAX} tile"
+    );
     let n_blocks = rows * (width / block);
-    let (count, dim) = grid(n_blocks.max(1));
+    let n = n_blocks.max(1);
+    let gx = n.min(65535);
+    let gy = n.div_ceil(gx);
     hadamard_blocks::launch(
         client,
-        count,
-        dim,
+        CubeCount::Static(gx as u32, gy as u32, 1),
+        CubeDim::new_1d(LANES as u32),
         arg(x, rows * width),
         arg(signs, width),
         n_blocks,
@@ -218,6 +237,26 @@ mod tests {
         let got = f32s(&client.read_one(xb).expect("read"));
         for (a, b) in got.iter().zip(&back) {
             assert!((a - b).abs() < 1e-4, "inverse {a} vs {b}");
+        }
+
+        // The decode block. A 16-wide tile hides a lane mapping that only
+        // covers the first wave.
+        let block = 4096usize;
+        let mut x: Vec<f32> = (0..block)
+            .map(|i| ((i * 17 % 31) as f32 - 15.0) / 9.0)
+            .collect();
+        let signs: Vec<f32> = (0..block)
+            .map(|i| if i % 5 == 0 { -1.0 } else { 1.0 })
+            .collect();
+        let mut want = x.clone();
+        fwht(&mut want, block, &signs, false);
+        let xb = client.create_from_slice(&bytes(&x));
+        let sb = client.create_from_slice(&bytes(&signs));
+        hadamard(&client, &xb, &sb, 1, block, block, false);
+        let got = f32s(&client.read_one(xb).expect("read wide"));
+        for (i, (a, b)) in got.iter().zip(&want).enumerate() {
+            let tol = 1e-3 * b.abs().max(1.0);
+            assert!((a - b).abs() <= tol, "wide [{i}] {a} vs {b}");
         }
     }
 

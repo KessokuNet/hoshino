@@ -49,8 +49,11 @@ impl Hadamard {
         }
         let block = meta_u64(md, "prism.hadamard.block_size")
             .ok_or("prism.hadamard.block_size is missing")? as usize;
-        if block == 0 || !block.is_power_of_two() {
-            return Err(format!("invalid prism.hadamard.block_size {block}"));
+        if block == 0 || !block.is_power_of_two() || block > hoshino_kernels::hadamard::BLOCK_MAX {
+            return Err(format!(
+                "invalid prism.hadamard.block_size {block} (max {})",
+                hoshino_kernels::hadamard::BLOCK_MAX
+            ));
         }
         let sign_mode = meta_str(md, "prism.hadamard.sign_mode")?;
         let (table, signs_after) = match sign_mode {
