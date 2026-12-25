@@ -14,7 +14,15 @@ members = [
 [workspace.dependencies]
 cubecl = { version = "=0.12.0-pre.4", features = ["wgpu", "vulkan", "stdlib"] }
 cubecl-runtime = "=0.12.0-pre.4"
-burn = { version = "=0.23.0-pre.4", default-features = false, features = ["std", "wgpu", "vulkan", "extension"] }
+# `cpu` is Burn's LLVM JIT device, for tensors that have to live in host RAM.
+# Fusion and autotune stay off: together they still return the wrong token on a
+# second cached Vulkan forward (tracel-ai/burn#5257). Fusion alone does not touch
+# the hand-launched kernels, so it would not change their speed either.
+# llvm-sys stays at 231.0.5 in Cargo.lock. 231.0.6 hides LLVM_InitializeNative*
+# when cubecl-cpu's disable-alltargets-init is on, while tracel-llvm-bundler still
+# links those symbols for pliron-llvm. Do not cargo-update llvm-sys past 231.0.5
+# until that cfg is split.
+burn = { version = "=0.23.0-pre.4", default-features = false, features = ["std", "wgpu", "vulkan", "cpu", "extension"] }
 burn-cubecl = { version = "=0.23.0-pre.4", default-features = false, features = ["std"] }
 gguf-rs = { path = "third_party/gguf-rs", features = ["mmap"] }
 hf-hub = { version = "1", default-features = false, features = ["blocking", "rustls-tls"] }
