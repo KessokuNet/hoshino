@@ -6,14 +6,13 @@
 //! layout. A model whose metadata carries no template falls back to the
 //! plain ChatML form below.
 
-use minijinja::value::Serde;
 use minijinja::{Environment, Error, ErrorKind, Value};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::loader::{GgufFile, metadata_str};
 
 /// One message of the conversation, as a chat template sees it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
@@ -46,6 +45,30 @@ struct TemplateContext<'a> {
     tools: Option<Vec<()>>,
 }
 
+/// Instruction budget for one render: the template comes out of an untrusted
+/// GGUF, and a looping one would otherwise pin the process on the first request.
+const CHAT_TEMPLATE_FUEL: u64 = 100_000_000;
+
+/// Jinja2's `iterable` test: strings, sequences, maps and lazy iterables.
+/// minijinja has no such test, but templates use it to tell a list of messages
+/// from a single string.
+fn is_iterable(value: &Value) -> bool {
+    use minijinja::value::ValueKind as K;
+    matches!(
+        value.kind(),
+        K::Undefined | K::String | K::Bytes | K::Seq | K::Map | K::Iterable
+    )
+}
+
+/// Jinja2's `sequence` test: has a length and is indexable.
+fn is_sequence(value: &Value) -> bool {
+    use minijinja::value::ValueKind as K;
+    matches!(
+        value.kind(),
+        K::Undefined | K::String | K::Bytes | K::Seq | K::Map
+    )
+}
+
 /// A parsed GGUF chat template.
 pub struct ChatTemplate {
     env: Environment<'static>,
@@ -62,49 +85,22 @@ impl ChatTemplate {
 
     pub fn new(source: String) -> Result<Self, String> {
         let mut env = Environment::new();
-        env.add_template_owned("chat", source)
-            .map_err(|e| format!("chat template does not parse: {e}"))?;
-        // Models call `raise_exception('...')` for invalid message layouts;
-        // surface it as an ordinary render failure.
+        // llama.cpp renders chat templates with Jinja's trim/lstrip blocks on
+        // (its lexer always sets both), and it bounds the render: the template
+        // is untrusted input from a published GGUF.
+        env.set_trim_blocks(true);
+        env.set_lstrip_blocks(true);
+        env.set_fuel(Some(CHAT_TEMPLATE_FUEL));
+        // HF templates call Python's str/dict/list methods; minijinja-contrib's
+        // pycompat is the same shim llama.cpp's minja provides.
+        env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+        env.add_test("iterable", is_iterable);
+        env.add_test("sequence", is_sequence);
         env.add_function("raise_exception", |msg: String| -> Result<String, Error> {
             Err(Error::new(ErrorKind::InvalidOperation, msg))
         });
-        // GGUF templates are written for Python's `str` (llama.cpp's minja
-        // provides the same shims), so add the handful of string methods the
-        // Qwen3.5 template calls.
-        env.set_unknown_method_callback(|_state, value, method, args| {
-            let s = value
-                .as_str()
-                .ok_or_else(|| Error::new(ErrorKind::UnknownMethod, "not a string"))?;
-            let arg = |i: usize| -> Result<&str, Error> {
-                args.get(i)
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| Error::new(ErrorKind::InvalidOperation, "expected a string"))
-            };
-            match method {
-                "startswith" => Ok(Value::from(s.starts_with(arg(0)?))),
-                "endswith" => Ok(Value::from(s.ends_with(arg(0)?))),
-                "split" => Ok(Value::from(
-                    s.split(arg(0)?).map(str::to_string).collect::<Vec<_>>(),
-                )),
-                "strip" => {
-                    let chars: Vec<char> = arg(0)?.chars().collect();
-                    Ok(Value::from(s.trim_matches(&chars[..]).to_string()))
-                }
-                "lstrip" => {
-                    let chars: Vec<char> = arg(0)?.chars().collect();
-                    Ok(Value::from(s.trim_start_matches(&chars[..]).to_string()))
-                }
-                "rstrip" => {
-                    let chars: Vec<char> = arg(0)?.chars().collect();
-                    Ok(Value::from(s.trim_end_matches(&chars[..]).to_string()))
-                }
-                other => Err(Error::new(
-                    ErrorKind::UnknownMethod,
-                    format!("string has no method named {other}"),
-                )),
-            }
-        });
+        env.add_template_owned("chat", source)
+            .map_err(|e| format!("chat template does not parse: {e}"))?;
         Ok(Self { env })
     }
 
@@ -127,7 +123,7 @@ impl ChatTemplate {
             tools: Option::<Vec<()>>::None,
         };
         template
-            .render(Value::from(Serde(&ctx)))
+            .render(Value::from_serialize(&ctx))
             .map_err(|e| format!("chat template failed: {e}"))
     }
 }

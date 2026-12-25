@@ -1,14 +1,30 @@
-use clap::Parser;
+mod serve;
+
+use clap::{Args, Parser, Subcommand};
 use hoshino_core::arch::Qwen35Arch;
 use hoshino_core::ModelArch;
 use std::path::PathBuf;
+use std::time::Duration;
 use tracing::info;
 
 #[derive(Parser, Debug)]
-#[command(name = "hoshino", about = "Qwen3.5-4B Q4_K_M inference on RADV/Vulkan")]
+#[command(
+    name = "hoshino",
+    about = "Qwen3.5-4B Q4_K_M inference on RADV/Vulkan",
+    args_conflicts_with_subcommands = true
+)]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    #[command(flatten)]
+    run: RunArgs,
+}
+
+#[derive(Args, Debug)]
+struct RunArgs {
     /// Prompt to encode
-    prompt: String,
+    prompt: Option<String>,
 
     /// Explicit GGUF path inside HF_HUB_CACHE
     #[arg(long)]
@@ -35,6 +51,47 @@ struct Cli {
     warmup: bool,
 }
 
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Serve the model over HTTP (native + OpenAI-compatible endpoints)
+    Serve(ServeArgs),
+}
+
+#[derive(Args, Debug)]
+struct ServeArgs {
+    /// Address to bind the HTTP listener on
+    #[arg(long, env = "HOSHINO_BIND", default_value = "127.0.0.1:8080")]
+    bind: std::net::SocketAddr,
+
+    /// Explicit GGUF path inside HF_HUB_CACHE
+    #[arg(long, env = "HOSHINO_MODEL")]
+    model: Option<PathBuf>,
+
+    /// Hugging Face repo id in the cache
+    #[arg(long)]
+    repo: Option<String>,
+
+    /// File name inside the repo
+    #[arg(long)]
+    file: Option<String>,
+
+    /// Maximum context length
+    #[arg(long, default_value_t = 2048)]
+    context: usize,
+
+    /// How many requests may wait for the engine
+    #[arg(long, default_value_t = 2)]
+    queue: usize,
+
+    /// Request body size limit in bytes
+    #[arg(long, default_value_t = 1024 * 1024)]
+    body_limit: usize,
+
+    /// Request timeout in seconds (buffered generation)
+    #[arg(long, default_value_t = 120)]
+    timeout_s: u64,
+}
+
 fn init_tracing() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -48,10 +105,37 @@ fn init_tracing() {
 fn main() {
     init_tracing();
     let cli = Cli::parse();
+    match cli.command {
+        Some(Command::Serve(args)) => {
+            let cfg = serve::ServeConfig {
+                bind: args.bind,
+                model: args.model,
+                repo: args.repo,
+                file: args.file,
+                ctx: args.context,
+                queue: args.queue,
+                body_limit: args.body_limit,
+                request_timeout: Duration::from_secs(args.timeout_s),
+            };
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            if let Err(e) = rt.block_on(serve::run(cfg)) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        None => run_once(cli.run),
+    }
+}
+
+fn run_once(args: RunArgs) {
+    let Some(prompt) = args.prompt else {
+        eprintln!("a prompt is required (or use `hoshino serve`)");
+        std::process::exit(2);
+    };
     let path = match hoshino_gguf::resolve_model_path(
-        cli.model.as_deref(),
-        cli.repo.as_deref(),
-        cli.file.as_deref(),
+        args.model.as_deref(),
+        args.repo.as_deref(),
+        args.file.as_deref(),
     ) {
         Ok(path) => path,
         Err(e) => {
@@ -82,7 +166,7 @@ fn main() {
         let v = hoshino_gguf::loader::metadata_u64(&gguf.metadata, "tokenizer.ggml.eos_token_id");
         v.unwrap_or(248046) as u32
     };
-    let prompt_ids = match tok.encode(&cli.prompt) {
+    let prompt_ids = match tok.encode(&prompt) {
         Ok(ids) => ids,
         Err(e) => {
             eprintln!("{e}");
@@ -92,21 +176,18 @@ fn main() {
     info!(prompt_tokens = prompt_ids.len(), "prompt tokenized");
 
     let mut arch = Qwen35Arch::new(&gguf, eos_id);
-    if let Err(e) = arch.setup(&gguf, cli.context) {
+    if let Err(e) = arch.setup(&gguf, args.context) {
         eprintln!("{e}");
         std::process::exit(1);
     }
-    if cli.warmup {
+    if args.warmup {
         let _ = arch.generate(&prompt_ids, 2, true);
     }
     let model: Box<dyn ModelArch> = Box::new(arch);
     let mut model = model;
-    match model.generate(&prompt_ids, cli.max_tokens, false) {
+    match model.generate(&prompt_ids, args.max_tokens, false) {
         Ok(report) => {
-            println!(
-                "output: {}",
-                tok.decode(&report.generated)
-            );
+            println!("output: {}", tok.decode(&report.generated));
             println!(
                 "{}",
                 serde_json::json!({

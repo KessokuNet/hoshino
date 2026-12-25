@@ -10,6 +10,17 @@ pub mod qwen35;
 pub use gemma4::Gemma4Arch;
 pub use qwen35::Qwen35Arch;
 
+/// Why a generation stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    /// The model emitted the end-of-sequence token.
+    Eos,
+    /// The requested token budget was reached.
+    MaxTokens,
+    /// The caller asked to stop (client disconnect, deadline).
+    Cancelled,
+}
+
 /// Generation report shared by every arch backend.
 #[derive(Debug, Clone)]
 pub struct GenReport {
@@ -23,6 +34,7 @@ pub struct GenReport {
     pub kv_ops: u64,
     pub sampler_calls: u64,
     pub vram_peak_mb: f64,
+    pub stop_reason: StopReason,
 }
 
 /// The only thing the front-end may know about a backend.

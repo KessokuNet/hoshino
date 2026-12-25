@@ -71,6 +71,20 @@ impl Qwen35Arch {
         inf.generate(prompt_ids, max_tokens, quiet)
     }
 
+    /// Greedy generation, calling `on_token` for every emitted token. Returning
+    /// `false` stops generation at the next token boundary (client disconnect
+    /// or deadline); the report's `stop_reason` then says `Cancelled`.
+    pub fn generate_stream(
+        &mut self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        quiet: bool,
+        mut on_token: impl FnMut(u32) -> bool,
+    ) -> Result<GenReport, String> {
+        let inf = self.inf.as_mut().ok_or("arch not set up")?;
+        inf.generate_stream(prompt_ids, max_tokens, quiet, on_token)
+    }
+
     pub fn decode_text(&self, ids: &[u32], tok: &hoshino_gguf::tokenizer::PromptTokenizer) -> String {
         let _ = self;
         String::new()
@@ -634,11 +648,15 @@ impl Inference {
         vals
     }
 
-    pub fn generate(
+    /// Greedy generation, calling `on_token` for every emitted token. Returning
+    /// `false` stops generation at the next token boundary (client disconnect
+    /// or deadline); the report's `stop_reason` then says `Cancelled`.
+    pub fn generate_stream(
         &mut self,
         prompt_ids: &[u32],
         max_tokens: usize,
         quiet: bool,
+        mut on_token: impl FnMut(u32) -> bool,
     ) -> Result<GenReport, String> {
         if prompt_ids.is_empty() {
             return Err("empty prompt".into());
@@ -691,7 +709,11 @@ impl Inference {
         let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
         let mut last_tok = self.read_tok();
         generated.push(last_tok);
-        if max_tokens > 1 {
+        let mut stop = crate::StopReason::MaxTokens;
+        if !on_token(last_tok) {
+            stop = crate::StopReason::Cancelled;
+        }
+        if max_tokens > 1 && stop != crate::StopReason::Cancelled {
             Ops::set_id(&self.client, &self.ids, self.ctx, prompt_len, last_tok);
         }
         let mut decode_total_ms = 0.0f64;
@@ -699,7 +721,7 @@ impl Inference {
         let mut stopped_eos = last_tok == self.eos_id;
 
         for step in 0..max_tokens.saturating_sub(1) {
-            if stopped_eos {
+            if stopped_eos || stop == crate::StopReason::Cancelled {
                 break;
             }
             let pos = prompt_len + step;
@@ -730,6 +752,11 @@ impl Inference {
             last_tok = tok;
             if tok == self.eos_id {
                 stopped_eos = true;
+                stop = crate::StopReason::Eos;
+                break;
+            }
+            if !on_token(tok) {
+                stop = crate::StopReason::Cancelled;
                 break;
             }
         }
@@ -762,7 +789,17 @@ impl Inference {
             kv_ops: self.kv_ops,
             sampler_calls: self.sampler_calls,
             vram_peak_mb,
+            stop_reason: stop,
         })
+    }
+
+    pub fn generate(
+        &mut self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        quiet: bool,
+    ) -> Result<GenReport, String> {
+        self.generate_stream(prompt_ids, max_tokens, quiet, |_| true)
     }
 
     pub fn warmup(&mut self, prompt_ids: &[u32]) -> Result<(), String> {

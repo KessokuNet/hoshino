@@ -60,11 +60,29 @@ fn tokenizer_spec_from_gguf(file: &GgufFile) -> Result<Value, String> {
     for (i, token) in tokens.iter().enumerate() {
         vocab.insert(token.clone(), i);
     }
+    // Control tokens (`<|im_start|>`, `<|fim_middle|>`, ...) are ordinary
+    // vocabulary entries in the GGUF, so without this list the BPE model
+    // splits them into `<` `|` `im` ..., and both prompt templating and
+    // decoding come out wrong.
+    let mut added_tokens = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        if is_control_token(token) {
+            added_tokens.push(json!({
+                "id": i,
+                "content": token,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": false,
+            }));
+        }
+    }
     Ok(json!({
         "version": "1.0",
         "truncation": null,
         "padding": null,
-        "added_tokens": [],
+        "added_tokens": added_tokens,
         "normalizer": null,
         "pre_tokenizer": {
             "type": "ByteLevel",
@@ -93,6 +111,11 @@ fn tokenizer_spec_from_gguf(file: &GgufFile) -> Result<Value, String> {
     }))
 }
 
+/// Chat/FIM control tokens: `<|im_start|>`, `<|endoftext|>`, `<|fim_prefix|>`.
+fn is_control_token(token: &str) -> bool {
+    token.starts_with("<|") && token.ends_with("|>")
+}
+
 fn array_strings(metadata: &BTreeMap<String, Value>, key: &str) -> Result<Vec<String>, String> {
     let arr = metadata
         .get(key)
@@ -118,6 +141,24 @@ mod tests {
         let tok = PromptTokenizer::from_file(&path).expect("load tokenizer");
         let ids = tok.encode("The capital of France is").expect("encode");
         assert_eq!(ids, vec![760, 6511, 314, 9338, 369]);
+    }
+
+    #[test]
+    fn control_tokens_are_single_ids() {
+        let path = PathBuf::from("/mnt/scratch/hf/hub/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf");
+        if !path.is_file() {
+            eprintln!("skipping: {} absent", path.display());
+            return;
+        }
+        let file = crate::loader::open_gguf(&path).expect("open GGUF");
+        let tok = PromptTokenizer::from_gguf(&file).expect("build from GGUF");
+        let prompt = "<|im_start|>user\nhi<|im_end|>\n";
+        let ids = tok.encode(prompt).expect("encode");
+        // <|im_start|> and <|im_end|> are vocabulary entries, not BPE splits:
+        // one id each, so the markers do not expand into `<`, `|`, `im`, ...
+        assert_eq!(ids.first(), Some(&248045), "ids={ids:?}");
+        assert_eq!(ids.get(4), Some(&248046), "ids={ids:?}");
+        assert_eq!(tok.decode(&ids), prompt);
     }
 
     #[test]
