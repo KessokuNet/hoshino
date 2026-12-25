@@ -204,6 +204,17 @@ pub struct Inference {
     argmax_idxs: Buf,
     // per layer state
     kv_cache: HashMap<usize, (Buf, Buf)>,
+    /// Positions `[0, kv_gpu)` are attended from the device cache. Equal to
+    /// `ctx` when the host tier is off, so the split costs nothing when unused.
+    ///
+    /// A long context does not fit in VRAM beside the weights. The device
+    /// buffers hold only the first `kv_gpu` rows; a write at `p >= kv_gpu`
+    /// lands in `kv_host` instead, and the attention for that query merges a
+    /// device partial over `[0, kv_gpu)` with a host partial over the rest.
+    kv_gpu: usize,
+    /// K and V from position `kv_gpu` on, row-major `[ctx - kv_gpu, N_KV,
+    /// HEAD_DIM]`. Empty when the split is off.
+    kv_host: HashMap<usize, (Vec<f32>, Vec<f32>)>,
     gdn_state: HashMap<usize, Buf>,
     conv_ring: HashMap<usize, Buf>,
     pub kv_ops: u64,
@@ -218,6 +229,83 @@ pub struct Inference {
 
 fn alloc_f32(device: &burn::tensor::Device, n: usize) -> Buf {
     backend::alloc_f32(device, n)
+}
+
+/// How many leading KV positions stay on the device. `HOSHINO_KV_GPU_CTX`
+/// names the cut; absent, unparseable, or at least `ctx` keeps everything on
+/// the device, which is the behaviour from before the split existed.
+fn kv_gpu_positions(ctx: usize) -> Result<usize, String> {
+    let Some(raw) = std::env::var("HOSHINO_KV_GPU_CTX").ok() else {
+        return Ok(ctx);
+    };
+    let g: usize = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("HOSHINO_KV_GPU_CTX={raw:?} is not a position count"))?;
+    if g == 0 {
+        return Err("HOSHINO_KV_GPU_CTX must leave at least one position on the device".into());
+    }
+    Ok(g.min(ctx))
+}
+
+/// Join a device attention partial with a host one.
+///
+/// `scores` holds the unnormalized device scores for the first `gpu_rows`
+/// positions, strided by `ctx` per head. `out_gpu` is the softmax over just
+/// those, and `k_host`/`v_host` the rows the device did not attend,
+/// token-major `[host_rows, n_kv, head_dim]`. The result is the softmax over
+/// both windows: each partial is rescaled by the share of the denominator its
+/// own max accounts for.
+fn merge_attention(
+    q: &[f32],
+    scores: &[f32],
+    out_gpu: &[f32],
+    k_host: &[f32],
+    v_host: &[f32],
+    gpu_rows: usize,
+    host_rows: usize,
+    ctx: usize,
+    scale: f32,
+) -> Vec<f32> {
+    let group = N_HEADS / N_KV;
+    let mut out = vec![0.0f32; N_HEADS * HEAD_DIM];
+    for h in 0..N_HEADS {
+        let kv = h / group;
+        let mut max_gpu = f32::NEG_INFINITY;
+        for t in 0..gpu_rows {
+            max_gpu = max_gpu.max(scores[h * ctx + t]);
+        }
+        let mut sum_gpu = 0.0f32;
+        for t in 0..gpu_rows {
+            sum_gpu += (scores[h * ctx + t] - max_gpu).exp();
+        }
+        let mut max_cpu = f32::NEG_INFINITY;
+        let mut dots = vec![0.0f32; host_rows];
+        for t in 0..host_rows {
+            let mut dot = 0.0f32;
+            for d in 0..HEAD_DIM {
+                dot += q[h * HEAD_DIM + d] * k_host[t * N_KV * HEAD_DIM + kv * HEAD_DIM + d];
+            }
+            dots[t] = dot * scale;
+            max_cpu = max_cpu.max(dots[t]);
+        }
+        let max = max_gpu.max(max_cpu);
+        let m_gpu = (max_gpu - max).exp() * sum_gpu;
+        let mut m_cpu = 0.0f32;
+        for dot in &mut dots {
+            *dot = (*dot - max).exp();
+            m_cpu += *dot;
+        }
+        let denom = m_gpu + m_cpu;
+        for d in 0..HEAD_DIM {
+            let mut acc = out_gpu[h * HEAD_DIM + d] * m_gpu;
+            for t in 0..host_rows {
+                acc += dots[t] * v_host[t * N_KV * HEAD_DIM + kv * HEAD_DIM + d];
+            }
+            out[h * HEAD_DIM + d] = acc / denom;
+        }
+    }
+    out
 }
 
 fn same(gguf: &GgufFile, key: &str, want: usize) -> Result<(), String> {
@@ -306,16 +394,24 @@ impl Inference {
 
         let ids = backend::upload_bytes(&device, &vec![0u8; ctx * 4]);
         let tok_out = backend::upload_bytes(&device, &[0u8; 4]);
+        let kv_gpu = kv_gpu_positions(ctx)?;
 
         let mut kv_cache = HashMap::new();
+        let mut kv_host = HashMap::new();
         let mut state = HashMap::new();
         let mut ring = HashMap::new();
+        // The attention kernels index the cache token-major, so the device
+        // tier can be exactly as wide as the positions it serves.
+        let kv_elems = kv_gpu * N_KV * HEAD_DIM;
         for il in 0..N_LAYER {
             if (il + 1) % FULL_ATTN_INTERVAL == 0 {
-                let n = ctx * N_KV * HEAD_DIM;
-                let k = backend::zero(alloc_f32(&device, n), n);
-                let v = backend::zero(alloc_f32(&device, n), n);
+                let k = backend::zero(alloc_f32(&device, kv_elems), kv_elems);
+                let v = backend::zero(alloc_f32(&device, kv_elems), kv_elems);
                 kv_cache.insert(il, (k, v));
+                if kv_gpu < ctx {
+                    let hn = (ctx - kv_gpu) * N_KV * HEAD_DIM;
+                    kv_host.insert(il, (vec![0.0; hn], vec![0.0; hn]));
+                }
             } else {
                 let sn = N_V_HEADS * GDN_DIM * GDN_DIM;
                 let rn = 4 * CONV_CHANNELS;
@@ -398,6 +494,8 @@ impl Inference {
             argmax_vals: alloc_f32(&device, ARGMAX_CHUNKS),
             argmax_idxs: alloc_f32(&device, ARGMAX_CHUNKS),
             kv_cache,
+            kv_gpu,
+            kv_host,
             gdn_state: state,
             conv_ring: ring,
             kv_ops: 0,
@@ -510,12 +608,16 @@ impl Inference {
     }
 
     pub fn reset_state(&mut self) {
-        let kv_n = self.ctx * N_KV * HEAD_DIM;
+        let kv_n = self.kv_gpu * N_KV * HEAD_DIM;
         let layers: Vec<usize> = self.kv_cache.keys().copied().collect();
         for il in layers {
             let (k, v) = self.kv_cache.remove(&il).expect("kv layer");
             self.kv_cache
                 .insert(il, (backend::zero(k, kv_n), backend::zero(v, kv_n)));
+        }
+        for (k, v) in self.kv_host.values_mut() {
+            k.fill(0.0);
+            v.fill(0.0);
         }
         let gdn_n = N_V_HEADS * GDN_DIM * GDN_DIM;
         let linear: Vec<usize> = self.gdn_state.keys().copied().collect();
@@ -568,15 +670,25 @@ impl Inference {
     }
 
     fn capture_prefix(&self, n_tokens: usize) -> Result<crate::prefix::Capture, String> {
-        let k_elems = n_tokens * N_KV * HEAD_DIM;
+        let row = N_KV * HEAD_DIM;
+        let gpu = n_tokens.min(self.kv_gpu);
         let mut kv_layers: Vec<usize> = self.kv_cache.keys().copied().collect();
         kv_layers.sort();
         let mut kv_k = Vec::with_capacity(kv_layers.len());
         let mut kv_v = Vec::with_capacity(kv_layers.len());
         for il in kv_layers {
             let (k, v) = &self.kv_cache[&il];
-            kv_k.push((il, self.read_f32(k, k_elems)?));
-            kv_v.push((il, self.read_f32(v, k_elems)?));
+            // The snapshot is the whole prefix, whichever tier holds it.
+            let mut kk = self.read_f32(k, gpu * row)?;
+            let mut vv = self.read_f32(v, gpu * row)?;
+            if n_tokens > gpu {
+                let (hk, hv) = &self.kv_host[&il];
+                let host = (n_tokens - gpu) * row;
+                kk.extend_from_slice(&hk[..host]);
+                vv.extend_from_slice(&hv[..host]);
+            }
+            kv_k.push((il, kk));
+            kv_v.push((il, vv));
         }
         let mut linear: Vec<usize> = self.gdn_state.keys().copied().collect();
         linear.sort();
@@ -612,8 +724,22 @@ impl Inference {
                 return Err(format!("kv layer {il} length"));
             }
             let (kh, vh) = self.kv_cache.remove(&il).expect("kv layer");
-            self.kv_cache
-                .insert(il, (backend::write_f32(kh, &k), backend::write_f32(vh, &v)));
+            let row = N_KV * HEAD_DIM;
+            let gpu = k.len().min(self.kv_gpu * row);
+            self.kv_cache.insert(
+                il,
+                (
+                    backend::write_f32(kh, &k[..gpu]),
+                    backend::write_f32(vh, &v[..gpu]),
+                ),
+            );
+            // The snapshot holds the whole prefix. Rows past the device tier
+            // have to go to the host, or the next token would see a hole.
+            if let Some((hk, hv)) = self.kv_host.get_mut(&il) {
+                let rest = k.len() - gpu;
+                hk[..rest].copy_from_slice(&k[gpu..]);
+                hv[..rest].copy_from_slice(&v[gpu..]);
+            }
         }
         let gdn_n = N_V_HEADS * GDN_DIM * GDN_DIM;
         let conv_n = 4 * CONV_CHANNELS;
@@ -685,7 +811,7 @@ impl Inference {
                     let x = self.norm.clone();
                     self.quantize_act(x, self.n_embd);
                 }
-                self.full_attn_layer(il, pos, n)?;
+                self.full_attn_layer(il, pos)?;
             }
             self.hidden =
                 backend::add_inplace(self.hidden.clone(), self.proj_out.clone(), self.n_embd);
@@ -1234,16 +1360,7 @@ impl Inference {
             );
             self.knorm =
                 backend::rope_apply(self.knorm.clone(), N_KV, HEAD_DIM, ROPE_DIM, pos, ROPE_BASE);
-            (kcache, vcache) = backend::kv_store(
-                self.knorm.clone(),
-                self.vattn.clone(),
-                kcache,
-                vcache,
-                pos,
-                N_KV,
-                HEAD_DIM,
-                self.ctx,
-            );
+            (kcache, vcache) = self.store_kv(il, kcache, vcache, pos)?;
             self.kv_ops += 1;
             self.bqnorm = backend::copy_f32(
                 self.qnorm.clone(),
@@ -1257,19 +1374,40 @@ impl Inference {
         // One tiled launch for the chunk. Query t is cache position start+t,
         // so it attends 0..=start+t, the same window the per-token kernels used.
         // Decode picks the same launch once the cache is long enough to pay
-        // for it (`CUBEK_DECODE_MIN`).
-        self.battn = backend::attn_cubek_prefill(
-            self.bqnorm.clone(),
-            kcache,
-            vcache,
-            self.battn.clone(),
-            N_HEADS,
-            N_KV,
-            HEAD_DIM,
-            count,
-            start + count,
-            scale,
-        )?;
+        // for it (`CUBEK_DECODE_MIN`). A chunk that reaches the host tier falls
+        // back to one token at a time: the tiled launch cannot see those rows.
+        if start + count <= self.kv_gpu {
+            self.battn = backend::attn_cubek_prefill(
+                self.bqnorm.clone(),
+                kcache,
+                vcache,
+                self.battn.clone(),
+                N_HEADS,
+                N_KV,
+                HEAD_DIM,
+                count,
+                start + count,
+                scale,
+            )?;
+        } else {
+            for t in 0..count {
+                self.qnorm = backend::copy_f32(
+                    self.bqnorm.clone(),
+                    t * attn_dim,
+                    self.qnorm.clone(),
+                    0,
+                    attn_dim,
+                );
+                self.attn_raw = self.attend(il, kcache.clone(), vcache.clone(), start + t)?;
+                self.battn = backend::copy_f32(
+                    self.attn_raw.clone(),
+                    0,
+                    self.battn.clone(),
+                    t * attn_dim,
+                    attn_dim,
+                );
+            }
+        }
         for t in 0..count {
             self.qfull = backend::copy_f32(bqkv.clone(), t * q_dim, self.qfull.clone(), 0, q_dim);
             self.attn_raw = backend::copy_f32(
@@ -1309,7 +1447,7 @@ impl Inference {
         Ok(())
     }
 
-    fn full_attn_layer(&mut self, il: usize, pos: usize, n: usize) -> Result<(), String> {
+    fn full_attn_layer(&mut self, il: usize, pos: usize) -> Result<(), String> {
         self.qfull = self.matvec(&format!("blk.{il}.attn_q.weight"), self.qfull.clone())?;
         self.kraw = self.matvec(&format!("blk.{il}.attn_k.weight"), self.kraw.clone())?;
         self.vattn = self.matvec(&format!("blk.{il}.attn_v.weight"), self.vattn.clone())?;
@@ -1356,62 +1494,15 @@ impl Inference {
             .get(&il)
             .cloned()
             .ok_or_else(|| format!("missing kv cache for layer {il}"))?;
-        let (kcache, vcache) = backend::kv_store(
-            self.knorm.clone(),
-            self.vattn.clone(),
-            kcache,
-            vcache,
-            pos,
-            N_KV,
-            HEAD_DIM,
-            self.ctx,
-        );
+        let (kcache, vcache) = self.store_kv(il, kcache, vcache, pos)?;
         self.kv_cache.insert(il, (kcache.clone(), vcache.clone()));
         self.kv_ops += 1;
 
-        let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
         // Long-context decode goes through the cubek launch, which wins from
         // 128 positions up. Below that the handrolled trio is faster. Both
         // paths compute causal softmax(q k^T) v; the Q-gate is applied below
-        // in either case.
-        self.attn_raw = if n >= CUBEK_DECODE_MIN {
-            backend::attn_cubek(
-                self.qnorm.clone(),
-                kcache,
-                vcache,
-                self.attn_raw.clone(),
-                N_HEADS,
-                N_KV,
-                HEAD_DIM,
-                n,
-                scale,
-            )?
-        } else {
-            self.scores = backend::attn_scores(
-                self.qnorm.clone(),
-                kcache,
-                self.scores.clone(),
-                N_HEADS,
-                N_KV,
-                HEAD_DIM,
-                n,
-                self.ctx,
-                scale,
-                0,
-            );
-            self.scores = backend::attn_softmax(self.scores.clone(), N_HEADS, n, self.ctx, 0);
-            backend::attn_output(
-                self.scores.clone(),
-                vcache,
-                self.attn_raw.clone(),
-                N_HEADS,
-                N_KV,
-                HEAD_DIM,
-                n,
-                self.ctx,
-                0,
-            )
-        };
+        // in either case. Past the device tier the two partials are merged.
+        self.attn_raw = self.attend(il, kcache, vcache, pos)?;
         self.attn_gated = backend::attn_gate(
             self.attn_raw.clone(),
             self.qfull.clone(),
@@ -1432,6 +1523,132 @@ impl Inference {
         }
         self.proj_out = self.matvec(&out_name, self.proj_out.clone())?;
         Ok(())
+    }
+
+    /// Write the current K and V row. Inside the device tier that is the
+    /// cache write it always was; past it the row goes to host RAM instead,
+    /// which is then the only copy attention reads for those positions.
+    fn store_kv(
+        &mut self,
+        il: usize,
+        kcache: Buf,
+        vcache: Buf,
+        pos: usize,
+    ) -> Result<(Buf, Buf), String> {
+        let row = N_KV * HEAD_DIM;
+        if pos >= self.kv_gpu {
+            let krow = self.read_f32(&self.knorm, row)?;
+            let vrow = self.read_f32(&self.vattn, row)?;
+            let (hk, hv) = self.kv_host.get_mut(&il).expect("host kv layer");
+            let at = (pos - self.kv_gpu) * row;
+            hk[at..at + row].copy_from_slice(&krow);
+            hv[at..at + row].copy_from_slice(&vrow);
+            return Ok((kcache, vcache));
+        }
+        Ok(backend::kv_store(
+            self.knorm.clone(),
+            self.vattn.clone(),
+            kcache,
+            vcache,
+            pos,
+            N_KV,
+            HEAD_DIM,
+            self.kv_gpu,
+        ))
+    }
+
+    /// `softmax(q k^T) v` over positions `0..=pos`. Inside the device tier this
+    /// is the kernel path unchanged. Past it the device partial covers only
+    /// `[0, kv_gpu)` and the rest is a host dot product; the two combine by
+    /// log-sum-exp, which is the same softmax over the joined window.
+    fn attend(&mut self, il: usize, kcache: Buf, vcache: Buf, pos: usize) -> Result<Buf, String> {
+        let n = pos + 1;
+        let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
+        if n <= self.kv_gpu {
+            return Ok(if n >= CUBEK_DECODE_MIN {
+                backend::attn_cubek(
+                    self.qnorm.clone(),
+                    kcache,
+                    vcache,
+                    self.attn_raw.clone(),
+                    N_HEADS,
+                    N_KV,
+                    HEAD_DIM,
+                    n,
+                    scale,
+                )?
+            } else {
+                self.scores = backend::attn_scores(
+                    self.qnorm.clone(),
+                    kcache,
+                    self.scores.clone(),
+                    N_HEADS,
+                    N_KV,
+                    HEAD_DIM,
+                    n,
+                    self.ctx,
+                    scale,
+                    0,
+                );
+                self.scores = backend::attn_softmax(self.scores.clone(), N_HEADS, n, self.ctx, 0);
+                backend::attn_output(
+                    self.scores.clone(),
+                    vcache,
+                    self.attn_raw.clone(),
+                    N_HEADS,
+                    N_KV,
+                    HEAD_DIM,
+                    n,
+                    self.ctx,
+                    0,
+                )
+            });
+        }
+
+        // The device partial stops where the host tier starts, so its softmax
+        // never touches a row that only the host copy is authoritative for.
+        self.scores = backend::attn_scores(
+            self.qnorm.clone(),
+            kcache,
+            self.scores.clone(),
+            N_HEADS,
+            N_KV,
+            HEAD_DIM,
+            self.kv_gpu,
+            self.ctx,
+            scale,
+            0,
+        );
+        let scores = self.read_f32(&self.scores, N_HEADS * self.ctx)?;
+        self.scores = backend::attn_softmax(self.scores.clone(), N_HEADS, self.kv_gpu, self.ctx, 0);
+        self.attn_raw = backend::attn_output(
+            self.scores.clone(),
+            vcache,
+            self.attn_raw.clone(),
+            N_HEADS,
+            N_KV,
+            HEAD_DIM,
+            self.kv_gpu,
+            self.ctx,
+            0,
+        );
+        let out_gpu = self.read_f32(&self.attn_raw, N_HEADS * HEAD_DIM)?;
+        let q = self.read_f32(&self.qnorm, N_HEADS * HEAD_DIM)?;
+        let (hk, hv) = &self.kv_host[&il];
+        let host_rows = pos - self.kv_gpu + 1;
+        let row = N_KV * HEAD_DIM;
+        let merged = merge_attention(
+            &q,
+            &scores,
+            &out_gpu,
+            &hk[..host_rows * row],
+            &hv[..host_rows * row],
+            self.kv_gpu,
+            host_rows,
+            self.ctx,
+            scale,
+        );
+        Ok(backend::write_f32(self.attn_raw.clone(), &merged))
     }
 
     fn embed_at(&mut self, idx: usize) -> Result<(), String> {
@@ -1869,4 +2086,148 @@ pub use crate::GenReport;
 
 pub fn eos_from_gguf(gguf: &GgufFile) -> u32 {
     metadata_u64(&gguf.metadata, "tokenizer.ggml.eos_token_id").unwrap_or(248046) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One softmax over the whole window, the thing the merge has to reproduce.
+    fn full_softmax(q: &[f32], k: &[f32], v: &[f32], rows: usize, scale: f32) -> Vec<f32> {
+        let group = N_HEADS / N_KV;
+        let mut out = vec![0.0f32; N_HEADS * HEAD_DIM];
+        for h in 0..N_HEADS {
+            let kv = h / group;
+            let mut scores = vec![0.0f32; rows];
+            for t in 0..rows {
+                let mut dot = 0.0f32;
+                for d in 0..HEAD_DIM {
+                    dot += q[h * HEAD_DIM + d] * k[t * N_KV * HEAD_DIM + kv * HEAD_DIM + d];
+                }
+                scores[t] = dot * scale;
+            }
+            let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0f32;
+            for s in &mut scores {
+                *s = (*s - max).exp();
+                sum += *s;
+            }
+            for d in 0..HEAD_DIM {
+                let mut acc = 0.0f32;
+                for t in 0..rows {
+                    acc += scores[t] / sum * v[t * N_KV * HEAD_DIM + kv * HEAD_DIM + d];
+                }
+                out[h * HEAD_DIM + d] = acc;
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn merged_partials_match_one_softmax() {
+        // Small stand-in for the head geometry: the merge only cares about the
+        // split, so a short prefix and a handful of host rows is enough.
+        let gpu_rows = 3;
+        let host_rows = 2;
+        let rows = gpu_rows + host_rows;
+        let ctx = 8;
+        let scale = 1.0 / (HEAD_DIM as f32).sqrt();
+        let q: Vec<f32> = (0..N_HEADS * HEAD_DIM)
+            .map(|i| ((i * 17) % 100) as f32 / 50.0 - 1.0)
+            .collect();
+        let k: Vec<f32> = (0..rows * N_KV * HEAD_DIM)
+            .map(|i| ((i * 13) % 100) as f32 / 50.0 - 1.0)
+            .collect();
+        let v: Vec<f32> = (0..rows * N_KV * HEAD_DIM)
+            .map(|i| ((i * 29) % 100) as f32 / 40.0 - 1.2)
+            .collect();
+
+        // The device partial, computed the same way the kernel does: softmax
+        // over the leading rows only, scores strided by the full context.
+        let mut scores = vec![0.0f32; N_HEADS * ctx];
+        let mut out_gpu = vec![0.0f32; N_HEADS * HEAD_DIM];
+        let group = N_HEADS / N_KV;
+        for h in 0..N_HEADS {
+            let kv = h / group;
+            let mut row = vec![0.0f32; gpu_rows];
+            for t in 0..gpu_rows {
+                let mut dot = 0.0f32;
+                for d in 0..HEAD_DIM {
+                    dot += q[h * HEAD_DIM + d] * k[t * N_KV * HEAD_DIM + kv * HEAD_DIM + d];
+                }
+                row[t] = dot * scale;
+                scores[h * ctx + t] = row[t];
+            }
+            let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let mut sum = 0.0f32;
+            for s in &mut row {
+                *s = (*s - max).exp();
+                sum += *s;
+            }
+            for d in 0..HEAD_DIM {
+                let mut acc = 0.0f32;
+                for t in 0..gpu_rows {
+                    acc += row[t] / sum * v[t * N_KV * HEAD_DIM + kv * HEAD_DIM + d];
+                }
+                out_gpu[h * HEAD_DIM + d] = acc;
+            }
+        }
+
+        let row = N_KV * HEAD_DIM;
+        let merged = merge_attention(
+            &q,
+            &scores,
+            &out_gpu,
+            &k[gpu_rows * row..],
+            &v[gpu_rows * row..],
+            gpu_rows,
+            host_rows,
+            ctx,
+            scale,
+        );
+        let expect = full_softmax(&q, &k, &v, rows, scale);
+        for (got, want) in merged.iter().zip(&expect) {
+            assert!(
+                (got - want).abs() < 1e-4,
+                "merged {got} differs from full softmax {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn kv_gpu_positions_defaults_to_the_whole_context() {
+        let _guard = EnvLock::acquire();
+        // SAFETY: the lock above is the only thing reading this variable.
+        unsafe { std::env::remove_var("HOSHINO_KV_GPU_CTX") };
+        assert_eq!(kv_gpu_positions(64).unwrap(), 64);
+
+        unsafe { std::env::set_var("HOSHINO_KV_GPU_CTX", "32") };
+        assert_eq!(kv_gpu_positions(64).unwrap(), 32);
+
+        // A cut past the context is the same as no cut.
+        unsafe { std::env::set_var("HOSHINO_KV_GPU_CTX", "128") };
+        assert_eq!(kv_gpu_positions(64).unwrap(), 64);
+
+        unsafe { std::env::set_var("HOSHINO_KV_GPU_CTX", "nope") };
+        assert!(kv_gpu_positions(64).is_err());
+    }
+
+    impl Drop for EnvLock {
+        fn drop(&mut self) {
+            unsafe { std::env::remove_var("HOSHINO_KV_GPU_CTX") };
+        }
+    }
+
+    /// `std::env` is process-global, so the tests that poke it must not overlap.
+    struct EnvLock;
+
+    impl EnvLock {
+        fn acquire() -> Self {
+            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            // Poison means an earlier test panicked while holding it; the
+            // variable is cleared on the way out, so carry on.
+            drop(LOCK.lock().unwrap_or_else(|p| p.into_inner()));
+            Self
+        }
+    }
 }
