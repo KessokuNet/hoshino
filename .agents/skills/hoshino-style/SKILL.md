@@ -80,9 +80,19 @@ knows what a tensor is.
 
 ## Commits
 
-Conventional Commits; the body states the problem, the change, and the measured
-result. No attribution trailers — model routing means the author is not the
-model. `BREAKING CHANGE:` goes in the footer.
+A finished slice is committed and pushed before the next one starts. A slice is
+one logical change: it builds, and the tests that cover it pass. Leaving several
+slices in the working tree makes `git bisect` land on a mix of them.
+
+- Conventional Commits: `<type>(<scope>): <subject>`. The body states the
+  problem, the change, and, for performance work, the measured before and after.
+  `BREAKING CHANGE:` goes in the footer.
+- No attribution trailers — model routing means the author is not the model.
+- Commit only the files in that slice. Leave unrelated dirty files alone.
+- Push the current branch to `origin` immediately after the commit. This repo
+  lands on the branch it is already on, including `main`. No pull requests.
+- Do not force-push or rewrite history unless asked.
+- Never commit secrets, `.agents/private/`, or build output.
 
 ## Rust specifics
 

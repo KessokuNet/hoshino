@@ -62,3 +62,6 @@ description: Writing cubecl #[cube] kernels for hoshino on gfx803 (RX 580, Vulka
   `systemd-run --user --pipe --wait -p MemoryMax=12G -p WorkingDirectory=$PWD -E PATH="$PATH" cargo run --release ...`.
 - The card's DPM state changes the roofline by an order of magnitude; read
   `/sys/class/drm/card*/device/pp_dpm_{sclk,mclk}` before drawing conclusions.
+- A kernel or perf change that has been checked is a finished slice. Commit and
+  push it, with both numbers in the body, before the next kernel change. The
+  steps are in the Commits section of `hoshino-style`.

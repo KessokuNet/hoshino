@@ -48,6 +48,14 @@ speed. For trivial tasks, use judgment.
 
 - Give a high-level explanation of what changed — don't dump diffs without summary.
 
+### 6. Finished slices
+
+A slice is one logical change that builds and whose tests pass. Commit it as
+soon as it is done, then push the current branch, before starting the next
+slice. One slice per commit, so `git bisect` can land on it. Do not batch
+unrelated work, and do not leave a finished slice uncommitted. The commit and
+push steps are in the `hoshino-style` skill.
+
 ## Local environment
 
 Machine-specific setup (model path, HF cache, GPU, ops rules) lives in
