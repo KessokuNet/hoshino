@@ -44,7 +44,36 @@ loop. `--help` lists the model-path, context and warmup options.
 - `just fmt`
 - `just run "prompt"`
 
-## Service
+## Serving
 
-`systemd/hoshino.service` runs the CLI headless with a `MemoryMax` cap and
-journal-only logging.
+```
+cargo run --release -p hoshino-cli -- serve --bind 127.0.0.1:8080
+```
+
+`serve` loads the model once, warms the kernels, and listens. An OpenAI client
+can point at it as-is:
+
+```
+curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' \
+  -d '{"model":"Qwen3.5-4B-Q4_K_M","messages":[{"role":"user","content":"Hello"}]}'
+```
+
+Endpoints:
+
+- `POST /v1/chat/completions` — messages rendered through the GGUF chat
+  template (`tokenizer.chat_template`, jinja); buffered JSON or SSE deltas
+  ending in `data: [DONE]`.
+- `POST /v1/completions` — legacy completions; a `suffix` renders the model's
+  fill-in-the-middle markers and returns only the generated middle.
+- `POST /generate` — native: prompt text in, `{text, tokens, stop_reason}` out,
+  or SSE with one event per token.
+- `GET /v1/models`, `GET /health` (503 until warm-up finishes).
+
+One generation runs at a time; a bounded queue answers `503` when full, and
+dropping a stream cancels its job at the next token boundary. Errors share the
+OpenAI `{"error":{...}}` shape.
+
+## Service units
+
+`systemd/hoshino.service` runs the CLI headless; `systemd/hoshino-serve.service`
+runs the HTTP service. Both are journald-only with a `MemoryMax` cap.

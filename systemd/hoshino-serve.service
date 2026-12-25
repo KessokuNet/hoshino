@@ -1,0 +1,19 @@
+[Unit]
+Description=hoshino HTTP inference service
+After=local-fs.target
+
+[Service]
+Type=exec
+ExecStart=%h/hoshino/target/release/hoshino serve --bind 127.0.0.1:8080
+Environment=HF_HUB_CACHE=/mnt/scratch/hf/hub
+StandardOutput=journal
+StandardError=journal
+MemoryMax=12G
+Restart=on-failure
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=read-only
+ReadWritePaths=%h/hoshino/target
+
+[Install]
+WantedBy=default.target
