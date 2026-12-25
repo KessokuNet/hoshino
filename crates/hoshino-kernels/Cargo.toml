@@ -13,3 +13,4 @@ cubek-attention = "=0.4.0-pre.4"
 cubek-std = "=0.4.0-pre.4"
 burn = { workspace = true }
 burn-cubecl = { workspace = true }
+tracing = { workspace = true }
