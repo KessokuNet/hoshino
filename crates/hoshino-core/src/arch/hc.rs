@@ -321,6 +321,29 @@ mod tests {
         })
     }
 
+    /// Load the output head's mixer. It has the same shape as a block's, minus
+    /// the inject rows: the head collapses the widened residual instead of
+    /// scattering a sublayer output back into it.
+    pub(crate) fn load_head(
+        file: &hoshino_gguf::GgufFile,
+        hc: usize,
+        ne: usize,
+        low_rank: usize,
+        eps: f32,
+    ) -> Result<HcMix, String> {
+        let hcw = hc * ne;
+        Ok(HcMix {
+            norm: dense(file, "output_hc_norm.weight", hcw)?,
+            up: dense(file, "output_hc_up.weight", low_rank * hcw)?,
+            down_inject: dense(file, "output_hc_down.weight", low_rank * hcw)?,
+            hc,
+            ne,
+            low_rank,
+            inject_rows: 0,
+            eps,
+        })
+    }
+
     fn dense(file: &hoshino_gguf::GgufFile, name: &str, n: usize) -> Result<Vec<f32>, String> {
         let info = file
             .tensor(name)
