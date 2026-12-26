@@ -380,7 +380,7 @@ impl Trunk {
         // slices, so the cache can hold several routes' worth of hot experts
         // instead of one.
         let expert_slots = hp.n_expert_used * 3 * layers * 5;
-        let expert_byte_slots = hp.n_expert_used * 3 * layers * 15;
+        let expert_byte_slots = hp.n_expert_used * 3 * layers * 20;
         let slot_bytes = banks
             .iter()
             .flat_map(|b| {
