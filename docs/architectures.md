@@ -50,9 +50,10 @@ that architecture and its experts are what the streaming work is for:
 
 - Landing: a split GGUF (its two shards) reads as one model; the routed-expert
   codecs `T3_2` and `P5_1` decode rows from the real file; and `ExpertPool`
-  decides which expert slices stay on the device. The engram table
-  (`per_layer_token_embd`) is 21.7 GB on its own, so it stays in host RAM and is
-  read by window.
+  decides which expert slices stay on the device. The router prefetches that
+  top-k (`ExpertBank::prefetch`, `madvise(MADV_WILLNEED)`) before the step
+  reads the first of them. The engram table (`per_layer_token_embd`) is 21.7 GB
+  on its own, so it stays in host RAM and is read by window.
 - Missing before it can generate: the hyper-connection mix, the gated DeltaNet
   layer the fork runs on `ssm_*`, the two-part output head gathered by
   `output_inv_perm`, device kernels for the `U27_1`/`U81_1` dense codecs (the

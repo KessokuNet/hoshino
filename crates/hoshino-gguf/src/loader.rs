@@ -406,6 +406,28 @@ impl Mapped {
     pub fn as_slice(&self) -> &[u8] {
         &self.map[self.start..self.start + self.len]
     }
+
+    /// Ask the kernel to fault `[offset, offset + len)` of this window in.
+    ///
+    /// A routed expert is a few megabytes inside a tensor of hundreds, and the
+    /// first read of a cold one waits on the fault. Advising the window the
+    /// router already named lets that I/O overlap the upload of the expert
+    /// read first. The range is the window's own bytes: advising past it would
+    /// pull in the neighbouring tensor.
+    pub fn willneed(&self, offset: usize, len: usize) -> std::io::Result<()> {
+        if offset.checked_add(len).is_none_or(|end| end > self.len) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        #[cfg(unix)]
+        {
+            self.map
+                .advise_range(memmap2::Advice::WillNeed, self.start + offset, len)
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(())
+        }
+    }
 }
 
 impl std::ops::Deref for Mapped {
@@ -460,5 +482,34 @@ mod tests {
     fn a_shard_named_with_the_wrong_index_is_refused() {
         let err = shard_paths(Path::new("/m/m-00001-of-00002.gguf"), 2, 1).unwrap_err();
         assert!(err.contains("split.no 1"), "{err}");
+    }
+
+    #[test]
+    fn willneed_covers_the_window_and_refuses_past_it() {
+        let path = std::env::temp_dir().join(format!("hoshino-willneed-{}", std::process::id()));
+        std::fs::write(&path, vec![0u8; 8192]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        // The file is opened read-only, so the map cannot be written through.
+        let map = unsafe { memmap2::Mmap::map(&file).unwrap() };
+        let window = Mapped {
+            map: Arc::new(map),
+            start: 100,
+            len: 4000,
+        };
+        window.willneed(0, 4000).expect("the whole window");
+        window
+            .willneed(3900, 100)
+            .expect("a subrange of the window");
+        assert!(
+            window.willneed(3900, 101).is_err(),
+            "one byte past the window"
+        );
+        assert!(
+            window.willneed(usize::MAX, 1).is_err(),
+            "offset that overflows"
+        );
+        drop(window);
+        drop(file);
+        std::fs::remove_file(&path).ok();
     }
 }

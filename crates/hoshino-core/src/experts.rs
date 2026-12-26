@@ -5,7 +5,8 @@
 //! experts the router did not pick. The group is mapped, not copied: a 256
 //! expert layer is tens of megabytes and a token reads eight of them, and the
 //! window stays mapped so the next token that picks the same expert faults
-//! nothing.
+//! nothing. The router prefetches the experts it just named, so a cold one
+//! starts faulting before the step reads the first of them.
 //!
 //! T-Qwen keeps the frequent experts in a second tensor of a different codec
 //! (`ffn_*_exps_hi`, P5_1) and records which tensor an expert lives in with a
@@ -115,6 +116,24 @@ impl ExpertGroup {
         let s = self.slice(expert)?;
         Some(&self.map[s.offset..s.offset + s.bytes])
     }
+
+    /// Fault the named experts in ahead of the read that will use them.
+    ///
+    /// An id this half does not hold is skipped: it lives in the other half,
+    /// and the caller passes the router's whole list to both. The hint is
+    /// the kernel's to ignore, but a range outside the mapping is a bug in
+    /// the slice math and comes back as an error.
+    pub fn prefetch(&self, experts: &[usize]) -> Result<(), String> {
+        for &expert in experts {
+            let Some(slice) = self.slice(expert) else {
+                continue;
+            };
+            self.map
+                .willneed(slice.offset, slice.bytes)
+                .map_err(|e| format!("prefetch of expert {expert} failed: {e}"))?;
+        }
+        Ok(())
+    }
 }
 
 /// Both halves of one projection: the bulk tensor and the frequent-expert one.
@@ -170,6 +189,15 @@ impl ExpertBank {
     pub fn bytes(&self, expert: usize) -> Result<&[u8], String> {
         let (group, slice) = self.locate(expert)?;
         Ok(&group.map[slice.offset..slice.offset + slice.bytes])
+    }
+
+    /// Fault every named expert, whichever half holds it.
+    ///
+    /// Called with the router's top-k before any of those rows are read, so
+    /// the faults overlap instead of landing inside the first matvec.
+    pub fn prefetch(&self, experts: &[usize]) -> Result<(), String> {
+        self.lo.prefetch(experts)?;
+        self.hi.prefetch(experts)
     }
 }
 

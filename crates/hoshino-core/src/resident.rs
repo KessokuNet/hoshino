@@ -58,7 +58,8 @@ impl ExpertCache {
     ///
     /// `bank` is that projection's group. A caller that asks for a slice from
     /// the wrong group gets the wrong bytes back, and the matvec that follows
-    /// is where that shows.
+    /// is where that shows. Prefetch the step's whole top-k on `bank` before
+    /// the first call: this reads one expert, and a cold one faults here.
     pub fn get(
         &mut self,
         layer: usize,
