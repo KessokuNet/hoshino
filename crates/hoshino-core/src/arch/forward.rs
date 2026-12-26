@@ -6,7 +6,7 @@
 //! DeltaNet and the FFN run on the device. A full-attention layer's projections
 //! and head norm run on the device, as do the indexer's query and key. The
 //! partial RoPE, the pool scores and the masked dots stay on the host. The
-//! routed experts stay
+//! output head's two halves are dotted on the device. The routed experts stay
 //! mapped and are hinted before the step reads the first of them.
 //!
 //! The per-layer n-gram embedding runs on the layers that carry one, before
@@ -264,7 +264,7 @@ impl Trunk {
         if mixed.inject.is_some() {
             return Err("the output mixer has inject rows, so it is a block mixer".into());
         }
-        self.head.logits(&mixed.dst)
+        self.head.logits_device(&mixed.dst)
     }
 
     /// The greedy token: the vocabulary entry with the largest logit.

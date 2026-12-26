@@ -48,9 +48,10 @@ earlier one.
 What `qwen4exp` has landed and what it still needs, since T-Qwen4-35B-A3B is
 that architecture and its experts are what the streaming work is for:
 
-- Landed, on the host: the gathered output head, the per-layer n-gram
-  embedding, the indexer's pool scoring, and the attention's partial RoPE
-  plus its masked scores. `Qwen4expArch` runs that trunk through
+- Landed, on the host: the per-layer n-gram embedding, the indexer's pool
+  scoring, the attention's partial RoPE and its masked scores, and the
+  gather that puts the head's two halves into vocabulary order.
+  `Qwen4expArch` runs that trunk through
   `load_arch`. Routed experts stay mapped and are prefetched before the step
   reads the first of them. The engram table (`per_layer_token_embd`) stays in
   host RAM and is read by window.
@@ -58,7 +59,9 @@ that architecture and its experts are what the streaming work is for:
   attention projections run on the device. The attention head norm does too.
   The indexer's query and key projections run on the device too. The device
   RoPE rotates the front of a head, and this layer rotates the tail, so that
-  and the pool scores stay on the host. The FFN dots the
+  and the pool scores stay on the host. The head dots each packed half on
+  the device and gathers the two result vectors by `output_inv_perm`. The
+  FFN dots the
   routed experts with the `P5_1`, `T3_2`, `U27_1` and `U81_1` matvec, after a
   Q8 quantize of the activation. The indexer and the head are still host
   code, so a `Qwen4expArch` report keeps `vram_peak_mb` at 0.

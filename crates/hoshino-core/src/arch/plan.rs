@@ -6,8 +6,9 @@
 //! `qwen4exp` are absent on purpose: those load and run. A qwen4exp token runs
 //! its mix, its gated DeltaNet, its FFN and its attention projections on the
 //! device, as do the indexer's query and key. The partial RoPE, the pool
-//! scores, the masked dots and the head stay on the host. The ternary expert
-//! matvec is what the FFN dots.
+//! scores and the masked dots stay on the host. The head's two packed halves
+//! are dotted on the device and gathered on the host. The ternary expert
+//! matvec is what the FFN and the head dot.
 //! `dory2` also runs, and it is
 //! not in infr's set, so it is not a row here either.
 

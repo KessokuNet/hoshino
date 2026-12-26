@@ -13,6 +13,7 @@
 //! that is only ever dotted against one vector.
 
 use hoshino_gguf::loader::GgufFile;
+use hoshino_kernels::backend;
 use hoshino_num::{dequant_row, row_bytes};
 
 /// One half of the gathered head, still in its packed codec.
@@ -174,6 +175,85 @@ impl Head {
         }
         Ok(out)
     }
+
+    /// The same logits, with each half dotted on the device.
+    ///
+    /// A half is one packed matvec. The permutation only gathers the two
+    /// result vectors into vocabulary order, which is a few hundred thousand
+    /// indices and stays here. A packed activation is Q8, so the result is
+    /// not bit-identical to [`Self::logits`].
+    pub fn logits_device(&self, x: &[f32]) -> Result<Vec<f32>, String> {
+        if x.len() != self.n_embd {
+            return Err(format!(
+                "head reads {}-wide rows, the hidden state is {}",
+                self.n_embd,
+                x.len()
+            ));
+        }
+        let device = backend::vulkan_device();
+        let x_t = backend::upload_f32(&device, x);
+        let q8 = if self.lo.kind != 0 || self.hi.kind != 0 {
+            Some(quantize(&device, &x_t, self.n_embd)?)
+        } else {
+            None
+        };
+        let lo = half_matvec(&device, &self.lo, &x_t, q8.as_ref())?;
+        let hi = half_matvec(&device, &self.hi, &x_t, q8.as_ref())?;
+        let mut out = vec![0.0f32; self.n_vocab()];
+        for (v, &src) in self.perm.iter().enumerate() {
+            let src = src as usize;
+            out[v] = if src < self.lo.rows {
+                lo[src]
+            } else {
+                hi[src - self.lo.rows]
+            };
+        }
+        Ok(out)
+    }
+}
+
+fn quantize(
+    device: &burn::tensor::Device,
+    x: &backend::Tensor<1>,
+    n: usize,
+) -> Result<(backend::Tensor<1>, backend::Tensor<1>), String> {
+    if n == 0 || n % 32 != 0 {
+        return Err(format!("a Q8 activation must be a multiple of 32, got {n}"));
+    }
+    Ok(backend::quantize_q8(
+        x.clone(),
+        backend::alloc_f32(device, n),
+        backend::alloc_f32(device, n / 32),
+        n,
+    ))
+}
+
+fn half_matvec(
+    device: &burn::tensor::Device,
+    half: &HeadHalf,
+    x: &backend::Tensor<1>,
+    q8: Option<&(backend::Tensor<1>, backend::Tensor<1>)>,
+) -> Result<Vec<f32>, String> {
+    let mut padded = half.bytes.clone();
+    padded.extend_from_slice(&[0, 0, 0, 0]);
+    let weights = backend::upload_bytes(device, &padded);
+    let out = backend::alloc_f32(device, half.rows);
+    let dotted = if half.kind == 0 {
+        let ys = backend::upload_f32(device, &[0.0]);
+        backend::matvec(0, weights, x.clone(), ys, out, half.rows, half.n_embd)
+    } else {
+        let (y, ys) = q8.ok_or_else(|| format!("kind {} needs a Q8 activation", half.kind))?;
+        backend::matvec(
+            half.kind,
+            weights,
+            y.clone(),
+            ys.clone(),
+            out,
+            half.rows,
+            half.n_embd,
+        )
+    };
+    backend::read_f32(&dotted, half.rows)
 }
 
 #[cfg(test)]
@@ -218,6 +298,53 @@ mod tests {
             lo,
             hi,
             perm: perm.to_vec(),
+            n_embd,
+        }
+    }
+
+    /// Two U27 rows and two U81 rows, gathered out of order. The device dot is
+    /// Q8, so the bound is the codec kernel's, and the permutation still
+    /// decides which logit is which.
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn device_head_matches_the_host_gather() {
+        let n_embd = 128usize;
+        let lo = packed_half(hoshino_num::ggml::U27_1, 80, 2, n_embd);
+        let hi = packed_half(hoshino_num::ggml::U81_1, 108, 2, n_embd);
+        let head = Head {
+            lo,
+            hi,
+            perm: vec![2, 0, 3, 1],
+            n_embd,
+        };
+        let x: Vec<f32> = (0..n_embd).map(|i| i as f32 * 0.01 - 0.3).collect();
+        let host = head.logits(&x).unwrap();
+        let device = head.logits_device(&x).unwrap();
+        for (v, (g, want)) in device.iter().zip(&host).enumerate() {
+            let (half, row) = head.source(v).unwrap();
+            let at = row * half.row_bytes;
+            let weights = dequant_row(half.kind, &half.bytes[at..at + half.row_bytes], n_embd).unwrap();
+            let abs: f32 = weights.iter().zip(&x).map(|(w, a)| (w * a).abs()).sum();
+            assert!(
+                (g - want).abs() <= 2e-3 * abs.max(1.0),
+                "entry {v}: device {g} vs host {want}"
+            );
+        }
+    }
+
+    fn packed_half(kind: u32, block: usize, rows: usize, n_embd: usize) -> HeadHalf {
+        let mut bytes = Vec::new();
+        for r in 0..rows {
+            let mut blk = vec![0u8; block];
+            blk[0..2].copy_from_slice(&hoshino_num::f32_to_f16(1.0).to_le_bytes());
+            blk[4] = 0x11 * (r as u8 + 1);
+            bytes.extend_from_slice(&blk);
+        }
+        HeadHalf {
+            bytes,
+            kind,
+            rows,
+            row_bytes: block,
             n_embd,
         }
     }
