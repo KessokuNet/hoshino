@@ -8,6 +8,7 @@ pub mod dory2;
 pub mod gemma4;
 mod hadamard;
 pub mod lfm3;
+pub mod moe;
 mod plan;
 pub mod qwen35;
 pub mod qwen4exp;
