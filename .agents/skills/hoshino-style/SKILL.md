@@ -53,6 +53,19 @@ knows what a tensor is.
 - Make invalid states hard: explicit `usize::cast_from` / `u32::cast_from`
   conversions, typed constants, no `as` shortcuts.
 
+## Kernel and codec shape
+
+- Don't dequantize an op when a fused unpack-and-dot can serve it
+  (`dot_q8`, `pq2_word_dot`); materialized f32 weight slices are
+  bootstrap-only.
+- Per-codec decoders in `hoshino-num` are tiny pure functions
+  (`unpack_block`, `slice_dot`, `apply_scale`); the arch/kernel layer
+  composes them. No monolithic decode-everything functions.
+- Batch at layer/expert-group granularity: one batched pass over a token's
+  routed experts, not per-expert one-off calls.
+- Parallelize independent work: host block decode spans cores; no serial
+  scalar loops in hot paths.
+
 ## Comments
 
 - Every type and kernel gets a doc comment that says *why* — the hardware fact,
