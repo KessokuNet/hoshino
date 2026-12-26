@@ -10,9 +10,9 @@
 
 use crate::floats::{bf16_at, f16_at, f32_at};
 
+pub mod p5_1;
 pub mod pq2_0;
 pub mod pq2_0m;
-pub mod p5_1;
 pub mod q2_0;
 pub mod q4_0;
 pub mod q4_k;
@@ -23,9 +23,9 @@ pub mod t3_2;
 pub mod u27_1;
 pub mod u81_1;
 
+pub use p5_1::*;
 pub use pq2_0::*;
 pub use pq2_0m::*;
-pub use p5_1::*;
 pub use q2_0::*;
 pub use q4_0::*;
 pub use q4_k::*;
@@ -62,6 +62,12 @@ pub mod ggml {
     pub const U27_1: u32 = 66;
     /// TernaryNet fork U81_1: 81-level weights, one scale, routed experts only.
     pub const U81_1: u32 = 68;
+    /// Scalar integer kinds, stored one value per element like F32.
+    pub const I8: u32 = 24;
+    pub const I16: u32 = 25;
+    pub const I32: u32 = 26;
+    pub const I64: u32 = 27;
+    pub const F64: u32 = 28;
 }
 
 /// Elements per block for a GGML type id; `None` for scalar types (kind 0/1/30,
@@ -88,6 +94,10 @@ pub fn block_bytes(kind: u32) -> Option<usize> {
     match kind {
         ggml::F32 => Some(4),
         ggml::F16 | ggml::BF16 => Some(2),
+        ggml::I8 => Some(1),
+        ggml::I16 => Some(2),
+        ggml::I32 => Some(4),
+        ggml::I64 | ggml::F64 => Some(8),
         ggml::Q4_0 => Some(Q4_0_BLOCK_BYTES),
         ggml::Q8_0 => Some(Q8_0_BLOCK_BYTES),
         ggml::Q2_0 => Some(Q2_0_BLOCK_BYTES),
@@ -155,6 +165,34 @@ pub fn dequant_row(kind: u32, bytes: &[u8], in_dim: usize) -> Result<Vec<f32>, S
         ggml::BF16 => {
             for i in 0..in_dim {
                 out[i] = bf16_at(bytes, i * 2);
+            }
+        }
+        ggml::I8 => {
+            for i in 0..in_dim {
+                out[i] = bytes[i] as i8 as f32;
+            }
+        }
+        ggml::I16 => {
+            for i in 0..in_dim {
+                out[i] = i16::from_le_bytes([bytes[i * 2], bytes[i * 2 + 1]]) as f32;
+            }
+        }
+        ggml::I32 => {
+            for i in 0..in_dim {
+                let b: [u8; 4] = bytes[i * 4..i * 4 + 4].try_into().unwrap();
+                out[i] = i32::from_le_bytes(b) as f32;
+            }
+        }
+        ggml::I64 => {
+            for i in 0..in_dim {
+                let b: [u8; 8] = bytes[i * 8..i * 8 + 8].try_into().unwrap();
+                out[i] = i64::from_le_bytes(b) as f32;
+            }
+        }
+        ggml::F64 => {
+            for i in 0..in_dim {
+                let b: [u8; 8] = bytes[i * 8..i * 8 + 8].try_into().unwrap();
+                out[i] = f64::from_le_bytes(b) as f32;
             }
         }
         ggml::Q4_0 => {
@@ -532,5 +570,15 @@ mod tests {
         assert_eq!(dequant_row(ggml::BF16, &bf, 2).unwrap(), vec![1.0, -1.0]);
         let h: Vec<u8> = [0x3c00u16].iter().flat_map(|v| v.to_le_bytes()).collect();
         assert_eq!(dequant_row(ggml::F16, &h, 1).unwrap(), vec![1.0]);
+        let i32row: Vec<u8> = [-3i32, 248320]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(
+            dequant_row(ggml::I32, &i32row, 2).unwrap(),
+            vec![-3.0, 248320.0]
+        );
+        assert_eq!(row_bytes(ggml::I8, 5), Some(5));
+        assert_eq!(row_bytes(ggml::I64, 3), Some(24));
     }
 }

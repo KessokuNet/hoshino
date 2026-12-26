@@ -95,6 +95,32 @@ pub fn open_gguf(path: &Path) -> Result<GgufFile, String> {
     })
 }
 
+/// Packed byte count for a tensor, computed from the format table in
+/// `hoshino_num` rather than from `gguf-rs`.
+///
+/// `gguf-rs` derives a block size from the type id alone (`kind < 2` is 1,
+/// `kind < 10` is 32, everything else 256), which is wrong for every scalar
+/// kind past Q8_0 and for the TernaryNet formats. An I32 tensor of 248320
+/// entries comes back as 970 entries' worth of bytes, so a reader gets a
+/// silently truncated tensor instead of an error.
+fn tensor_bytes(kind: u32, shape: &[u64]) -> Option<u64> {
+    let mut elems: u64 = 1;
+    for d in shape {
+        elems = elems.checked_mul(*d)?;
+    }
+    let unit = hoshino_num::block_bytes(kind)? as u64;
+    match hoshino_num::elems_per_block(kind) {
+        Some(per) => {
+            let per = per as u64;
+            if elems % per != 0 {
+                return None;
+            }
+            Some(elems / per * unit)
+        }
+        None => elems.checked_mul(unit),
+    }
+}
+
 /// The parsed header of one shard.
 struct Container {
     metadata: BTreeMap<String, Value>,
@@ -130,7 +156,7 @@ fn parse(path: &Path) -> Result<Container, String> {
                 kind: t.kind,
                 shape: t.shape.clone(),
                 offset: t.offset,
-                size: t.size,
+                size: tensor_bytes(t.kind, &t.shape).unwrap_or(t.size),
             })
             .collect(),
         data_offset,
