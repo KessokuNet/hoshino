@@ -175,7 +175,11 @@ mod tests {
         let client = crate::probe_client();
         for (fmt, res_at) in [
             (hoshino_num::QuantFormat::EQ1, None),
+            (hoshino_num::QuantFormat::EQ2, None),
+            (hoshino_num::QuantFormat::EQ3, None),
+            (hoshino_num::QuantFormat::EQ4, None),
             (hoshino_num::QuantFormat::EQ6, Some(68usize)),
+            (hoshino_num::QuantFormat::EQ8, Some(134usize)),
         ] {
             let blk_len = fmt.block_bytes;
             let mut blk = vec![0u8; blk_len];
