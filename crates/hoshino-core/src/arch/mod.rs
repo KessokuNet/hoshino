@@ -4,6 +4,7 @@
 //! `hoshino-kernels`; the front-end picks one by name and knows nothing else
 //! about it.
 
+pub mod delta;
 pub mod dory2;
 pub mod gemma4;
 mod hadamard;

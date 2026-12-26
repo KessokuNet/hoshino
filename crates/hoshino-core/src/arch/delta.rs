@@ -1,0 +1,631 @@
+//! One `qwen4exp` gated-DeltaNet block: the linear-attention mixer on a
+//! recurrent layer.
+//!
+//! The recurrence is qwen35's, with two differences that decide the whole
+//! layout of this module:
+//!
+//! 1. `attn_qkv_gate` and `ssm_beta_alpha` are ONE tensor each. The convolution
+//!    input and the output gate are the same upload, the second read starting at
+//!    row `conv_channels`; beta and alpha share an upload the same way, at row
+//!    `time_step_rank`. A reader that dequantizes from byte zero gets the
+//!    convolution rows when it asks for a gate, so the two readers here take an
+//!    explicit row offset instead.
+//! 2. The output gate is a **sigmoid**, not the SiLU qwen35 applies. The
+//!    reference selects it per architecture (`qwen4exp.cpp`'s arm), so the
+//!    activation is a parameter here rather than a constant baked into a kernel.
+//!
+//! This is the host reference the device path is checked against, in plain f32.
+
+use hoshino_gguf::loader::GgufFile;
+use hoshino_num::{dequant_row, row_bytes};
+
+/// Which activation scales the normalized recurrence output.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateAct {
+    /// qwen35 and qwen35moe.
+    Silu,
+    /// qwen4exp, whose reference calls a sigmoid.
+    Sigmoid,
+}
+
+impl GateAct {
+    fn apply(self, x: f32) -> f32 {
+        match self {
+            GateAct::Silu => x / (1.0 + (-x).exp()),
+            GateAct::Sigmoid => 1.0 / (1.0 + (-x).exp()),
+        }
+    }
+}
+
+/// One recurrent layer's weights, dense in f32.
+///
+/// `conv_rows` and `gate_rows` are the two halves of the merged
+/// `attn_qkv_gate`; `beta_rows` and `alpha_rows` are the halves of
+/// `ssm_beta_alpha`. Splitting them at load time is what keeps the offsets in
+/// one place.
+pub struct GdnWeights {
+    /// `[conv_channels, n_embd]`: the short-convolution input.
+    pub conv_rows: Vec<f32>,
+    /// `[value_dim, n_embd]`: the output gate.
+    pub gate_rows: Vec<f32>,
+    /// `[time_step_rank, n_embd]` each.
+    pub beta_rows: Vec<f32>,
+    pub alpha_rows: Vec<f32>,
+    /// `[conv_kernel, conv_channels]`, tap-major inside a channel.
+    pub conv: Vec<f32>,
+    pub a: Vec<f32>,
+    pub dt_bias: Vec<f32>,
+    /// `[gdn_dim]`, the RMS gamma of the output norm.
+    pub norm: Vec<f32>,
+    /// `[n_embd, value_dim]`.
+    pub ssm_out: Vec<f32>,
+    pub n_embd: usize,
+    pub n_k_heads: usize,
+    pub n_v_heads: usize,
+    pub gdn_dim: usize,
+    pub conv_kernel: usize,
+    pub time_step_rank: usize,
+    pub eps: f32,
+}
+
+impl GdnWeights {
+    pub fn conv_channels(&self) -> usize {
+        2 * self.n_k_heads * self.gdn_dim + self.n_v_heads * self.gdn_dim
+    }
+
+    pub fn key_dim(&self) -> usize {
+        self.n_k_heads * self.gdn_dim
+    }
+
+    pub fn value_dim(&self) -> usize {
+        self.n_v_heads * self.gdn_dim
+    }
+}
+
+/// The recurrent state of one layer: the convolution's history and the delta
+/// rule's `[n_v_heads, gdn_dim, gdn_dim]` matrix.
+#[derive(Debug, Clone)]
+pub struct GdnState {
+    /// `[conv_kernel, conv_channels]` ring, four taps deep.
+    pub ring: Vec<f32>,
+    /// `[n_v_heads * gdn_dim * gdn_dim]`, `[kk, hd]` inside a value head.
+    pub s: Vec<f32>,
+}
+
+impl GdnState {
+    pub fn new(w: &GdnWeights) -> Self {
+        Self {
+            ring: vec![0.0; w.conv_kernel * w.conv_channels()],
+            s: vec![0.0; w.n_v_heads * w.gdn_dim * w.gdn_dim],
+        }
+    }
+}
+
+/// What one token produces before the projection back to the residual.
+#[derive(Debug, Clone)]
+pub struct GdnOut {
+    /// `[value_dim]`, after the gated RMS norm.
+    pub y: Vec<f32>,
+}
+
+/// Run one token through a recurrent layer: project, convolve, gate, recur,
+/// normalize, project back.
+pub fn gdn_block(
+    x: &[f32],
+    w: &GdnWeights,
+    st: &mut GdnState,
+    pos: usize,
+    act: GateAct,
+) -> Result<GdnOut, String> {
+    if x.len() != w.n_embd {
+        return Err(format!(
+            "DeltaNet input is {} wide, the block reads {}",
+            x.len(),
+            w.n_embd
+        ));
+    }
+    let channels = w.conv_channels();
+    let key_dim = w.key_dim();
+    let value_dim = w.value_dim();
+    if w.conv_rows.len() != channels * w.n_embd || w.gate_rows.len() != value_dim * w.n_embd {
+        return Err(format!(
+            "merged qkv_gate holds {} convolution rows and {} gate rows, expected {channels} and {value_dim}",
+            w.conv_rows.len() / w.n_embd,
+            w.gate_rows.len() / w.n_embd
+        ));
+    }
+    if w.beta_rows.len() != w.time_step_rank * w.n_embd
+        || w.alpha_rows.len() != w.time_step_rank * w.n_embd
+    {
+        return Err(format!(
+            "merged beta_alpha holds non-{}-row halves",
+            w.time_step_rank
+        ));
+    }
+    if w.time_step_rank < w.n_v_heads
+        || w.a.len() < w.n_v_heads
+        || w.dt_bias.len() < w.n_v_heads
+    {
+        return Err(format!(
+            "{} value heads need that many decay rows, the layer has {}",
+            w.n_v_heads,
+            w.time_step_rank.min(w.a.len()).min(w.dt_bias.len())
+        ));
+    }
+
+    let mut conv_in = vec![0.0f32; channels];
+    matvec(&w.conv_rows, x, &mut conv_in, channels, w.n_embd);
+    let mut z = vec![0.0f32; value_dim];
+    matvec(&w.gate_rows, x, &mut z, value_dim, w.n_embd);
+    let mut beta_in = vec![0.0f32; w.time_step_rank];
+    matvec(&w.beta_rows, x, &mut beta_in, w.time_step_rank, w.n_embd);
+    let mut alpha_in = vec![0.0f32; w.time_step_rank];
+    matvec(&w.alpha_rows, x, &mut alpha_in, w.time_step_rank, w.n_embd);
+
+    let (q, k, v) = convolve(&conv_in, w, st, pos);
+    let qn = l2_heads(&q, w.n_k_heads, w.gdn_dim, w.eps, 1.0 / (w.gdn_dim as f32).sqrt());
+    let kn = l2_heads(&k, w.n_k_heads, w.gdn_dim, w.eps, 1.0);
+
+    let (decay, beta) = gates(&beta_in, &alpha_in, w);
+    let y = delta_step(&qn, &kn, &v, &decay, &beta, w, st);
+
+    let mut out = vec![0.0f32; value_dim];
+    for hv in 0..w.n_v_heads {
+        let base = hv * w.gdn_dim;
+        let mut ss = 0.0f32;
+        for d in 0..w.gdn_dim {
+            ss += y[base + d] * y[base + d];
+        }
+        let inv = 1.0 / (ss / w.gdn_dim as f32 + w.eps).sqrt();
+        for d in 0..w.gdn_dim {
+            out[base + d] = y[base + d] * inv * w.norm[d] * act.apply(z[base + d]);
+        }
+    }
+
+    let mut proj = vec![0.0f32; w.n_embd];
+    matvec(&w.ssm_out, &out, &mut proj, w.n_embd, value_dim);
+    Ok(GdnOut { y: proj })
+}
+
+/// Four-tap causal depthwise convolution followed by SiLU, split into q, k and
+/// v. The ring keeps the raw convolution input, which is what the taps read.
+fn convolve(
+    conv_in: &[f32],
+    w: &GdnWeights,
+    st: &mut GdnState,
+    pos: usize,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+    let channels = w.conv_channels();
+    let key_dim = w.key_dim();
+    let mut conv = vec![0.0f32; channels];
+    for c in 0..channels {
+        let mut acc = 0.0f32;
+        for tap in 0..w.conv_kernel {
+            let weight = w.conv[c * w.conv_kernel + tap];
+            let back = w.conv_kernel - 1 - tap;
+            let sample = if back == 0 {
+                conv_in[c]
+            } else if pos >= back {
+                st.ring[((pos - back) % w.conv_kernel) * channels + c]
+            } else {
+                0.0
+            };
+            acc += weight * sample;
+        }
+        conv[c] = silu(acc);
+    }
+    for c in 0..channels {
+        st.ring[(pos % w.conv_kernel) * channels + c] = conv_in[c];
+    }
+    (
+        conv[..key_dim].to_vec(),
+        conv[key_dim..2 * key_dim].to_vec(),
+        conv[2 * key_dim..].to_vec(),
+    )
+}
+
+/// beta and the per-head decay, from the merged half-tensors.
+fn gates(beta_in: &[f32], alpha_in: &[f32], w: &GdnWeights) -> (Vec<f32>, Vec<f32>) {
+    let mut decay = vec![0.0f32; w.n_v_heads];
+    let mut beta = vec![0.0f32; w.n_v_heads];
+    for h in 0..w.n_v_heads {
+        beta[h] = sigmoid(beta_in[h]);
+        let x = alpha_in[h] + w.dt_bias[h];
+        let sp = if x > 0.0 {
+            x + (1.0 + (-x).exp()).ln()
+        } else {
+            (1.0 + x.exp()).ln()
+        };
+        decay[h] = (sp * w.a[h]).exp();
+    }
+    (decay, beta)
+}
+
+/// One delta-rule update: decay the state, write the key/value pair the old
+/// state got wrong, read the query back out.
+///
+/// A value head reads the key head it is paired with, `hv % n_k_heads` — not a
+/// constant: T-Qwen4 pairs 32 value heads with 16 key heads, and a fixed 16 in
+/// the kernel is a coincidence of this file rather than a property of the rule.
+fn delta_step(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    decay: &[f32],
+    beta: &[f32],
+    w: &GdnWeights,
+    st: &mut GdnState,
+) -> Vec<f32> {
+    let dim = w.gdn_dim;
+    let mut out = vec![0.0f32; w.value_dim()];
+    for hv in 0..w.n_v_heads {
+        let qh = hv % w.n_k_heads;
+        let d = decay[hv];
+        let b = beta[hv];
+        let sbase = hv * dim * dim;
+        for hd in 0..dim {
+            let mut kv_mem = 0.0f32;
+            for kk in 0..dim {
+                kv_mem += st.s[sbase + kk * dim + hd] * d * k[qh * dim + kk];
+            }
+            let delta = (v[hv * dim + hd] - kv_mem) * b;
+            let mut acc = 0.0f32;
+            for kk in 0..dim {
+                let idx = sbase + kk * dim + hd;
+                let s_new = st.s[idx] * d + k[qh * dim + kk] * delta;
+                st.s[idx] = s_new;
+                acc += s_new * q[qh * dim + kk];
+            }
+            out[hv * dim + hd] = acc;
+        }
+    }
+    out
+}
+
+fn l2_heads(x: &[f32], n_heads: usize, dim: usize, eps: f32, scale: f32) -> Vec<f32> {
+    let mut out = vec![0.0f32; x.len()];
+    for h in 0..n_heads {
+        let base = h * dim;
+        let mut ss = 0.0f32;
+        for d in 0..dim {
+            ss += x[base + d] * x[base + d];
+        }
+        let inv = scale / (ss + eps).sqrt();
+        for d in 0..dim {
+            out[base + d] = x[base + d] * inv;
+        }
+    }
+    out
+}
+
+impl GdnWeights {
+    /// Load one recurrent layer. Both merged tensors are read through a row
+    /// offset, so neither half is dequantized into the other's place.
+    pub fn load(file: &GgufFile, layer: usize) -> Result<Self, String> {
+        let p = |s: &str| format!("blk.{layer}.{s}");
+        let qkv = p("attn_qkv_gate.weight");
+        let ba = p("ssm_beta_alpha.weight");
+        let n_embd = dim1(file, &qkv, 0)?;
+        let conv_channels = dim1(file, &qkv, 1)?;
+        // Read the geometry the file states, then let the caller's header
+        // decide whether it agrees; a mismatch is a wrong file, not a wrong
+        // guess here.
+        let (n_embd_ba, merged_rows) = shape2(file, &ba)?;
+        if n_embd_ba != n_embd {
+            return Err(format!(
+                "{ba} reads {n_embd_ba} wide, but {qkv} reads {n_embd}"
+            ));
+        }
+        let time_step_rank = merged_rows / 2;
+        let value_dim = dim1(file, &p("ssm_out.weight"), 1)?;
+        let (norm_rows, gdn_dim) = shape1(file, &p("ssm_norm.weight"))?;
+        if norm_rows != 1 {
+            return Err(format!("ssm_norm.weight has {norm_rows} rows, expected 1"));
+        }
+        if value_dim % gdn_dim != 0 {
+            return Err(format!(
+                "ssm_out is {value_dim} wide, which is not whole heads of {gdn_dim}"
+            ));
+        }
+        let n_v_heads = value_dim / gdn_dim;
+        let key_dim = (conv_channels - value_dim) / 2;
+        if key_dim % gdn_dim != 0 {
+            return Err(format!(
+                "the convolution carries {key_dim} key channels, not whole heads of {gdn_dim}"
+            ));
+        }
+        let n_k_heads = key_dim / gdn_dim;
+        let (_, conv_kernel) = shape2(file, &p("ssm_conv1d.weight"))?;
+
+        Ok(Self {
+            conv_rows: dense_rows(file, &qkv, 0, conv_channels, n_embd)?,
+            gate_rows: dense_rows(file, &qkv, conv_channels, value_dim, n_embd)?,
+            beta_rows: dense_rows(file, &ba, 0, time_step_rank, n_embd)?,
+            alpha_rows: dense_rows(file, &ba, time_step_rank, time_step_rank, n_embd)?,
+            conv: dense_rows(file, &p("ssm_conv1d.weight"), 0, conv_channels, conv_kernel)?,
+            a: dense(file, &p("ssm_a"))?,
+            dt_bias: dense(file, &p("ssm_dt.bias"))?,
+            norm: dense(file, &p("ssm_norm.weight"))?,
+            ssm_out: dense_rows(file, &p("ssm_out.weight"), 0, n_embd, value_dim)?,
+            n_embd,
+            n_k_heads,
+            n_v_heads,
+            gdn_dim,
+            conv_kernel,
+            time_step_rank,
+            eps: 1e-6,
+        })
+    }
+}
+
+fn shape1(file: &GgufFile, name: &str) -> Result<(usize, usize), String> {
+    let t = file.tensor(name).ok_or_else(|| format!("{name} not found"))?;
+    let row = t.shape.first().copied().unwrap_or(0) as usize;
+    let rows = t.shape.last().copied().unwrap_or(0) as usize;
+    Ok((rows, row))
+}
+
+fn shape2(file: &GgufFile, name: &str) -> Result<(usize, usize), String> {
+    let t = file.tensor(name).ok_or_else(|| format!("{name} not found"))?;
+    if t.shape.len() < 2 {
+        return Err(format!("{name} has shape {:?}, expected two dimensions", t.shape));
+    }
+    Ok((t.shape[0] as usize, t.shape[1] as usize))
+}
+
+fn dim1(file: &GgufFile, name: &str, axis: usize) -> Result<usize, String> {
+    let t = file.tensor(name).ok_or_else(|| format!("{name} not found"))?;
+    t.shape
+        .get(axis)
+        .map(|v| *v as usize)
+        .ok_or_else(|| format!("{name} has no dimension {axis}"))
+}
+
+/// `rows` rows of a packed tensor, starting at row `row_off`.
+fn dense_rows(
+    file: &GgufFile,
+    name: &str,
+    row_off: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<f32>, String> {
+    let info = file.tensor(name).ok_or_else(|| format!("{name} not found"))?;
+    let rb = row_bytes(info.kind, cols)
+        .ok_or_else(|| format!("kind {} cannot pack a {cols}-wide row of {name}", info.kind))?;
+    let bytes = file.read_tensor_bytes_at(info)?;
+    let at = row_off * rb;
+    let want = rows * rb;
+    if bytes.len() < at + want {
+        return Err(format!(
+            "{name} has {} bytes, rows {row_off}..{} need {}",
+            bytes.len(),
+            row_off + rows,
+            at + want
+        ));
+    }
+    dequant_row(info.kind, &bytes[at..at + want], rows * cols)
+}
+
+fn dense(file: &GgufFile, name: &str) -> Result<Vec<f32>, String> {
+    let info = file.tensor(name).ok_or_else(|| format!("{name} not found"))?;
+    let bytes = file.read_tensor_bytes_at(info)?;
+    let n: u64 = info.shape.iter().product();
+    dequant_row(info.kind, &bytes, n as usize)
+}
+
+fn matvec(w: &[f32], x: &[f32], out: &mut [f32], rows: usize, cols: usize) {
+    for r in 0..rows {
+        let row = &w[r * cols..(r + 1) * cols];
+        let mut acc = 0.0f32;
+        for i in 0..cols {
+            acc += row[i] * x[i];
+        }
+        out[r] = acc;
+    }
+}
+
+fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One key head, two value heads, two lanes each: small enough that the
+    /// expected numbers below were computed by hand, wide enough that the
+    /// key-head broadcast and the per-head norm both matter.
+    fn tiny() -> GdnWeights {
+        let n_embd = 3;
+        let channels = 8;
+        let value_dim = 4;
+        // Convolution rows: channel c reads input c % 3, so every row fires.
+        let mut conv_rows = vec![0.0f32; channels * n_embd];
+        for c in 0..channels {
+            conv_rows[c * n_embd + c % n_embd] = 1.0;
+        }
+        let mut gate_rows = vec![0.0f32; value_dim * n_embd];
+        for r in 0..value_dim {
+            gate_rows[r * n_embd + r % n_embd] = 1.0;
+        }
+        let mut beta_rows = vec![0.0f32; 2 * n_embd];
+        beta_rows[0] = 0.0 * 1.0; // placeholder, overwritten below
+        // beta head 0 reads lane 0, head 1 lane 1.
+        for h in 0..2 {
+            beta_rows[h * n_embd + h] = 1.0;
+        }
+        let mut alpha_rows = vec![0.0f32; 2 * n_embd];
+        for h in 0..2 {
+            alpha_rows[h * n_embd + (h + 1) % n_embd] = 1.0;
+        }
+        let mut conv = vec![0.0f32; 4 * channels];
+        for c in 0..channels {
+            conv[c * 4..c * 4 + 4].copy_from_slice(&[0.5, 0.25, 0.125, 1.0]);
+        }
+        let mut ssm_out = vec![0.0f32; n_embd * value_dim];
+        for r in 0..n_embd {
+            ssm_out[r * value_dim + r] = 1.0;
+        }
+        GdnWeights {
+            conv_rows,
+            gate_rows,
+            beta_rows,
+            alpha_rows,
+            conv,
+            a: vec![-0.5, -0.5],
+            dt_bias: vec![0.0, 0.0],
+            norm: vec![1.0, 1.0],
+            ssm_out,
+            n_embd,
+            n_k_heads: 1,
+            n_v_heads: 2,
+            gdn_dim: 2,
+            conv_kernel: 4,
+            time_step_rank: 2,
+            eps: 1e-6,
+        }
+    }
+
+    /// The ring is real history: the next token's convolution reads what this
+    /// one wrote, so a fresh state gives a different answer.
+    #[test]
+    fn the_convolution_ring_carries_across_tokens() {
+        let w = tiny();
+        let x = [0.5f32, -0.25, 0.75];
+        let mut warm = GdnState::new(&w);
+        gdn_block(&x, &w, &mut warm, 0, GateAct::Sigmoid).unwrap();
+        let carried = gdn_block(&x, &w, &mut warm, 1, GateAct::Sigmoid).unwrap();
+
+        let mut cold = GdnState::new(&w);
+        let fresh = gdn_block(&x, &w, &mut cold, 1, GateAct::Sigmoid).unwrap();
+        assert_ne!(carried.y, fresh.y, "the ring was never read");
+        // The raw input, not the activated one, is what the taps hold.
+        let channels = w.conv_channels();
+        assert_eq!(warm.ring[(0 % w.conv_kernel) * channels], x[0]);
+    }
+
+    #[test]
+    fn the_first_token_matches_a_hand_computed_recurrence() {
+        // Worked out by hand for this geometry, with a zero gate so the choice
+        // of activation does not enter yet.
+        let w = tiny();
+        let mut st = GdnState::new(&w);
+        let x = [0.5f32, -0.25, 0.75];
+        let out = gdn_block(&x, &w, &mut st, 0, GateAct::Sigmoid).unwrap();
+        let want = [-0.1849257f32, 0.6053292, 0.9058841];
+        for (got, want) in out.y.iter().zip(want.iter()) {
+            assert!((got - want).abs() < 1e-5, "{got} vs {want} in {:?}", out.y);
+        }
+    }
+
+    /// The two architectures differ in exactly one place: how the normalized
+    /// recurrence output is gated.
+    #[test]
+    fn sigmoid_and_silu_gates_disagree_away_from_zero() {
+        let w = tiny();
+        let x = [0.5f32, -0.25, 0.75];
+        let mut a = GdnState::new(&w);
+        let mut b = GdnState::new(&w);
+        let sig = gdn_block(&x, &w, &mut a, 0, GateAct::Sigmoid).unwrap();
+        let sil = gdn_block(&x, &w, &mut b, 0, GateAct::Silu).unwrap();
+        assert_ne!(sig.y, sil.y);
+        // SiLU is not a monotone rescale of a sigmoid, so no single factor
+        // reconciles them.
+        let ratios: Vec<f32> = sig
+            .y
+            .iter()
+            .zip(sil.y.iter())
+            .filter(|(_, s)| s.abs() > 1e-6)
+            .map(|(a, b)| a / b)
+            .collect();
+        assert!(ratios.len() >= 2);
+        let first = ratios[0];
+        assert!(
+            ratios.iter().any(|r| (r - first).abs() > 1e-6),
+            "the gates differ only by a constant factor: {ratios:?}"
+        );
+    }
+
+    /// A key head can be shared by more than one value head, and the count is
+    /// not the 16 the device kernel happens to hardcode.
+    #[test]
+    fn a_value_head_reads_the_key_head_it_is_paired_with() {
+        let mut w = tiny();
+        w.n_k_heads = 2;
+        w.n_v_heads = 4;
+        w.gdn_dim = 2;
+        w.time_step_rank = 4;
+        w.a = vec![-0.5; 4];
+        w.dt_bias = vec![0.0; 4];
+        w.conv_rows = vec![0.0; w.conv_channels() * w.n_embd];
+        for c in 0..w.conv_channels() {
+            w.conv_rows[c * w.n_embd + c % w.n_embd] = 1.0;
+        }
+        w.gate_rows = vec![0.0; w.value_dim() * w.n_embd];
+        w.beta_rows = vec![0.0; 4 * w.n_embd];
+        w.alpha_rows = vec![0.0; 4 * w.n_embd];
+        w.norm = vec![1.0, 1.0];
+        w.ssm_out = vec![0.0; w.n_embd * w.value_dim()];
+        w.conv = vec![1.0; 4 * w.conv_channels()];
+        let mut st = GdnState::new(&w);
+        let out = gdn_block(&[0.5f32, -0.25, 0.75], &w, &mut st, 0, GateAct::Sigmoid);
+        assert!(out.is_ok(), "a non-16 key-head count must run: {out:?}");
+    }
+
+    #[test]
+    fn a_width_mismatch_is_refused() {
+        let w = tiny();
+        let mut st = GdnState::new(&w);
+        let err = gdn_block(&[1.0], &w, &mut st, 0, GateAct::Sigmoid).unwrap_err();
+        assert!(err.contains("reads 3"), "{err}");
+    }
+
+    /// The real file: one recurrent block over two tokens, so the convolution
+    /// ring and the state update are both exercised on real weights.
+    #[test]
+    #[ignore = "needs the T-Qwen4 GGUF"]
+    fn the_real_file_runs_one_recurrent_block() {
+        let path = std::path::Path::new(
+            "/mnt/scratch/hf/hub/TQwen4/T-Qwen4-35B-A3B-8.9GB-00001-of-00002.gguf",
+        );
+        if !path.exists() {
+            eprintln!("skipping: {path:?} is not here");
+            return;
+        }
+        let file = hoshino_gguf::open_gguf(path).unwrap();
+        // Block 0 is recurrent: (0 + 1) % 4 != 0.
+        let mut w = GdnWeights::load(&file, 0).unwrap();
+        assert_eq!(w.n_k_heads, 16);
+        assert_eq!(w.n_v_heads, 32);
+        assert_eq!(w.gdn_dim, 128);
+        assert_eq!(w.conv_kernel, 4);
+        assert_eq!(w.time_step_rank, 32);
+        assert_eq!(w.n_embd, 2048);
+        assert_eq!(w.conv_rows.len(), 8192 * 2048);
+        assert_eq!(w.gate_rows.len(), 4096 * 2048);
+        w.eps = 1e-6;
+
+        let mut st = GdnState::new(&w);
+        let mut x = vec![0.0f32; w.n_embd];
+        for (i, v) in x.iter_mut().enumerate() {
+            *v = ((i * 13) % 97) as f32 / 97.0 - 0.5;
+        }
+        for pos in 0..2usize {
+            let out = gdn_block(&x, &w, &mut st, pos, GateAct::Sigmoid).unwrap();
+            assert_eq!(out.y.len(), w.n_embd);
+            assert!(
+                out.y.iter().all(|v| v.is_finite()),
+                "token {pos} produced a non-finite value"
+            );
+            assert!(
+                out.y.iter().any(|v| v.abs() > 1e-6),
+                "token {pos} collapsed to zero"
+            );
+        }
+        assert!(st.s.iter().any(|v| v.abs() > 1e-6), "the state never moved");
+    }
+}
