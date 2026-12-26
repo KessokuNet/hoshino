@@ -306,7 +306,9 @@ impl GdnWeights {
         let qkv = p("attn_qkv_gate.weight");
         let ba = p("ssm_beta_alpha.weight");
         let n_embd = dim1(file, &qkv, 0)?;
-        let conv_channels = dim1(file, &qkv, 1)?;
+        let total_channels = dim1(file, &qkv, 1)?;
+        let value_dim = dim1(file, &p("ssm_out.weight"), 0)?;
+        let conv_channels = total_channels - value_dim;
         // Read the geometry the file states, then let the caller's header
         // decide whether it agrees; a mismatch is a wrong file, not a wrong
         // guess here.
@@ -317,10 +319,9 @@ impl GdnWeights {
             ));
         }
         let time_step_rank = merged_rows / 2;
-        let value_dim = dim1(file, &p("ssm_out.weight"), 1)?;
-        let (norm_rows, gdn_dim) = shape1(file, &p("ssm_norm.weight"))?;
-        if norm_rows != 1 {
-            return Err(format!("ssm_norm.weight has {norm_rows} rows, expected 1"));
+        let gdn_dim = dim1(file, &p("ssm_norm.weight"), 0)?;
+        if file.tensor(&p("ssm_norm.weight")).map_or(1, |t| t.shape.len()) != 1 {
+            return Err("ssm_norm.weight is not a flat per-lane gamma".into());
         }
         if value_dim % gdn_dim != 0 {
             return Err(format!(
@@ -335,7 +336,7 @@ impl GdnWeights {
             ));
         }
         let n_k_heads = key_dim / gdn_dim;
-        let (_, conv_kernel) = shape2(file, &p("ssm_conv1d.weight"))?;
+        let conv_kernel = dim1(file, &p("ssm_conv1d.weight"), 0)?;
 
         Ok(Self {
             conv_rows: dense_rows(file, &qkv, 0, conv_channels, n_embd)?,
@@ -356,13 +357,6 @@ impl GdnWeights {
             eps: 1e-6,
         })
     }
-}
-
-fn shape1(file: &GgufFile, name: &str) -> Result<(usize, usize), String> {
-    let t = file.tensor(name).ok_or_else(|| format!("{name} not found"))?;
-    let row = t.shape.first().copied().unwrap_or(0) as usize;
-    let rows = t.shape.last().copied().unwrap_or(0) as usize;
-    Ok((rows, row))
 }
 
 fn shape2(file: &GgufFile, name: &str) -> Result<(usize, usize), String> {
