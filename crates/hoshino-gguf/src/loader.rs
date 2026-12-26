@@ -329,6 +329,22 @@ impl GgufFile {
         Ok(out)
     }
 
+    /// Pin a tensor's file pages with `mlock2(MLOCK_ONFAULT)`.
+    ///
+    /// The shard keeps the mapping, so the lock outlives this call. A tensor
+    /// that has already been read in full charges every page against
+    /// `RLIMIT_MEMLOCK`; callers that copy a large weight out should not use
+    /// this on it.
+    pub fn lock_tensor(&self, name: &str) -> Result<(), String> {
+        let info = self
+            .tensor(name)
+            .ok_or_else(|| format!("tensor {name} not found"))?;
+        let mapped = self.map_at(info.offset, info.size)?;
+        mapped
+            .lock_onfault(0, mapped.len())
+            .map_err(|e| format!("lock of {name} failed: {e}"))
+    }
+
     /// Fill `out` from the model's data section at `offset`, across shard
     /// boundaries. Offsets are the ones in [`TensorInfo`], which already account
     /// for the shard a tensor lives in.
@@ -454,6 +470,62 @@ impl Mapped {
             Ok(())
         }
     }
+
+    /// Lock `[offset, offset + len)` so a page, once faulted, stays resident.
+    ///
+    /// `mlock2` takes `MLOCK_ONFAULT`. `MCL_ONFAULT` is the `mlockall` flag,
+    /// and the kernel returns `EINVAL` if that value is passed here. The
+    /// charge is taken at the fault, which is why a routed expert can be
+    /// pinned without first faulting the whole group. A range past this
+    /// window is refused before the call.
+    pub fn lock_onfault(&self, offset: usize, len: usize) -> std::io::Result<()> {
+        if offset.checked_add(len).is_none_or(|end| end > self.len) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // Linux's MLOCK_ONFAULT, the mlock2 flag. Not MCL_ONFAULT (4).
+            const MLOCK_ONFAULT: i32 = 1;
+            let ptr = unsafe { self.map.as_ptr().add(self.start + offset) };
+            let rc = unsafe { mlock2(ptr, len, MLOCK_ONFAULT) };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (offset, len);
+            Ok(())
+        }
+    }
+
+    /// Drop a lock taken by [`Self::lock_onfault`].
+    pub fn unlock(&self, offset: usize, len: usize) -> std::io::Result<()> {
+        if offset.checked_add(len).is_none_or(|end| end > self.len) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let ptr = unsafe { self.map.as_ptr().add(self.start + offset) };
+            let rc = unsafe { munlock(ptr, len) };
+            if rc != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (offset, len);
+            Ok(())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn mlock2(addr: *const u8, len: usize, flags: i32) -> i32;
+    fn munlock(addr: *const u8, len: usize) -> i32;
 }
 
 impl std::ops::Deref for Mapped {
@@ -534,6 +606,26 @@ mod tests {
             window.willneed(usize::MAX, 1).is_err(),
             "offset that overflows"
         );
+        drop(window);
+        drop(file);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn lock_onfault_covers_the_window_and_refuses_past_it() {
+        let path = std::env::temp_dir().join(format!("hoshino-lock-{}", std::process::id()));
+        std::fs::write(&path, vec![0u8; 8192]).unwrap();
+        let file = std::fs::File::open(&path).unwrap();
+        let map = unsafe { memmap2::Mmap::map(&file).unwrap() };
+        let window = Mapped {
+            map: Arc::new(map),
+            start: 0,
+            len: 4096,
+        };
+        window.lock_onfault(0, 4096).expect("the whole window");
+        window.unlock(0, 4096).expect("the lock drops");
+        assert!(window.lock_onfault(4000, 97).is_err(), "one byte past the window");
+        assert!(window.lock_onfault(usize::MAX, 1).is_err(), "offset that overflows");
         drop(window);
         drop(file);
         std::fs::remove_file(&path).ok();

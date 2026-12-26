@@ -134,6 +134,21 @@ impl ExpertGroup {
         }
         Ok(())
     }
+
+    /// Pin one expert's pages so a later fault stays resident.
+    ///
+    /// This is the hot set, one expert at a time. The whole group is not
+    /// pinned: a layer's experts are larger than `RLIMIT_MEMLOCK`, and an
+    /// expert this half does not hold is skipped rather than pinned in the
+    /// other half by mistake.
+    pub fn pin(&self, expert: usize) -> Result<(), String> {
+        let Some(slice) = self.slice(expert) else {
+            return Ok(());
+        };
+        self.map
+            .lock_onfault(slice.offset, slice.bytes)
+            .map_err(|e| format!("pin of expert {expert} failed: {e}"))
+    }
 }
 
 /// Both halves of one projection: the bulk tensor and the frequent-expert one.
@@ -206,6 +221,12 @@ impl ExpertBank {
     pub fn bytes(&self, expert: usize) -> Result<&[u8], String> {
         let (group, slice) = self.locate(expert)?;
         Ok(&group.map[slice.offset..slice.offset + slice.bytes])
+    }
+
+    /// Pin one expert in whichever half holds it. The other experts stay mapped.
+    pub fn pin(&self, expert: usize) -> Result<(), String> {
+        let (group, _) = self.locate(expert)?;
+        group.pin(expert)
     }
 
     /// Fault every named expert, whichever half holds it.

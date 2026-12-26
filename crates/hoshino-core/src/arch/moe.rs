@@ -108,7 +108,7 @@ impl MoeWeights {
         n_ff_shexp: usize,
     ) -> Result<Self, String> {
         let p = |s: &str| format!("blk.{layer}.{s}");
-        Ok(Self {
+        let built = Self {
             router: dense(file, &p("ffn_gate_inp.weight"), n_expert, n_embd)?,
             router_shexp: dense(file, &p("ffn_gate_inp_shexp.weight"), 1, n_embd)?,
             shexp_gate: dense(file, &p("ffn_gate_shexp.weight"), n_ff_shexp, n_embd)?,
@@ -118,7 +118,14 @@ impl MoeWeights {
             n_ff,
             n_expert,
             n_ff_shexp,
-        })
+        };
+        // The router is a couple of megabytes. Pinning it keeps those pages
+        // resident. A failure is the lock limit, not a bad file, so the load
+        // still stands. The routed experts are pinned one at a time, never
+        // the whole bank.
+        let _ = file.lock_tensor(&p("ffn_gate_inp.weight"));
+        let _ = file.lock_tensor(&p("ffn_gate_inp_shexp.weight"));
+        Ok(built)
     }
 
     /// The router logits for one token.
