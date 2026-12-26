@@ -17,6 +17,7 @@
 //! This is the host reference the device path is checked against, in plain f32.
 
 use hoshino_gguf::loader::GgufFile;
+use hoshino_kernels::backend;
 use hoshino_num::{dequant_row, row_bytes};
 
 /// Which activation scales the normalized recurrence output.
@@ -117,38 +118,7 @@ pub fn gdn_block(
     pos: usize,
     act: GateAct,
 ) -> Result<GdnOut, String> {
-    if x.len() != w.n_embd {
-        return Err(format!(
-            "DeltaNet input is {} wide, the block reads {}",
-            x.len(),
-            w.n_embd
-        ));
-    }
-    let channels = w.conv_channels();
-    let key_dim = w.key_dim();
-    let value_dim = w.value_dim();
-    if w.conv_rows.len() != channels * w.n_embd || w.gate_rows.len() != value_dim * w.n_embd {
-        return Err(format!(
-            "merged qkv_gate holds {} convolution rows and {} gate rows, expected {channels} and {value_dim}",
-            w.conv_rows.len() / w.n_embd,
-            w.gate_rows.len() / w.n_embd
-        ));
-    }
-    if w.beta_rows.len() != w.time_step_rank * w.n_embd
-        || w.alpha_rows.len() != w.time_step_rank * w.n_embd
-    {
-        return Err(format!(
-            "merged beta_alpha holds non-{}-row halves",
-            w.time_step_rank
-        ));
-    }
-    if w.time_step_rank < w.n_v_heads || w.a.len() < w.n_v_heads || w.dt_bias.len() < w.n_v_heads {
-        return Err(format!(
-            "{} value heads need that many decay rows, the layer has {}",
-            w.n_v_heads,
-            w.time_step_rank.min(w.a.len()).min(w.dt_bias.len())
-        ));
-    }
+    let (channels, _key_dim, value_dim) = geometry(x, w)?;
 
     let mut conv_in = vec![0.0f32; channels];
     matvec(&w.conv_rows, x, &mut conv_in, channels, w.n_embd);
@@ -188,6 +158,187 @@ pub fn gdn_block(
     let mut proj = vec![0.0f32; w.n_embd];
     matvec(&w.ssm_out, &out, &mut proj, w.n_embd, value_dim);
     Ok(GdnOut { y: proj })
+}
+
+/// The same block on the device. The convolution kernel is four taps, which is
+/// this file's kernel; a different width is refused rather than run on the host.
+///
+/// Query and key are padded out to the value width because the step kernel
+/// declares both buffers that long. The lanes past the key heads are never read.
+pub fn gdn_block_device(
+    x: &[f32],
+    w: &GdnWeights,
+    st: &mut GdnState,
+    pos: usize,
+    act: GateAct,
+) -> Result<GdnOut, String> {
+    let (channels, key_dim, value_dim) = geometry(x, w)?;
+    if w.conv_kernel != 4 {
+        return Err(format!(
+            "the device convolution is four taps, this layer has {}",
+            w.conv_kernel
+        ));
+    }
+    if st.ring.len() != 4 * channels || st.s.len() != w.n_v_heads * w.gdn_dim * w.gdn_dim {
+        return Err("the DeltaNet state does not match this layer".into());
+    }
+
+    let device = backend::vulkan_device();
+    let ys = backend::upload_f32(&device, &[0.0]);
+    let x_t = backend::upload_f32(&device, x);
+    let conv_in = f32_matvec(&device, &ys, &w.conv_rows, &x_t, channels, w.n_embd);
+    let z = f32_matvec(&device, &ys, &w.gate_rows, &x_t, value_dim, w.n_embd);
+    let beta_in = f32_matvec(&device, &ys, &w.beta_rows, &x_t, w.time_step_rank, w.n_embd);
+    let alpha_in = f32_matvec(
+        &device,
+        &ys,
+        &w.alpha_rows,
+        &x_t,
+        w.time_step_rank,
+        w.n_embd,
+    );
+
+    let (q, k, v, ring) = backend::conv1d_silu(
+        conv_in,
+        backend::upload_f32(&device, &st.ring),
+        backend::upload_f32(&device, &w.conv),
+        backend::alloc_f32(&device, key_dim),
+        backend::alloc_f32(&device, key_dim),
+        backend::alloc_f32(&device, value_dim),
+        pos,
+        channels,
+        key_dim,
+    );
+    let scale = 1.0 / (w.gdn_dim as f32).sqrt();
+    let qn = backend::l2norm_heads(
+        q,
+        backend::alloc_f32(&device, key_dim),
+        w.n_k_heads,
+        w.gdn_dim,
+        w.eps,
+        scale,
+    );
+    let kn = backend::l2norm_heads(
+        k,
+        backend::alloc_f32(&device, key_dim),
+        w.n_k_heads,
+        w.gdn_dim,
+        w.eps,
+        1.0,
+    );
+    let q_pad = pad_key(&device, &qn, key_dim, value_dim)?;
+    let k_pad = pad_key(&device, &kn, key_dim, value_dim)?;
+
+    let (decay, beta) = backend::gdn_gates(
+        beta_in,
+        alpha_in,
+        backend::upload_f32(&device, &w.dt_bias),
+        backend::upload_f32(&device, &w.a),
+        backend::alloc_f32(&device, w.n_v_heads),
+        backend::alloc_f32(&device, w.n_v_heads),
+        w.n_v_heads,
+    );
+    let (state, y) = backend::gdn_step(
+        q_pad,
+        k_pad,
+        v,
+        backend::upload_f32(&device, &st.s),
+        backend::alloc_f32(&device, value_dim),
+        decay,
+        beta,
+        w.n_v_heads,
+        w.n_k_heads,
+        w.gdn_dim,
+    );
+    let gate = match act {
+        GateAct::Silu => 0,
+        GateAct::Sigmoid => 1,
+    };
+    let normed = backend::gdn_norm(
+        y,
+        backend::alloc_f32(&device, w.n_v_heads),
+        backend::upload_f32(&device, &w.norm),
+        z,
+        backend::alloc_f32(&device, value_dim),
+        w.n_v_heads,
+        w.gdn_dim,
+        w.eps,
+        gate,
+    );
+    let proj = f32_matvec(&device, &ys, &w.ssm_out, &normed, w.n_embd, value_dim);
+
+    st.ring = backend::read_f32(&ring, st.ring.len())?;
+    st.s = backend::read_f32(&state, st.s.len())?;
+    let y = backend::read_f32(&proj, w.n_embd)?;
+    Ok(GdnOut { y })
+}
+
+fn geometry(x: &[f32], w: &GdnWeights) -> Result<(usize, usize, usize), String> {
+    if x.len() != w.n_embd {
+        return Err(format!(
+            "DeltaNet input is {} wide, the block reads {}",
+            x.len(),
+            w.n_embd
+        ));
+    }
+    let channels = w.conv_channels();
+    let key_dim = w.key_dim();
+    let value_dim = w.value_dim();
+    if w.conv_rows.len() != channels * w.n_embd || w.gate_rows.len() != value_dim * w.n_embd {
+        return Err(format!(
+            "merged qkv_gate holds {} convolution rows and {} gate rows, expected {channels} and {value_dim}",
+            w.conv_rows.len() / w.n_embd,
+            w.gate_rows.len() / w.n_embd
+        ));
+    }
+    if w.beta_rows.len() != w.time_step_rank * w.n_embd
+        || w.alpha_rows.len() != w.time_step_rank * w.n_embd
+    {
+        return Err(format!(
+            "merged beta_alpha holds non-{}-row halves",
+            w.time_step_rank
+        ));
+    }
+    if w.time_step_rank < w.n_v_heads || w.a.len() < w.n_v_heads || w.dt_bias.len() < w.n_v_heads {
+        return Err(format!(
+            "{} value heads need that many decay rows, the layer has {}",
+            w.n_v_heads,
+            w.time_step_rank.min(w.a.len()).min(w.dt_bias.len())
+        ));
+    }
+    Ok((channels, key_dim, value_dim))
+}
+
+fn f32_matvec(
+    device: &burn::tensor::Device,
+    ys: &backend::Tensor<1>,
+    w: &[f32],
+    x: &backend::Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+) -> backend::Tensor<1> {
+    backend::matvec(
+        0,
+        backend::upload_f32(device, w),
+        x.clone(),
+        ys.clone(),
+        backend::alloc_f32(device, out_dim),
+        out_dim,
+        in_dim,
+    )
+}
+
+/// Copy a key-width vector into a value-width buffer. The step kernel's
+/// launch length is the value width.
+fn pad_key(
+    device: &burn::tensor::Device,
+    src: &backend::Tensor<1>,
+    key_dim: usize,
+    value_dim: usize,
+) -> Result<backend::Tensor<1>, String> {
+    let mut padded = vec![0.0f32; value_dim];
+    padded[..key_dim].copy_from_slice(&backend::read_f32(src, key_dim)?);
+    Ok(backend::upload_f32(device, &padded))
 }
 
 /// Four-tap causal depthwise convolution followed by SiLU, split into q, k and
@@ -639,6 +790,37 @@ mod tests {
             );
         }
         assert!(st.s.iter().any(|v| v.abs() > 1e-6), "the state never moved");
+    }
+
+    /// Two tokens, both gates. The device block has to carry the ring and the
+    /// state, not just match one step's output.
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn device_block_matches_the_host_for_both_gates() {
+        let w = tiny();
+        let x = [0.5f32, -0.25, 0.75];
+        for act in [GateAct::Sigmoid, GateAct::Silu] {
+            let mut host = GdnState::new(&w);
+            let mut device = GdnState::new(&w);
+            for pos in 0..2 {
+                let h = gdn_block(&x, &w, &mut host, pos, act).unwrap();
+                let d = gdn_block_device(&x, &w, &mut device, pos, act).unwrap();
+                for (a, b) in h.y.iter().zip(&d.y) {
+                    assert!(
+                        (a - b).abs() < 1e-4,
+                        "{act:?} token {pos}: {a} vs {b} in {:?} / {:?}",
+                        h.y,
+                        d.y
+                    );
+                }
+            }
+            for (a, b) in host.s.iter().zip(&device.s) {
+                assert!((a - b).abs() < 1e-4, "{act:?} state {a} vs {b}");
+            }
+            for (a, b) in host.ring.iter().zip(&device.ring) {
+                assert!((a - b).abs() < 1e-4, "{act:?} ring {a} vs {b}");
+            }
+        }
     }
 
     /// Four key heads, not sixteen: a kernel that pairs with `hv % 16` reads

@@ -1,11 +1,11 @@
-//! One qwen4exp token, on the host.
+//! One qwen4exp token.
 //!
 //! A trunk block is the reference's graph, in its order: the residual is `hc`
 //! copies of the hidden vector, each sublayer mixes it down to one vector,
 //! runs, and scatters its output back. A recurrent layer runs the gated
-//! DeltaNet; a full-attention layer runs the plain attention with its partial
-//! RoPE. The routed experts stay mapped and are hinted before the step reads
-//! the first of them.
+//! DeltaNet on the device; a full-attention layer runs the plain attention
+//! with its partial RoPE on the host. The routed experts stay mapped and are
+//! hinted before the step reads the first of them.
 //!
 //! The per-layer n-gram embedding runs on the layers that carry one, before
 //! that layer's mix: a hash of the token window gathers rows of
@@ -14,10 +14,10 @@
 //! scores its indexer key-pools and attends the top pools plus the incomplete
 //! tail; under the budget that is every cached token.
 
-use crate::arch::delta::{GateAct, GdnState, GdnWeights, gdn_block};
-use crate::arch::hc::{HcMix, combine, mix};
+use crate::arch::delta::{gdn_block_device, GateAct, GdnState, GdnWeights};
+use crate::arch::hc::{combine, mix, HcMix};
 use crate::arch::head::Head;
-use crate::arch::moe::{MoeBanks, MoeWeights, moe_ffn};
+use crate::arch::moe::{moe_ffn, MoeBanks, MoeWeights};
 use crate::arch::ple::Ple;
 use crate::arch::qwen4exp::Hparams;
 use hoshino_gguf::loader::GgufFile;
@@ -290,7 +290,7 @@ impl Trunk {
             let st = state.gdn[layer]
                 .as_mut()
                 .expect("a recurrent layer has its state");
-            gdn_block(&attn.dst, w, st, pos, GateAct::Sigmoid)?.y
+            gdn_block_device(&attn.dst, w, st, pos, GateAct::Sigmoid)?.y
         } else {
             let w = self.attn[layer]
                 .as_ref()

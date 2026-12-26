@@ -1684,16 +1684,23 @@ fn launch_matvec(
     let vectors = out_dim * fmt.row_vectors(in_dim);
     unsafe {
         match fmt {
-            QuantFormat::F32 => matvec_f32::launch(
-                client,
-                count,
-                dim,
-                arg(w, out_dim * in_dim),
-                arg(y, in_dim),
-                arg(out, out_dim),
-                out_dim,
-                in_dim,
-            ),
+            QuantFormat::F32 => {
+                // One plane writes one row. The quantized kernels pack two,
+                // so their grid is half of this one.
+                let groups = out_dim.div_ceil(ROWS_PER_GROUP);
+                let gx = groups.min(65535);
+                let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, 1);
+                matvec_f32::launch(
+                    client,
+                    count,
+                    dim,
+                    arg(w, out_dim * in_dim),
+                    arg(y, in_dim),
+                    arg(out, out_dim),
+                    out_dim,
+                    in_dim,
+                )
+            }
             QuantFormat::Q4_0 => matvec_q4_0::launch(
                 client,
                 count,
