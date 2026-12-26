@@ -4,9 +4,9 @@
 //! infr's `arch::ALL`. A name here is recognized so a GGUF fails with what it
 //! is waiting on, instead of as an unknown architecture. `qwen35`, `lfm3` and
 //! `qwen4exp` are absent on purpose: those load and run. A qwen4exp token runs
-//! its mix, its gated DeltaNet and its FFN on the device; the attention, the
-//! indexer and the head stay on the host. The ternary expert matvec is what
-//! the FFN dots.
+//! its mix, its gated DeltaNet, its FFN and its attention projections on the
+//! device. The attention's partial RoPE, its masked scores, the indexer and
+//! the head stay on the host. The ternary expert matvec is what the FFN dots.
 //! `dory2` also runs, and it is
 //! not in infr's set, so it is not a row here either.
 

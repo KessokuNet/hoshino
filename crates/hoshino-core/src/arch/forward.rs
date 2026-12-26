@@ -3,8 +3,9 @@
 //! A trunk block is the reference's graph, in its order: the residual is `hc`
 //! copies of the hidden vector, each sublayer mixes it down to one vector,
 //! runs, and scatters its output back. The mix, a recurrent layer's gated
-//! DeltaNet and the FFN run on the device. A full-attention layer runs the
-//! plain attention with its partial RoPE on the host. The routed experts stay
+//! DeltaNet and the FFN run on the device. A full-attention layer's projections
+//! and head norm run on the device; the partial RoPE and the masked scores stay
+//! on the host. The routed experts stay
 //! mapped and are hinted before the step reads the first of them.
 //!
 //! The per-layer n-gram embedding runs on the layers that carry one, before
@@ -21,6 +22,7 @@ use crate::arch::moe::{moe_ffn_device, MoeBanks, MoeWeights};
 use crate::arch::ple::Ple;
 use crate::arch::qwen4exp::Hparams;
 use hoshino_gguf::loader::GgufFile;
+use hoshino_kernels::backend;
 use hoshino_num::dequant_row;
 
 /// The recurrent state of one sequence: one DeltaNet state per recurrent
@@ -305,7 +307,7 @@ impl Trunk {
                 )?),
                 None => None,
             };
-            attention(
+            attention_device(
                 &attn.dst,
                 w,
                 &mut state.k[layer],
@@ -479,6 +481,92 @@ fn attention(
 
     rms_norm_heads(&mut q, hp.n_head, hp.head_dim, &w.q_norm, hp.eps);
     rms_norm_heads(&mut k, hp.n_kv, hp.head_dim, &w.k_norm, hp.eps);
+    let ctx = cached_context(q, k, &v, &gate, k_cache, v_cache, hp, pos, keep)?;
+    let mut out = vec![0.0f32; hp.n_embd];
+    matvec(&w.out, &ctx, &mut out, hp.n_embd, q_rows);
+    Ok(out)
+}
+
+/// The same attention with the projections and the head norms on the device.
+///
+/// The device RoPE rotates the front of a head as half-split pairs. This layer
+/// rotates adjacent pairs at the tail, so [`rope_tail`] stays. The score kernel
+/// only has a window start, and the indexer keep-set is not a window, so the
+/// masked dots stay here too.
+fn attention_device(
+    x: &[f32],
+    w: &AttnWeights,
+    k_cache: &mut Vec<f32>,
+    v_cache: &mut Vec<f32>,
+    hp: &Hparams,
+    pos: usize,
+    keep: Option<&[usize]>,
+) -> Result<Vec<f32>, String> {
+    let q_rows = hp.q_rows();
+    let device = backend::vulkan_device();
+    let ys = backend::upload_f32(&device, &[0.0]);
+    let x_t = backend::upload_f32(&device, x);
+    let qg = f32_matvec(&device, &ys, &w.q_gate, &x_t, 2 * q_rows, hp.n_embd);
+    let q_gate = backend::read_f32(&qg, 2 * q_rows)?;
+    let (q, gate) = split_q_gate(&q_gate, hp);
+    let k_t = f32_matvec(&device, &ys, &w.k, &x_t, hp.kv_rows(), hp.n_embd);
+    let v_t = f32_matvec(&device, &ys, &w.v, &x_t, hp.kv_rows(), hp.n_embd);
+    let k = backend::read_f32(&k_t, hp.kv_rows())?;
+    let v = backend::read_f32(&v_t, hp.kv_rows())?;
+    let qn = backend::rms_norm_heads(
+        backend::upload_f32(&device, &q),
+        backend::upload_f32(&device, &w.q_norm),
+        backend::alloc_f32(&device, q_rows),
+        hp.n_head,
+        hp.head_dim,
+        hp.head_dim,
+        hp.eps,
+    );
+    let kn = backend::rms_norm_heads(
+        backend::upload_f32(&device, &k),
+        backend::upload_f32(&device, &w.k_norm),
+        backend::alloc_f32(&device, hp.kv_rows()),
+        hp.n_kv,
+        hp.head_dim,
+        hp.head_dim,
+        hp.eps,
+    );
+    let q = backend::read_f32(&qn, q_rows)?;
+    let k = backend::read_f32(&kn, hp.kv_rows())?;
+    let ctx = cached_context(q, k, &v, &gate, k_cache, v_cache, hp, pos, keep)?;
+    let ctx_t = backend::upload_f32(&device, &ctx);
+    let out = f32_matvec(&device, &ys, &w.out, &ctx_t, hp.n_embd, q_rows);
+    backend::read_f32(&out, hp.n_embd)
+}
+
+fn split_q_gate(q_gate: &[f32], hp: &Hparams) -> (Vec<f32>, Vec<f32>) {
+    let q_rows = hp.q_rows();
+    let mut q = vec![0.0f32; q_rows];
+    let mut gate = vec![0.0f32; q_rows];
+    for h in 0..hp.n_head {
+        let src = h * 2 * hp.head_dim;
+        q[h * hp.head_dim..(h + 1) * hp.head_dim].copy_from_slice(&q_gate[src..src + hp.head_dim]);
+        gate[h * hp.head_dim..(h + 1) * hp.head_dim]
+            .copy_from_slice(&q_gate[src + hp.head_dim..src + 2 * hp.head_dim]);
+    }
+    (q, gate)
+}
+
+/// RoPE, append the new key and value, then the masked scores and the output
+/// gate. The output projection is the caller's, so the host and device paths
+/// share this loop.
+fn cached_context(
+    mut q: Vec<f32>,
+    mut k: Vec<f32>,
+    v: &[f32],
+    gate: &[f32],
+    k_cache: &mut Vec<f32>,
+    v_cache: &mut Vec<f32>,
+    hp: &Hparams,
+    pos: usize,
+    keep: Option<&[usize]>,
+) -> Result<Vec<f32>, String> {
+    let q_rows = hp.q_rows();
     // The rotated pairs sit at the tail of the head: `dimension_sections`
     // sums to `head_dim - rope_dim`, so a head is `[nope, rope)`.
     rope_tail(
@@ -492,7 +580,7 @@ fn attention(
     rope_tail(&mut k, hp.n_kv, hp.head_dim, hp.rope_dim, pos, hp.rope_base);
 
     k_cache.extend_from_slice(&k);
-    v_cache.extend_from_slice(&v);
+    v_cache.extend_from_slice(v);
     let tokens = k_cache.len() / hp.kv_rows();
 
     let scale = 1.0 / (hp.head_dim as f32).sqrt();
@@ -537,9 +625,26 @@ fn attention(
     for i in 0..q_rows {
         ctx[i] *= sigmoid(gate[i]);
     }
-    let mut out = vec![0.0f32; hp.n_embd];
-    matvec(&w.out, &ctx, &mut out, hp.n_embd, q_rows);
-    Ok(out)
+    Ok(ctx)
+}
+
+fn f32_matvec(
+    device: &burn::tensor::Device,
+    ys: &backend::Tensor<1>,
+    w: &[f32],
+    x: &backend::Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+) -> backend::Tensor<1> {
+    backend::matvec(
+        0,
+        backend::upload_f32(device, w),
+        x.clone(),
+        ys.clone(),
+        backend::alloc_f32(device, out_dim),
+        out_dim,
+        in_dim,
+    )
 }
 
 /// RMS-norm each head over its own `head_dim` lanes, scaled by the shared
@@ -846,6 +951,84 @@ mod tests {
     use super::*;
 
     const MODEL: &str = "/mnt/scratch/hf/hub/TQwen4/T-Qwen4-35B-A3B-8.9GB-00001-of-00002.gguf";
+
+    /// Two tokens, then a second pass that drops the first key. The device
+    /// projections and norms have to match the host, including the tail RoPE.
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn device_attention_matches_the_host() {
+        let (hp, w, x) = attn_case();
+        for keep in [None, Some(vec![1usize])] {
+            let mut host_k = Vec::new();
+            let mut host_v = Vec::new();
+            let mut dev_k = Vec::new();
+            let mut dev_v = Vec::new();
+            for pos in 0..2 {
+                let mask = keep.as_deref().filter(|_| pos == 1);
+                let h = attention(&x, &w, &mut host_k, &mut host_v, &hp, pos, mask).unwrap();
+                let d = attention_device(&x, &w, &mut dev_k, &mut dev_v, &hp, pos, mask).unwrap();
+                for (a, b) in h.iter().zip(&d) {
+                    assert!(
+                        (a - b).abs() < 1e-4,
+                        "keep {keep:?} pos {pos}: {h:?} vs {d:?}"
+                    );
+                }
+            }
+            for (a, b) in host_k.iter().zip(&dev_k) {
+                assert!((a - b).abs() < 1e-4, "k cache {a} vs {b}");
+            }
+        }
+    }
+
+    fn attn_case() -> (Hparams, AttnWeights, Vec<f32>) {
+        let hp = Hparams {
+            n_layer: 1,
+            n_embd: 4,
+            n_head: 2,
+            n_kv: 1,
+            head_dim: 4,
+            v_head_dim: 4,
+            n_k_heads: 1,
+            n_v_heads: 1,
+            gdn_dim: 4,
+            conv_kernel: 4,
+            time_step_rank: 1,
+            n_ff_exp: 4,
+            n_expert: 1,
+            n_expert_used: 1,
+            n_ff_shexp: 4,
+            hc: 1,
+            hc_low_rank: 1,
+            rope_dim: 2,
+            rope_base: 10_000.0,
+            eps: 1e-6,
+            full_attention_interval: 1,
+            recurrent: vec![false],
+            pli_dim: 4,
+            ple_layers: Vec::new(),
+            indexer_heads: 0,
+            indexer_dim: 4,
+            indexer_top_k: 4,
+            compress_ratios: vec![0],
+            nextn_layers: 0,
+            n_vocab: 8,
+        };
+        let n = hp.n_embd;
+        let q_rows = hp.q_rows();
+        let kv = hp.kv_rows();
+        let ramp = |len: usize, scale: f32| -> Vec<f32> {
+            (0..len).map(|i| ((i % 5) as f32 - 2.0) * scale).collect()
+        };
+        let w = AttnWeights {
+            q_gate: ramp(2 * q_rows * n, 0.05),
+            k: ramp(kv * n, 0.07),
+            v: ramp(kv * n, 0.03),
+            out: ramp(n * q_rows, 0.02),
+            q_norm: vec![1.0; hp.head_dim],
+            k_norm: vec![0.5; hp.head_dim],
+        };
+        (hp, w, ramp(n, 0.2))
+    }
 
     /// The real file: one token through the whole trunk, so every piece is
     /// exercised together and the routed experts are actually read.
