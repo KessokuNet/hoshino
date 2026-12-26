@@ -10,6 +10,7 @@ mod hadamard;
 pub mod lfm3;
 mod plan;
 pub mod qwen35;
+pub mod qwen4exp;
 
 pub use dory2::Dory2Arch;
 pub use gemma4::Gemma4Arch;
