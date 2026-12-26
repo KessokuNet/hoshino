@@ -1303,6 +1303,7 @@ fn gdn_chunk(
     n_v_heads: usize,
     eps: f32,
     qscale: f32,
+    gate_sigmoid: u32,
 ) {
     let hv = CUBE_POS_X as usize;
     let d = UNIT_POS_X as usize;
@@ -1438,8 +1439,13 @@ fn gdn_chunk(
             }
             sync_cube();
             let zi = z[t * n_v_heads * dim + hv * dim + d];
-            let silu = zi / (1.0f32 + (-zi).exp());
-            out[t * n_v_heads * dim + hv * dim + d] = yv[d] * sc[4] * norm_w[d] * silu;
+            let e = 1.0f32 + (-zi).exp();
+            let gate = if gate_sigmoid == 0u32 {
+                zi / e
+            } else {
+                1.0f32 / e
+            };
+            out[t * n_v_heads * dim + hv * dim + d] = yv[d] * sc[4] * norm_w[d] * gate;
             sync_cube();
         }
 
@@ -2685,10 +2691,11 @@ impl Ops {
         n_v_heads: usize,
         eps: f32,
         qscale: f32,
+        gate_sigmoid: u32,
     ) {
         crate::gdn::prefill(
             client, qkv, z, beta_in, alpha_in, ring, wconv, dt_bias, a, state, norm_w, out, start,
-            count, channels, key_dim, n_v_heads, eps, qscale,
+            count, channels, key_dim, n_v_heads, eps, qscale, gate_sigmoid,
         );
     }
 
@@ -2714,6 +2721,7 @@ impl Ops {
         n_v_heads: usize,
         eps: f32,
         qscale: f32,
+        gate_sigmoid: u32,
     ) {
         gdn_chunk::launch(
             client,
@@ -2737,6 +2745,7 @@ impl Ops {
             n_v_heads,
             eps,
             qscale,
+            gate_sigmoid,
         );
     }
 

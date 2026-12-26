@@ -51,6 +51,7 @@ pub fn prefill(
     n_v_heads: usize,
     eps: f32,
     qscale: f32,
+    gate_sigmoid: u32,
 ) {
     assert!(
         count > 0 && key_dim % DIM == 0 && n_v_heads > 0,
@@ -110,6 +111,7 @@ pub fn prefill(
         count,
         n_v_heads,
         eps,
+        gate_sigmoid,
     );
 }
 
@@ -719,9 +721,20 @@ fn gdn_solve(
     }
 }
 
-/// RMSNorm, per-channel weight, and SiLU of the output gate. In place on `y`.
+/// RMSNorm, per-channel weight, and the output gate. In place on `y`.
+///
+/// `gate_sigmoid == 0` is SiLU, which qwen35 uses. Anything else is the
+/// sigmoid qwen4exp uses. They are not a rescale of each other.
 #[cube(launch)]
-fn gdn_out_norm(y: &mut [f32], z: &[f32], norm_w: &[f32], count: usize, n_v: usize, eps: f32) {
+fn gdn_out_norm(
+    y: &mut [f32],
+    z: &[f32],
+    norm_w: &[f32],
+    count: usize,
+    n_v: usize,
+    eps: f32,
+    gate_sigmoid: u32,
+) {
     let pair = CUBE_POS_X as usize;
     let token = pair / n_v;
     let hv = pair % n_v;
@@ -746,7 +759,13 @@ fn gdn_out_norm(y: &mut [f32], z: &[f32], norm_w: &[f32], count: usize, n_v: usi
         let idx = token * n_v * DIM + hv * DIM + d;
         let v = y[idx];
         let g = z[idx];
-        y[idx] = v * red[0] * norm_w[d] * silu(g);
+        let e = 1.0f32 + (-g).exp();
+        let gate = if gate_sigmoid == 0u32 {
+            g / e
+        } else {
+            1.0f32 / e
+        };
+        y[idx] = v * red[0] * norm_w[d] * gate;
     }
 }
 
@@ -773,7 +792,7 @@ mod tests {
 
     /// `n_k == n_v`, or `n_v == 2 * n_k` with `n_k == 16`, so the serial
     /// kernel's hardcoded 16-key-head pairing applies.
-    fn check(n_v: usize, n_k: usize, count: usize, start: usize) {
+    fn check(n_v: usize, n_k: usize, count: usize, start: usize, gate_sigmoid: u32) {
         let key_dim = n_k * DIM;
         let value_dim = n_v * DIM;
         let channels = key_dim * 2 + value_dim;
@@ -810,12 +829,12 @@ mod tests {
             if chunked {
                 prefill(
                     &client, &qkv_h, &z_h, &beta_h, &alpha_h, &ring, &w_h, &dt_h, &a_h, &state,
-                    &n_h, &out, start, count, channels, key_dim, n_v, eps, qscale,
+                    &n_h, &out, start, count, channels, key_dim, n_v, eps, qscale, gate_sigmoid,
                 );
             } else {
                 Ops::gdn_chunk_serial(
                     &client, &qkv_h, &z_h, &beta_h, &alpha_h, &ring, &w_h, &dt_h, &a_h, &state,
-                    &n_h, &out, start, count, channels, key_dim, n_v, eps, qscale,
+                    &n_h, &out, start, count, channels, key_dim, n_v, eps, qscale, gate_sigmoid,
                 );
             }
             let out_v = read(&client, out);
@@ -854,8 +873,9 @@ mod tests {
     #[test]
     #[ignore]
     fn gdn_chunked_matches_serial() {
-        check(4, 4, 1, 0);
-        check(4, 4, 40, 5);
-        check(32, 16, 256, 0);
+        check(4, 4, 1, 0, 0);
+        check(4, 4, 8, 0, 1);
+        check(4, 4, 40, 5, 0);
+        check(32, 16, 256, 0, 0);
     }
 }

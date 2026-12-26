@@ -1219,6 +1219,7 @@ impl Inference {
             N_V_HEADS,
             EPS,
             qscale,
+            0,
         );
         bmid = chunk_out;
         self.gdn_state.insert(il, st);

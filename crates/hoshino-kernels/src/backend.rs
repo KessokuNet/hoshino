@@ -419,8 +419,8 @@ pub trait Backend: burn::backend::Backend {
         unimplemented!("gdn_norm runs on the cube backend")
     }
 
-    #[fusion(meta = |qkv, z, beta_in, alpha_in, ring, wconv, dt_bias, a, state, norm_w, out, start, count, channels, key_dim, n_v_heads, eps, qscale| {
-        let _ = (qkv, z, beta_in, alpha_in, wconv, dt_bias, a, norm_w, start, count, channels, key_dim, n_v_heads, eps, qscale);
+    #[fusion(meta = |qkv, z, beta_in, alpha_in, ring, wconv, dt_bias, a, state, norm_w, out, start, count, channels, key_dim, n_v_heads, eps, qscale, gate_sigmoid| {
+        let _ = (qkv, z, beta_in, alpha_in, wconv, dt_bias, a, norm_w, start, count, channels, key_dim, n_v_heads, eps, qscale, gate_sigmoid);
         (
             burn::backend::fusion::custom::TensorSpec::new(state.shape.clone(), state.dtype),
             burn::backend::fusion::custom::TensorSpec::new(out.shape.clone(), out.dtype),
@@ -446,10 +446,11 @@ pub trait Backend: burn::backend::Backend {
         n_v_heads: usize,
         eps: f32,
         qscale: f32,
+        gate_sigmoid: u32,
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
         let _ = (
             qkv, z, beta_in, alpha_in, ring, wconv, dt_bias, a, state, norm_w, out, start, count,
-            channels, key_dim, n_v_heads, eps, qscale,
+            channels, key_dim, n_v_heads, eps, qscale, gate_sigmoid,
         );
         unimplemented!("gdn_chunk runs on the cube backend")
     }
@@ -1045,6 +1046,7 @@ impl Backend for CubeBackend {
         n_v_heads: usize,
         eps: f32,
         qscale: f32,
+        gate_sigmoid: u32,
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
         Ops::gdn_chunk(
             &out.client,
@@ -1066,6 +1068,7 @@ impl Backend for CubeBackend {
             n_v_heads,
             eps,
             qscale,
+            gate_sigmoid,
         );
         (state, out, ring)
     }
@@ -1721,6 +1724,7 @@ pub fn gdn_chunk(
     n_v_heads: usize,
     eps: f32,
     qscale: f32,
+    gate_sigmoid: u32,
 ) -> (Tensor<1>, Tensor<1>, Tensor<1>) {
     let (state, out, ring) = Dispatch::gdn_chunk(
         qkv.into_dispatch(),
@@ -1741,6 +1745,7 @@ pub fn gdn_chunk(
         n_v_heads,
         eps,
         qscale,
+        gate_sigmoid,
     );
     (float(state), float(out), float(ring))
 }
