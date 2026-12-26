@@ -11,10 +11,82 @@
 //! and the same arithmetic, in plain f32. It is what the device path is checked
 //! against, and it is where the expert hit rate is measured.
 
+use std::collections::{HashMap, VecDeque};
+
 use crate::experts::ExpertBank;
 use hoshino_gguf::loader::GgufFile;
 use hoshino_kernels::backend;
 use hoshino_num::{dequant_row, row_bytes};
+
+/// Which projection of an expert the packed upload is. Gate, up, down.
+pub type ExpertKey = (usize, usize, usize);
+
+/// Uploaded expert slices, least-recently used.
+///
+/// A decode step asks for the same eight experts again. The first request
+/// uploads the packed bytes; a later one reuses the device tensor. `cap` is
+/// how many slices stay. Past that the oldest leaves.
+pub struct KeyCache<T> {
+    cap: usize,
+    order: VecDeque<ExpertKey>,
+    map: HashMap<ExpertKey, T>,
+    lookups: u64,
+    hits: u64,
+}
+
+impl<T: Clone> KeyCache<T> {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            order: VecDeque::new(),
+            map: HashMap::new(),
+            lookups: 0,
+            hits: 0,
+        }
+    }
+
+    pub fn lookups(&self) -> u64 {
+        self.lookups
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    /// The resident tensor, or `None` when this key has to be uploaded.
+    pub fn get(&mut self, key: ExpertKey) -> Option<T> {
+        self.lookups += 1;
+        if !self.map.contains_key(&key) {
+            return None;
+        }
+        self.hits += 1;
+        self.order.retain(|k| *k != key);
+        self.order.push_back(key);
+        self.map.get(&key).cloned()
+    }
+
+    pub fn insert(&mut self, key: ExpertKey, value: T) {
+        if self.cap == 0 {
+            return;
+        }
+        if self.map.contains_key(&key) {
+            self.map.insert(key, value);
+            return;
+        }
+        while self.map.len() >= self.cap {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&old);
+        }
+        self.order.push_back(key);
+        self.map.insert(key, value);
+    }
+}
 
 /// Experts a token routes to (`qwen4exp.expert_used_count`).
 pub const N_USED: usize = 8;
@@ -241,6 +313,8 @@ pub fn moe_ffn_device(
     w: &MoeWeights,
     banks: &MoeBanks,
     n_used: usize,
+    layer: usize,
+    cache: &mut KeyCache<backend::Tensor<1>>,
 ) -> Result<Vec<f32>, String> {
     if x.len() != w.n_embd {
         return Err(format!(
@@ -260,39 +334,62 @@ pub fn moe_ffn_device(
     for (&expert, &weight) in r.experts.iter().zip(r.weights.iter()) {
         let (gate_group, gate_slice) = banks.gate.locate(expert)?;
         let gate_bytes = gate_group.bytes(expert).expect("locate found it");
-        let gate = packed_matvec(
+        let gate_w = cached_packed(
+            cache,
             &device,
+            layer,
+            0,
+            expert,
             &gate_bytes,
             gate_slice.kind,
+            gate_slice.rows,
+            gate_slice.cols,
+        )?;
+        let gate = launch_packed(
+            gate_slice.kind,
+            gate_w,
             &qx,
             &qs,
             gate_slice.rows,
             gate_slice.cols,
-        )?;
+        );
         let (up_group, up_slice) = banks.up.locate(expert)?;
         let up_bytes = up_group.bytes(expert).expect("locate found it");
-        let up = packed_matvec(
+        let up_w = cached_packed(
+            cache,
             &device,
+            layer,
+            1,
+            expert,
             &up_bytes,
             up_slice.kind,
-            &qx,
-            &qs,
             up_slice.rows,
             up_slice.cols,
         )?;
+        let up = launch_packed(up_slice.kind, up_w, &qx, &qs, up_slice.rows, up_slice.cols);
         let act = backend::swiglu(gate, up);
         let (qa, qas) = q8(&device, &act, w.n_ff)?;
         let (down_group, down_slice) = banks.down.locate(expert)?;
         let down_bytes = down_group.bytes(expert).expect("locate found it");
-        let down = packed_matvec(
+        let down_w = cached_packed(
+            cache,
             &device,
+            layer,
+            2,
+            expert,
             &down_bytes,
             down_slice.kind,
+            down_slice.rows,
+            down_slice.cols,
+        )?;
+        let down = launch_packed(
+            down_slice.kind,
+            down_w,
             &qa,
             &qas,
             down_slice.rows,
             down_slice.cols,
-        )?;
+        );
         let down = backend::read_f32(&down, w.n_embd)?;
         for i in 0..w.n_embd {
             out[i] += weight * down[i];
@@ -368,6 +465,37 @@ fn packed_matvec(
     rows: usize,
     cols: usize,
 ) -> Result<backend::Tensor<1>, String> {
+    let w = upload_packed(device, bytes, kind, rows, cols)?;
+    Ok(launch_packed(kind, w, y, ys, rows, cols))
+}
+
+fn cached_packed(
+    cache: &mut KeyCache<backend::Tensor<1>>,
+    device: &burn::tensor::Device,
+    layer: usize,
+    proj: usize,
+    expert: usize,
+    bytes: &[u8],
+    kind: u32,
+    rows: usize,
+    cols: usize,
+) -> Result<backend::Tensor<1>, String> {
+    let key = (layer, proj, expert);
+    if let Some(w) = cache.get(key) {
+        return Ok(w);
+    }
+    let w = upload_packed(device, bytes, kind, rows, cols)?;
+    cache.insert(key, w.clone());
+    Ok(w)
+}
+
+fn upload_packed(
+    device: &burn::tensor::Device,
+    bytes: &[u8],
+    kind: u32,
+    rows: usize,
+    cols: usize,
+) -> Result<backend::Tensor<1>, String> {
     let rb = row_bytes(kind, cols)
         .ok_or_else(|| format!("kind {kind} cannot pack a {cols}-wide row"))?;
     if bytes.len() < rb * rows {
@@ -383,15 +511,27 @@ fn packed_matvec(
     }
     let mut padded = bytes[..rb * rows].to_vec();
     padded.extend_from_slice(&[0, 0, 0, 0]);
-    Ok(backend::matvec(
+    Ok(backend::upload_bytes(device, &padded))
+}
+
+fn launch_packed(
+    kind: u32,
+    w: backend::Tensor<1>,
+    y: &backend::Tensor<1>,
+    ys: &backend::Tensor<1>,
+    rows: usize,
+    cols: usize,
+) -> backend::Tensor<1> {
+    let device = w.device();
+    backend::matvec(
         kind,
-        backend::upload_bytes(device, &padded),
+        w,
         y.clone(),
         ys.clone(),
-        backend::alloc_f32(device, rows),
+        backend::alloc_f32(&device, rows),
         rows,
         cols,
-    ))
+    )
 }
 
 /// The shared expert, gated by the router's second head: `sigmoid(g·x)` scales
@@ -477,6 +617,23 @@ fn dense(file: &GgufFile, name: &str, out_dim: usize, in_dim: usize) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two slots. The third insert drops the oldest, and a repeat of a
+    /// resident key counts as a hit.
+    #[test]
+    fn a_full_upload_cache_drops_the_oldest_slice() {
+        let mut cache = KeyCache::new(2);
+        assert!(cache.get((0, 0, 1)).is_none());
+        cache.insert((0, 0, 1), 10u32);
+        cache.insert((0, 0, 2), 20u32);
+        assert_eq!(cache.get((0, 0, 1)), Some(10));
+        cache.insert((0, 1, 3), 30u32);
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get((0, 0, 2)).is_none());
+        assert_eq!(cache.get((0, 0, 1)), Some(10));
+        assert_eq!(cache.lookups(), 4);
+        assert_eq!(cache.hits(), 2);
+    }
 
     #[test]
     fn the_route_is_the_eight_largest_renormalized() {

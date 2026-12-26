@@ -58,7 +58,8 @@ that architecture and its experts are what the streaming work is for:
   resumes a qwen4exp prompt on a 256-token boundary; the stored KV is f32.
   Attention keys live in pages of 16 tokens. Past 256 hot pages the oldest
   page moves to a host spill list, and the score reads it through the block
-  table.
+  table. Routed expert slices stay uploaded for one full route per layer;
+  a repeat of the same expert is a hit, and the run reports the counts.
   The engram table
   (`per_layer_token_embd`) stays in
   host RAM and is read by window.

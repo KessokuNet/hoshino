@@ -1309,6 +1309,8 @@ impl Inference {
             decode_ms_per_tok,
             decode_tok_s,
             kv_ops: self.kv_ops,
+            expert_lookups: 0,
+            expert_hits: 0,
             sampler_calls: 0,
             prefix_cached: 0,
             vram_peak_mb,

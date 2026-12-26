@@ -48,6 +48,10 @@ pub struct GenReport {
     pub decode_tok_s: f64,
     pub kv_ops: u64,
     pub sampler_calls: u64,
+    /// Routed-expert slice lookups during the run, and how many found the
+    /// slice already uploaded. Both zero for an arch that does not cache them.
+    pub expert_lookups: u64,
+    pub expert_hits: u64,
     /// Prompt tokens restored from the prefix cache before prefill ran.
     /// Zero when the cache is off or the prompt is shorter than one grid step.
     pub prefix_cached: usize,

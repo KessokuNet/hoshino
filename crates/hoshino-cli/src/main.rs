@@ -337,6 +337,8 @@ fn run_once(args: RunArgs) {
                     "prefix_cached": report.prefix_cached,
                     "decode_ms_per_tok": report.decode_ms_per_tok,
                     "decode_tok_s": report.decode_tok_s,
+                    "expert_lookups": report.expert_lookups,
+                    "expert_hits": report.expert_hits,
                     "vram_peak_mb": report.vram_peak_mb,
                 })
             );

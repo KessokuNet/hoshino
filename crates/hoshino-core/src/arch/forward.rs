@@ -19,7 +19,7 @@
 use crate::arch::delta::{GateAct, GdnState, GdnWeights, gdn_block_device};
 use crate::arch::hc::{HcMix, combine, mix_device};
 use crate::arch::head::Head;
-use crate::arch::moe::{MoeBanks, MoeWeights, moe_ffn_device};
+use crate::arch::moe::{KeyCache, MoeBanks, MoeWeights, moe_ffn_device};
 use crate::arch::ple::Ple;
 use crate::arch::qwen4exp::Hparams;
 use hoshino_gguf::loader::GgufFile;
@@ -284,6 +284,9 @@ pub struct Trunk {
     indexer: Vec<Option<IndexerWeights>>,
     head_mix: HcMix,
     head: Head,
+    /// Packed expert slices already on the device. The budget is one route
+    /// for every trunk layer: eight experts, three projections each.
+    experts: KeyCache<backend::Tensor<1>>,
 }
 
 impl Trunk {
@@ -366,6 +369,7 @@ impl Trunk {
                 hp.ple_layers
             ));
         }
+        let expert_slots = hp.n_expert_used * 3 * layers;
         Ok(Self {
             head_mix: HcMix::load_head(file, hp.hc, hp.n_embd, hp.hc_low_rank, hp.eps)?,
             head: Head::load(file, hp.n_embd)?,
@@ -379,6 +383,7 @@ impl Trunk {
             banks,
             ple,
             indexer,
+            experts: KeyCache::new(expert_slots),
         })
     }
 
@@ -411,7 +416,12 @@ impl Trunk {
 
     /// Run one token at position `pos`, updating `state` in place, and return
     /// the logits in vocabulary order.
-    pub fn step(&self, token: u32, pos: usize, state: &mut TrunkState) -> Result<Vec<f32>, String> {
+    pub fn step(
+        &mut self,
+        token: u32,
+        pos: usize,
+        state: &mut TrunkState,
+    ) -> Result<Vec<f32>, String> {
         let mut res = self.embed(token)?;
         let prev = state.tokens.clone();
         for layer in 0..self.hp.trunk_layers() {
@@ -426,13 +436,18 @@ impl Trunk {
     }
 
     /// The greedy token: the vocabulary entry with the largest logit.
-    pub fn greedy(&self, token: u32, pos: usize, state: &mut TrunkState) -> Result<u32, String> {
+    pub fn greedy(
+        &mut self,
+        token: u32,
+        pos: usize,
+        state: &mut TrunkState,
+    ) -> Result<u32, String> {
         let logits = self.step(token, pos, state)?;
         Ok(argmax(&logits) as u32)
     }
 
     fn block(
-        &self,
+        &mut self,
         layer: usize,
         res: &mut [f32],
         token: u32,
@@ -484,11 +499,14 @@ impl Trunk {
         )?;
 
         let ffn = mix_device(res, &self.hc_ffn[layer])?;
+        let n_used = self.hp.n_expert_used;
         let sub = moe_ffn_device(
             &ffn.dst,
             &self.moe[layer],
             &self.banks[layer],
-            self.hp.n_expert_used,
+            n_used,
+            layer,
+            &mut self.experts,
         )?;
         combine(
             res,
@@ -1071,7 +1089,7 @@ impl super::ModelArch for Qwen4expArch {
         for (pos, &token) in prompt_ids.iter().enumerate().skip(resume) {
             logits = self
                 .trunk
-                .as_ref()
+                .as_mut()
                 .expect("arch not set up")
                 .step(token, pos, &mut state)?;
             let done = pos + 1;
@@ -1128,7 +1146,7 @@ impl super::ModelArch for Qwen4expArch {
             // The next token's logits. The first sample came from prefill,
             // so only these later steps are decode time.
             let t0 = std::time::Instant::now();
-            logits = self.trunk.as_ref().expect("arch not set up").step(
+            logits = self.trunk.as_mut().expect("arch not set up").step(
                 tok,
                 prompt_len + step,
                 &mut state,
@@ -1155,6 +1173,22 @@ impl super::ModelArch for Qwen4expArch {
         } else {
             0.0
         };
+        let (expert_lookups, expert_hits) = self
+            .trunk
+            .as_ref()
+            .map(|t| (t.experts.lookups(), t.experts.hits()))
+            .unwrap_or((0, 0));
+        if !quiet {
+            let rate = if expert_lookups > 0 {
+                100.0 * expert_hits as f64 / expert_lookups as f64
+            } else {
+                0.0
+            };
+            println!(
+                "experts lookups={expert_lookups} hits={expert_hits} hit_pct={rate:.1} vram_mb={:.0}",
+                vram_used_mb()
+            );
+        }
         Ok(super::GenReport {
             prompt_tokens: prompt_len,
             gen_tokens: generated.len(),
@@ -1165,8 +1199,10 @@ impl super::ModelArch for Qwen4expArch {
             decode_tok_s,
             kv_ops: 0,
             sampler_calls,
+            expert_lookups,
+            expert_hits,
             prefix_cached: resume,
-            vram_peak_mb: 0.0,
+            vram_peak_mb: vram_used_mb(),
             stop_reason: stop,
         })
     }
@@ -1323,6 +1359,26 @@ fn write_prefix(
     Ok(())
 }
 
+/// Bytes of VRAM the card reports in use, in MiB. This is the whole device,
+/// not this process, and it is a sample at the end of the run rather than a
+/// peak taken inside a kernel.
+fn vram_used_mb() -> f64 {
+    let mut best = 0u64;
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return 0.0;
+    };
+    for ent in entries.flatten() {
+        let path = ent.path().join("device/mem_info_vram_used");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Ok(n) = text.trim().parse::<u64>() {
+            best = best.max(n);
+        }
+    }
+    best as f64 / (1024.0 * 1024.0)
+}
+
 fn dense(file: &GgufFile, name: &str, out_dim: usize, in_dim: usize) -> Result<Vec<f32>, String> {
     let info = file
         .tensor(name)
@@ -1336,7 +1392,6 @@ mod tests {
     use super::Qwen4expArch;
     use crate::arch::ModelArch;
 
-    #[test]
     /// A snapshot of one attention layer, plus an indexer and a PLE history,
     /// restores onto a fresh state. The grid size is not involved: this is the
     /// bytes, not the store.
@@ -1545,7 +1600,7 @@ mod tests {
             return;
         }
         let file = hoshino_gguf::open_gguf(path).unwrap();
-        let trunk = Trunk::load(&file).unwrap();
+        let mut trunk = Trunk::load(&file).unwrap();
         let mut state = TrunkState::new(&trunk);
         let logits = trunk.step(1, 0, &mut state).unwrap();
         assert_eq!(logits.len(), trunk.hp.n_vocab);

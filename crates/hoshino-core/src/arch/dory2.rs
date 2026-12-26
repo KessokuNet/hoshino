@@ -968,6 +968,8 @@ impl Inference {
                 0.0
             },
             kv_ops: self.kv_ops,
+            expert_lookups: 0,
+            expert_hits: 0,
             sampler_calls: self.sampler_calls,
             prefix_cached: 0,
             vram_peak_mb,
