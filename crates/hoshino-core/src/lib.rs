@@ -1,5 +1,6 @@
 pub mod arch;
 pub mod buffer;
+pub mod expert;
 pub mod prefix;
 pub mod sample;
 
@@ -8,4 +9,5 @@ pub use arch::{
     StopReason, planned,
 };
 pub use buffer::{AllocationLedger, BufferPlan, plan_within_budget};
+pub use expert::{ExpertKey, ExpertPool};
 pub use sample::{GenerateOptions, SampleParams, Sampler};
