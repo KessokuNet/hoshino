@@ -243,14 +243,7 @@ fn grouped_rms_norm(
 
 /// `out[r] = row (row_off + r) of w · x`, `w` row-major `[rows, cols]`.
 fn matvec(w: &[f32], x: &[f32], out: &mut [f32], rows: usize, cols: usize, row_off: usize) {
-    for r in 0..rows {
-        let row = &w[(row_off + r) * cols..(row_off + r + 1) * cols];
-        let mut acc = 0.0f32;
-        for i in 0..cols {
-            acc += row[i] * x[i];
-        }
-        out[r] = acc;
-    }
+    hoshino_num::simd::matvec_f32(&w[row_off * cols..], x, out, rows, cols);
 }
 
 fn sigmoid(x: f32) -> f32 {

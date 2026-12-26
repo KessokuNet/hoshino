@@ -581,14 +581,7 @@ fn dense(file: &GgufFile, name: &str) -> Result<Vec<f32>, String> {
 }
 
 fn matvec(w: &[f32], x: &[f32], out: &mut [f32], rows: usize, cols: usize) {
-    for r in 0..rows {
-        let row = &w[r * cols..(r + 1) * cols];
-        let mut acc = 0.0f32;
-        for i in 0..cols {
-            acc += row[i] * x[i];
-        }
-        out[r] = acc;
-    }
+    hoshino_num::simd::matvec_f32(w, x, out, rows, cols);
 }
 
 fn silu(x: f32) -> f32 {

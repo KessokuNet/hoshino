@@ -693,14 +693,7 @@ fn shared_expert(x: &[f32], w: &MoeWeights) -> Vec<f32> {
 
 /// `out[r] = row r of w · x`, with `w` row-major `[out_dim, in_dim]`.
 fn matvec_f32(w: &[f32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim: usize) {
-    for r in 0..out_dim {
-        let row = &w[r * in_dim..(r + 1) * in_dim];
-        let mut acc = 0.0f32;
-        for i in 0..in_dim {
-            acc += row[i] * x[i];
-        }
-        out[r] = acc;
-    }
+    hoshino_num::simd::matvec_f32(w, x, out, out_dim, in_dim);
 }
 
 /// `out[r] = dequant(row r of the packed tensor) · x`.

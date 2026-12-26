@@ -21,6 +21,7 @@ pub mod blocks;
 pub mod cube;
 pub mod floats;
 pub mod format;
+pub mod simd;
 
 pub use blocks::{
     EQ_BASE, PQ2_0_BLOCK_BYTES, PQ2_0M_BLOCK_BYTES, Pq2Block, Pq2Slice, Q2_0_BLOCK_BYTES, Q4_0_BLOCK_BYTES,
