@@ -55,5 +55,6 @@ that architecture and its experts are what the streaming work is for:
   read by window.
 - Missing before it can generate: the hyper-connection mix, the gated DeltaNet
   layer the fork runs on `ssm_*`, the two-part output head gathered by
-  `output_inv_perm`, the `U27_1`/`U81_1` dense codecs (66/68 parse, but have no
-  oracle), and the lightning indexer.
+  `output_inv_perm`, device kernels for the `U27_1`/`U81_1` dense codecs (the
+  host oracles exist; the weights stay on the host until a kernel reads them),
+  and the lightning indexer.
