@@ -166,7 +166,7 @@ impl Dory2Arch {
     }
 
     pub fn setup(&mut self, gguf: &GgufFile, ctx: usize) -> Result<(), String> {
-        self.inf = Some(Inference::load(&gguf.path, gguf, ctx, self.eos_id)?);
+        self.inf = Some(Inference::load(gguf, ctx, self.eos_id)?);
         Ok(())
     }
 }
@@ -258,7 +258,7 @@ struct Inference {
 }
 
 impl Inference {
-    fn load(path: &Path, gguf: &GgufFile, ctx: usize, eos_id: u32) -> Result<Self, String> {
+    fn load(gguf: &GgufFile, ctx: usize, eos_id: u32) -> Result<Self, String> {
         let cfg = read_cfg(gguf)?;
         let layers = schedule(
             cfg.n_input,
@@ -271,20 +271,12 @@ impl Inference {
         let client = cubecl::wgpu::WgpuRuntime::<cubecl::wgpu::AutoCompiler>::client(
             &cubecl::wgpu::WgpuDevice::default(),
         );
-        let file =
-            std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        let map = unsafe { memmap2::Mmap::map(&file) }
-            .map_err(|e| format!("mmap {}: {e}", path.display()))?;
         let has_output = gguf.tensors.iter().any(|t| t.name == "output.weight");
         let mut weights = HashMap::new();
         let mut emb = None;
         for t in &gguf.tensors {
-            let start = (gguf.data_offset + t.offset) as usize;
-            let end = start + t.size as usize;
-            if end > map.len() {
-                return Err(format!("tensor {} extends past the file", t.name));
-            }
-            let bytes = &map[start..end];
+            let bytes = gguf.read_tensor_bytes_at(t)?;
+            let bytes = bytes.as_slice();
             let in_dim = t.shape[0] as usize;
             let out_dim = t.shape.get(1).copied().unwrap_or(1) as usize;
             if t.name == "token_embd.weight" {
@@ -322,7 +314,6 @@ impl Inference {
                 },
             );
         }
-        drop(map);
         let emb = emb.ok_or("missing token_embd.weight")?;
         let output_name = if has_output {
             "output.weight"

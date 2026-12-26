@@ -353,18 +353,9 @@ impl Inference {
             ));
         }
         let device = backend::vulkan_device();
-        let file =
-            std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-        let map = unsafe { memmap2::Mmap::map(&file) }
-            .map_err(|e| format!("mmap {}: {e}", path.display()))?;
 
         let mut weights = HashMap::new();
         for t in &gguf.tensors {
-            let start = (gguf.data_offset + t.offset) as usize;
-            let end = start + t.size as usize;
-            if end > map.len() {
-                return Err(format!("tensor {} extends past file end", t.name));
-            }
             let in_dim = t.shape[0] as usize;
             let out_dim = if t.shape.len() > 1 {
                 t.shape[1] as usize
@@ -373,7 +364,7 @@ impl Inference {
             };
             // One spare word past the tensor end: the Q6_K/Q8_0/Q4_0 block
             // loaders read across word boundaries (`hoshino_num::cube::word_at`).
-            let mut padded = map[start..end].to_vec();
+            let mut padded = gguf.read_tensor_bytes_at(t)?;
             padded.extend_from_slice(&[0u8; 4]);
             let handle = backend::upload_bytes(&device, &padded);
             drop(padded);
@@ -390,7 +381,6 @@ impl Inference {
                 },
             );
         }
-        drop(map);
 
         let ids = backend::upload_bytes(&device, &vec![0u8; ctx * 4]);
         let tok_out = backend::upload_bytes(&device, &[0u8; 4]);

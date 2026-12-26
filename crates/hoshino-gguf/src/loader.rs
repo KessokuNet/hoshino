@@ -13,41 +13,177 @@ pub struct TensorInfo {
     pub name: String,
     pub kind: u32,
     pub shape: Vec<u64>,
+    /// Offset in the model's concatenated data section, so a tensor read never
+    /// has to know which shard holds it.
     pub offset: u64,
     pub size: u64,
 }
 
+/// One file of the model. A split GGUF puts a fraction of the tensors in each
+/// shard, and a tensor's own offset is relative to its shard's data section;
+/// `section_start` is where that section begins once the shards are laid end to
+/// end, which is the space [`TensorInfo::offset`] and [`GgufFile::read_at`]
+/// work in.
+struct Shard {
+    path: PathBuf,
+    data_offset: u64,
+    data_len: u64,
+    section_start: u64,
+}
+
 pub struct GgufFile {
+    /// The shard the caller named, for messages; not necessarily shard 0.
     pub path: PathBuf,
     pub metadata: BTreeMap<String, Value>,
     pub tensors: Vec<TensorInfo>,
-    pub data_offset: u64,
+    shards: Vec<Shard>,
 }
 
 pub fn open_gguf(path: &Path) -> Result<GgufFile, String> {
+    let first = parse(path)?;
+    let count = metadata_u64(&first.metadata, "split.count").unwrap_or(1).max(1);
+    let number = metadata_u64(&first.metadata, "split.no").unwrap_or(0);
+    if count > 1 && first.metadata.get("split.no").is_none() {
+        return Err(format!(
+            "{} declares split.count {count} but not split.no",
+            path.display()
+        ));
+    }
+    let paths = shard_paths(path, count, number)?;
+
+    let mut shards = Vec::with_capacity(count as usize);
+    let mut tensors = Vec::new();
+    let mut section_start = 0u64;
+    // Metadata is duplicated in every shard; the order of the shard files, not
+    // the order they were named in, decides which one leads.
+    let mut model = None;
+    for shard_path in &paths {
+        let container = parse(shard_path)?;
+        let data_len = container.data_len;
+        for t in &container.tensors {
+            tensors.push(TensorInfo {
+                name: t.name.clone(),
+                kind: t.kind,
+                shape: t.shape.clone(),
+                offset: section_start + t.offset,
+                size: t.size,
+            });
+        }
+        shards.push(Shard {
+            path: shard_path.clone(),
+            data_offset: container.data_offset,
+            data_len,
+            section_start,
+        });
+        section_start += data_len;
+        if model.is_none() {
+            model = Some(container);
+        }
+    }
+    let model = model.expect("a GGUF has at least one shard");
+    Ok(GgufFile {
+        path: path.to_path_buf(),
+        metadata: model.metadata,
+        tensors,
+        shards,
+    })
+}
+
+/// The parsed header of one shard.
+struct Container {
+    metadata: BTreeMap<String, Value>,
+    tensors: Vec<TensorInfo>,
+    data_offset: u64,
+    data_len: u64,
+}
+
+fn parse(path: &Path) -> Result<Container, String> {
     let mut container =
         get_gguf_container_array_size(&path.to_string_lossy(), TOKENIZER_ARRAY_BOUND)
             .map_err(|e| format!("failed to open GGUF {}: {e}", path.display()))?;
     let model = container
         .decode()
         .map_err(|e| format!("failed to decode GGUF {}: {e}", path.display()))?;
-    let tensors = model
-        .tensors()
-        .iter()
-        .map(|t| TensorInfo {
-            name: t.name.clone(),
-            kind: t.kind,
-            shape: t.shape.clone(),
-            offset: t.offset,
-            size: t.size,
-        })
-        .collect();
-    Ok(GgufFile {
-        path: path.to_path_buf(),
+    let data_offset = model.data_offset();
+    let file_len = std::fs::metadata(path)
+        .map_err(|e| format!("stat {}: {e}", path.display()))?
+        .len();
+    if file_len < data_offset {
+        return Err(format!(
+            "{} ends inside its header ({file_len} < {data_offset})",
+            path.display()
+        ));
+    }
+    Ok(Container {
         metadata: model.metadata().clone(),
-        tensors,
-        data_offset: model.data_offset(),
+        tensors: model
+            .tensors()
+            .iter()
+            .map(|t| TensorInfo {
+                name: t.name.clone(),
+                kind: t.kind,
+                shape: t.shape.clone(),
+                offset: t.offset,
+                size: t.size,
+            })
+            .collect(),
+        data_offset,
+        data_len: file_len - data_offset,
     })
+}
+
+/// Every shard's path, given one of them. Split files are named
+/// `<stem>-NNNNN-of-MMMMM.gguf`; the stem, the digit width and the directory
+/// all come from the file the caller named, so shard 0 need not be the one
+/// passed in.
+fn shard_paths(path: &Path, count: u64, number: u64) -> Result<Vec<PathBuf>, String> {
+    if count <= 1 {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("{} is not a file name", path.display()))?;
+    let (stem, index, width) = split_name(name).ok_or_else(|| {
+        format!(
+            "{} is one of {count} shards, which GGUF names <stem>-NNNNN-of-MMMMM.gguf",
+            path.display()
+        )
+    })?;
+    if index != number + 1 {
+        return Err(format!(
+            "{} carries split.no {number} (0-based) but is named shard {index}",
+            path.display()
+        ));
+    }
+    let dir = path.parent().unwrap_or(Path::new("."));
+    Ok((0..count)
+        .map(|n| {
+            let digits = format!("{:0width$}", n + 1);
+            dir.join(format!(
+                "{stem}-{digits}-of-{:0width$}.gguf",
+                count
+            ))
+        })
+        .collect())
+}
+
+/// `("prefix", file number, digit width)` for `prefix-00002-of-00003.gguf`.
+/// The file number is the 1-based one in the name, one more than `split.no`.
+fn split_name(name: &str) -> Option<(&str, u64, usize)> {
+    let stem = name.strip_suffix(".gguf")?;
+    let of = stem.rfind("-of-")?;
+    let (head, tail) = stem.split_at(of);
+    let total = &tail[4..];
+    if total.is_empty() || !total.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let dash = head.rfind('-')?;
+    let index = &head[dash + 1..];
+    if index.len() != total.len() || !index.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((&head[..dash], index.parse().ok()?, index.len()))
 }
 
 pub fn metadata_str<'a>(metadata: &'a BTreeMap<String, Value>, key: &str) -> Option<&'a str> {
@@ -152,20 +288,103 @@ impl GgufFile {
         let info = self
             .tensor(name)
             .ok_or_else(|| format!("tensor {name} not found"))?;
-        read_range(&self.path, self.data_offset + info.offset, info.size)
+        self.read_tensor_bytes_at(info)
     }
 
     pub fn read_tensor_bytes_at(&self, info: &TensorInfo) -> Result<Vec<u8>, String> {
-        read_range(&self.path, self.data_offset + info.offset, info.size)
+        let mut out = vec![0u8; info.size as usize];
+        self.read_at(info.offset, &mut out)?;
+        Ok(out)
+    }
+
+    /// Fill `out` from the model's data section at `offset`, across shard
+    /// boundaries. Offsets are the ones in [`TensorInfo`], which already account
+    /// for the shard a tensor lives in.
+    pub fn read_at(&self, offset: u64, out: &mut [u8]) -> Result<(), String> {
+        let mut done = 0usize;
+        let end = offset + out.len() as u64;
+        for shard in &self.shards {
+            let lo = shard.section_start;
+            let hi = lo + shard.data_len;
+            if end <= lo || offset >= hi {
+                continue;
+            }
+            let from = offset.max(lo) - lo;
+            let take = (hi - offset.max(lo)).min((out.len() - done) as u64) as usize;
+            read_range(
+                &shard.path,
+                shard.data_offset + from,
+                &mut out[done..done + take],
+            )?;
+            done += take;
+        }
+        if done != out.len() {
+            return Err(format!(
+                "read of {} bytes at {offset} runs past the model",
+                out.len()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Data-section length of the whole model, all shards together.
+    pub fn data_len(&self) -> u64 {
+        self.shards.iter().map(|s| s.data_len).sum()
     }
 }
 
-fn read_range(path: &Path, offset: u64, size: u64) -> Result<Vec<u8>, String> {
+fn read_range(path: &Path, offset: u64, out: &mut [u8]) -> Result<(), String> {
     let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     file.seek(SeekFrom::Start(offset))
         .map_err(|e| format!("seek {}: {e}", path.display()))?;
-    let mut buf = vec![0u8; size as usize];
-    file.read_exact(&mut buf)
-        .map_err(|e| format!("read {}: {e}", path.display()))?;
-    Ok(buf)
+    file.read_exact(out)
+        .map_err(|e| format!("read {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_names_parse_any_digit_width() {
+        assert_eq!(
+            split_name("T-Qwen4-8.9GB-00002-of-00003.gguf"),
+            Some(("T-Qwen4-8.9GB", 2, 5))
+        );
+        assert_eq!(split_name("m-1-of-2.gguf"), Some(("m", 1, 1)));
+        assert_eq!(split_name("m-0001-of-0002.gguf"), Some(("m", 1, 4)));
+    }
+
+    #[test]
+    fn names_without_a_shard_index_are_not_split_names() {
+        // The stem itself may contain `-of-`; only a trailing numeric pair counts.
+        assert_eq!(split_name("out-of-file.gguf"), None);
+        assert_eq!(split_name("model.gguf"), None);
+        assert_eq!(split_name("m-1-of-x.gguf"), None);
+        // Index and total must be written the same width.
+        assert_eq!(split_name("m-001-of-00002.gguf"), None);
+    }
+
+    #[test]
+    fn shard_paths_are_derived_from_any_named_shard() {
+        // `split.no` counts from zero, the file name from one.
+        let paths = shard_paths(Path::new("/m/m-00002-of-00002.gguf"), 2, 1).expect("split");
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("/m/m-00001-of-00002.gguf"),
+                PathBuf::from("/m/m-00002-of-00002.gguf"),
+            ]
+        );
+        assert_eq!(
+            shard_paths(Path::new("solo.gguf"), 1, 0).expect("single"),
+            vec![PathBuf::from("solo.gguf")]
+        );
+    }
+
+    #[test]
+    fn a_shard_named_with_the_wrong_index_is_refused() {
+        let err = shard_paths(Path::new("/m/m-00001-of-00002.gguf"), 2, 1).unwrap_err();
+        assert!(err.contains("split.no 1"), "{err}");
+    }
 }

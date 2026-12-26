@@ -551,6 +551,15 @@ pub enum GGMLType {
     // 42. Prism PQ2_0 is the group-128 form at 142. Neither is in 0.1.8.
     Q2_0 = 42,
     PQ2_0 = 142,
+    // TernaryNet fork: 27-level and 81-level 128-weight blocks. The parse only
+    // has to name them; hoshino-num decides whether a tensor can be decoded.
+    U27_1 = 66,
+    U81_1 = 68,
+    // TernaryNet fork: the routed-expert formats. P5_1 is five levels in 40
+    // bytes per 128 weights, T3_2 is ternary with a scale grid in 108 bytes per
+    // 512.
+    P5_1 = 64,
+    T3_2 = 67,
 }
 
 impl Display for GGMLType {
@@ -598,6 +607,10 @@ impl Display for GGMLType {
             GGMLType::MXFP4 => write!(f, "MXFP4"),
             GGMLType::Q2_0 => write!(f, "Q2_0"),
             GGMLType::PQ2_0 => write!(f, "PQ2_0"),
+            GGMLType::U27_1 => write!(f, "U27_1"),
+            GGMLType::U81_1 => write!(f, "U81_1"),
+            GGMLType::P5_1 => write!(f, "P5_1"),
+            GGMLType::T3_2 => write!(f, "T3_2"),
             GGMLType::Count => write!(f, "Count"),
         }
     }
@@ -649,6 +662,10 @@ impl TryFrom<u32> for GGMLType {
             40 => GGMLType::Count,
             42 => GGMLType::Q2_0,
             142 => GGMLType::PQ2_0,
+            64 => GGMLType::P5_1,
+            66 => GGMLType::U27_1,
+            67 => GGMLType::T3_2,
+            68 => GGMLType::U81_1,
             _ => return Err(anyhow!("invalid GGML type")),
         })
     }
@@ -708,6 +725,9 @@ impl GGUFModel {
             let block_size = match kind {
                 42 => 64,
                 142 => 128,
+                // Fork formats: 128 weights per block, except T3_2's 512.
+                64 | 66 | 68 => 128,
+                67 => 512,
                 _ if kind < 2 => 1,
                 _ if kind < 10 => 32,
                 _ => 256,
@@ -757,6 +777,10 @@ impl GGUFModel {
                 // One block: f16 scale plus 2-bit codes, not the K-quant formula.
                 GGMLType::Q2_0 => 18,
                 GGMLType::PQ2_0 => 34,
+                GGMLType::P5_1 => 40,
+                GGMLType::U27_1 => 80,
+                GGMLType::T3_2 => 108,
+                GGMLType::U81_1 => 108,
                 GGMLType::Count => unreachable!("GGMLType::Count is not a real data format"),
             };
 

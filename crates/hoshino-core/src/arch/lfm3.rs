@@ -252,10 +252,6 @@ impl Inference {
             );
         }
         let client = Rt::client(&cubecl::wgpu::WgpuDevice::default());
-        let file = std::fs::File::open(&gguf.path)
-            .map_err(|e| format!("open {}: {e}", gguf.path.display()))?;
-        let map = unsafe { memmap2::Mmap::map(&file) }
-            .map_err(|e| format!("mmap {}: {e}", gguf.path.display()))?;
 
         let mut weights = std::collections::HashMap::new();
         let mut f32w = std::collections::HashMap::new();
@@ -265,12 +261,8 @@ impl Inference {
         let mut vocab = 0usize;
 
         for t in &gguf.tensors {
-            let start = (gguf.data_offset + t.offset) as usize;
-            let end = start + t.size as usize;
-            if end > map.len() {
-                return Err(format!("tensor {} extends past file end", t.name));
-            }
-            let bytes = &map[start..end];
+            let bytes = gguf.read_tensor_bytes_at(t)?;
+            let bytes = bytes.as_slice();
             let in_dim = t.shape.first().copied().unwrap_or(0) as usize;
             let out_dim = t.shape.get(1).copied().unwrap_or(1) as usize;
             if in_dim == 0 {
@@ -329,7 +321,6 @@ impl Inference {
                 );
             }
         }
-        drop(map);
 
         if emb_bytes.is_empty() {
             return Err("missing tensor token_embd.weight".into());
