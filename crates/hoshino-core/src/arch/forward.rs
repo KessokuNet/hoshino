@@ -28,11 +28,170 @@ use hoshino_num::dequant_row;
 
 /// The recurrent state of one sequence: one DeltaNet state per recurrent
 /// layer, and the k/v cache of the full-attention layers, token-major.
+/// Tokens in one KV page. A page is the unit the block table addresses.
+const PAGE_TOKENS: usize = 16;
+/// Hot pages kept before the oldest moves to the host spill list. 256 pages
+/// is 4096 tokens; past that the score still reads the spilled pages, but
+/// they are no longer in the hot list a device kernel would keep resident.
+const HOT_PAGES: usize = 256;
+
+/// Where a logical page lives. The slot is an index into that list.
+enum PageLoc {
+    Hot(usize),
+    Spill(usize),
+}
+
+/// One attention layer's keys and values.
+///
+/// The block table maps each logical page to a hot page or a spilled page.
+/// Opening a page past [`HOT_PAGES`] moves the oldest hot page into the spill
+/// list. Both lists are host memory today: the score loop has no device
+/// kernel, so a spilled page is still attended, just not in the hot list.
+struct KvCache {
+    row: usize,
+    page_tokens: usize,
+    hot_budget: usize,
+    hot_k: Vec<Option<Vec<f32>>>,
+    hot_v: Vec<Option<Vec<f32>>>,
+    spill_k: Vec<Vec<f32>>,
+    spill_v: Vec<Vec<f32>>,
+    table: Vec<PageLoc>,
+    live_hot: usize,
+    tokens: usize,
+}
+
+impl KvCache {
+    fn new(row: usize) -> Self {
+        Self::with_budget(row, PAGE_TOKENS, HOT_PAGES)
+    }
+
+    fn with_budget(row: usize, page_tokens: usize, hot_budget: usize) -> Self {
+        Self {
+            row,
+            page_tokens: page_tokens.max(1),
+            hot_budget: hot_budget.max(1),
+            hot_k: Vec::new(),
+            hot_v: Vec::new(),
+            spill_k: Vec::new(),
+            spill_v: Vec::new(),
+            table: Vec::new(),
+            live_hot: 0,
+            tokens: 0,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tokens == 0
+    }
+
+    fn tokens(&self) -> usize {
+        self.tokens
+    }
+
+    fn spilled_pages(&self) -> usize {
+        self.spill_k.len()
+    }
+
+    fn clear(&mut self) {
+        self.hot_k.clear();
+        self.hot_v.clear();
+        self.spill_k.clear();
+        self.spill_v.clear();
+        self.table.clear();
+        self.live_hot = 0;
+        self.tokens = 0;
+    }
+
+    fn push(&mut self, k: &[f32], v: &[f32]) {
+        if self.tokens.is_multiple_of(self.page_tokens) {
+            if self.live_hot == self.hot_budget {
+                self.spill_oldest();
+            }
+            let page = self.page_tokens * self.row;
+            self.hot_k.push(Some(vec![0.0; page]));
+            self.hot_v.push(Some(vec![0.0; page]));
+            self.table.push(PageLoc::Hot(self.hot_k.len() - 1));
+            self.live_hot += 1;
+        }
+        let off = self.tokens % self.page_tokens;
+        let PageLoc::Hot(slot) = *self.table.last().expect("a push opens a page") else {
+            unreachable!("the page being written is hot");
+        };
+        let base = off * self.row;
+        self.hot_k[slot].as_mut().expect("hot page")[base..base + self.row].copy_from_slice(k);
+        self.hot_v[slot].as_mut().expect("hot page")[base..base + self.row].copy_from_slice(v);
+        self.tokens += 1;
+    }
+
+    fn spill_oldest(&mut self) {
+        let logical = self
+            .table
+            .iter()
+            .position(|loc| matches!(loc, PageLoc::Hot(_)))
+            .expect("a full hot list has a page to spill");
+        let PageLoc::Hot(slot) = self.table[logical] else {
+            unreachable!("the position is a hot page");
+        };
+        let k = self.hot_k[slot].take().expect("hot page");
+        let v = self.hot_v[slot].take().expect("hot page");
+        self.spill_k.push(k);
+        self.spill_v.push(v);
+        self.table[logical] = PageLoc::Spill(self.spill_k.len() - 1);
+        self.live_hot -= 1;
+    }
+
+    fn k_at(&self, token: usize, lane: usize) -> f32 {
+        self.at(&self.hot_k, &self.spill_k, token, lane)
+    }
+
+    fn v_at(&self, token: usize, lane: usize) -> f32 {
+        self.at(&self.hot_v, &self.spill_v, token, lane)
+    }
+
+    fn at(&self, hot: &[Option<Vec<f32>>], spill: &[Vec<f32>], token: usize, lane: usize) -> f32 {
+        let block = token / self.page_tokens;
+        let off = token % self.page_tokens;
+        let base = off * self.row + lane;
+        match self.table[block] {
+            PageLoc::Hot(slot) => hot[slot].as_ref().expect("hot page")[base],
+            PageLoc::Spill(slot) => spill[slot][base],
+        }
+    }
+
+    /// Token-major rows, spilled pages included. The prefix snapshot stores
+    /// this, not the block table.
+    fn flat(&self) -> (Vec<f32>, Vec<f32>) {
+        let mut k = Vec::with_capacity(self.tokens * self.row);
+        let mut v = Vec::with_capacity(self.tokens * self.row);
+        for t in 0..self.tokens {
+            for lane in 0..self.row {
+                k.push(self.k_at(t, lane));
+                v.push(self.v_at(t, lane));
+            }
+        }
+        (k, v)
+    }
+
+    fn load_flat(&mut self, k: &[f32], v: &[f32]) {
+        let page = self.page_tokens;
+        let budget = self.hot_budget;
+        let row = self.row;
+        self.clear();
+        let tokens = k.len() / row;
+        for t in 0..tokens {
+            let start = t * row;
+            self.push(&k[start..start + row], &v[start..start + row]);
+        }
+        debug_assert_eq!(self.page_tokens, page);
+        debug_assert_eq!(self.hot_budget, budget);
+    }
+}
+
 pub struct TrunkState {
     gdn: Vec<Option<GdnState>>,
-    /// `[tokens, n_kv * head_dim]`, one entry per trunk layer.
-    k: Vec<Vec<f32>>,
-    v: Vec<Vec<f32>>,
+    /// Paged keys and values, one cache per trunk layer. Recurrent layers
+    /// stay empty.
+    kv: Vec<KvCache>,
     /// Tokens already stepped, oldest first. The PLE hash reads the tail.
     tokens: Vec<u32>,
     /// Conv history of each trunk layer's PLE, oldest step first. Empty where
@@ -57,8 +216,9 @@ impl TrunkState {
                 .iter()
                 .map(|w| w.as_ref().map(GdnState::new))
                 .collect(),
-            k: vec![Vec::new(); model.hp.trunk_layers()],
-            v: vec![Vec::new(); model.hp.trunk_layers()],
+            kv: (0..model.hp.trunk_layers())
+                .map(|_| KvCache::new(model.hp.kv_rows()))
+                .collect(),
             tokens: Vec::new(),
             idx_k: vec![Vec::new(); model.hp.trunk_layers()],
             idx_pos: vec![Vec::new(); model.hp.trunk_layers()],
@@ -78,12 +238,10 @@ impl TrunkState {
     /// Drop the cached keys and values. The DeltaNet state is left alone: it
     /// carries the sequence, and clearing it is a new sequence.
     pub fn clear_cache(&mut self) {
-        for cache in self
-            .k
-            .iter_mut()
-            .chain(self.v.iter_mut())
-            .chain(self.idx_k.iter_mut())
-        {
+        for cache in &mut self.kv {
+            cache.clear();
+        }
+        for cache in &mut self.idx_k {
             cache.clear();
         }
         for pos in &mut self.idx_pos {
@@ -311,8 +469,7 @@ impl Trunk {
             attention_device(
                 &attn.dst,
                 w,
-                &mut state.k[layer],
-                &mut state.v[layer],
+                &mut state.kv[layer],
                 &self.hp,
                 pos,
                 keep.as_deref(),
@@ -506,8 +663,7 @@ impl IndexerWeights {
 fn attention(
     x: &[f32],
     w: &AttnWeights,
-    k_cache: &mut Vec<f32>,
-    v_cache: &mut Vec<f32>,
+    cache: &mut KvCache,
     hp: &Hparams,
     pos: usize,
     keep: Option<&[usize]>,
@@ -530,7 +686,7 @@ fn attention(
 
     rms_norm_heads(&mut q, hp.n_head, hp.head_dim, &w.q_norm, hp.eps);
     rms_norm_heads(&mut k, hp.n_kv, hp.head_dim, &w.k_norm, hp.eps);
-    let ctx = cached_context(q, k, &v, &gate, k_cache, v_cache, hp, pos, keep)?;
+    let ctx = cached_context(q, k, &v, &gate, cache, hp, pos, keep)?;
     let mut out = vec![0.0f32; hp.n_embd];
     matvec(&w.out, &ctx, &mut out, hp.n_embd, q_rows);
     Ok(out)
@@ -545,8 +701,7 @@ fn attention(
 fn attention_device(
     x: &[f32],
     w: &AttnWeights,
-    k_cache: &mut Vec<f32>,
-    v_cache: &mut Vec<f32>,
+    cache: &mut KvCache,
     hp: &Hparams,
     pos: usize,
     keep: Option<&[usize]>,
@@ -582,7 +737,7 @@ fn attention_device(
     );
     let q = backend::read_f32(&qn, q_rows)?;
     let k = backend::read_f32(&kn, hp.kv_rows())?;
-    let ctx = cached_context(q, k, &v, &gate, k_cache, v_cache, hp, pos, keep)?;
+    let ctx = cached_context(q, k, &v, &gate, cache, hp, pos, keep)?;
     let ctx_t = backend::upload_f32(&device, &ctx);
     let out = f32_matvec(&device, &ys, &w.out, &ctx_t, hp.n_embd, q_rows);
     backend::read_f32(&out, hp.n_embd)
@@ -609,8 +764,7 @@ fn cached_context(
     mut k: Vec<f32>,
     v: &[f32],
     gate: &[f32],
-    k_cache: &mut Vec<f32>,
-    v_cache: &mut Vec<f32>,
+    cache: &mut KvCache,
     hp: &Hparams,
     pos: usize,
     keep: Option<&[usize]>,
@@ -628,9 +782,8 @@ fn cached_context(
     );
     rope_tail(&mut k, hp.n_kv, hp.head_dim, hp.rope_dim, pos, hp.rope_base);
 
-    k_cache.extend_from_slice(&k);
-    v_cache.extend_from_slice(v);
-    let tokens = k_cache.len() / hp.kv_rows();
+    cache.push(&k, v);
+    let tokens = cache.tokens();
 
     let scale = 1.0 / (hp.head_dim as f32).sqrt();
     let group = hp.n_head / hp.n_kv;
@@ -658,7 +811,7 @@ fn cached_context(
             }
             let mut dot = 0.0f32;
             for d in 0..hp.head_dim {
-                dot += q[h * hp.head_dim + d] * k_cache[t * hp.kv_rows() + kv * hp.head_dim + d];
+                dot += q[h * hp.head_dim + d] * cache.k_at(t, kv * hp.head_dim + d);
             }
             scores[t] = dot * scale;
         }
@@ -666,7 +819,7 @@ fn cached_context(
         for d in 0..hp.head_dim {
             let mut acc = 0.0f32;
             for t in 0..tokens {
-                acc += scores[t] * v_cache[t * hp.kv_rows() + kv * hp.head_dim + d];
+                acc += scores[t] * cache.v_at(t, kv * hp.head_dim + d);
             }
             ctx[h * hp.head_dim + d] = acc;
         }
@@ -1067,12 +1220,13 @@ fn capture_prefix(
 ) -> Result<crate::prefix::Capture, String> {
     let mut kv_k = Vec::new();
     let mut kv_v = Vec::new();
-    for (layer, k) in state.k.iter().enumerate() {
-        if k.is_empty() {
+    for (layer, kv) in state.kv.iter().enumerate() {
+        if kv.is_empty() {
             continue;
         }
-        kv_k.push((layer, k.clone()));
-        kv_v.push((layer, state.v[layer].clone()));
+        let (k, v) = kv.flat();
+        kv_k.push((layer, k));
+        kv_v.push((layer, v));
     }
     let mut gdn = Vec::new();
     let mut conv = Vec::new();
@@ -1126,7 +1280,7 @@ fn write_prefix(
     if n > ids.len() {
         return Err(format!("prefix is {n} tokens, the prompt is {}", ids.len()));
     }
-    let layers = state.k.len();
+    let layers = state.kv.len();
     for layer in 0..layers {
         if hp.recurrent[layer] {
             let s = snap.gdn(layer)?;
@@ -1146,8 +1300,7 @@ fn write_prefix(
             if k.len() != n * row || v.len() != n * row {
                 return Err(format!("kv layer {layer} length"));
             }
-            state.k[layer] = k;
-            state.v[layer] = v;
+            state.kv[layer].load_flat(&k, &v);
         }
         if hp.compress_ratios.get(layer).copied().unwrap_or(0) > 0 {
             let k = snap.idx_k(layer)?;
@@ -1192,10 +1345,11 @@ mod tests {
         let (mut hp, _, _) = attn_case();
         hp.compress_ratios = vec![2];
         hp.indexer_dim = 4;
+        let mut kv = KvCache::new(4);
+        kv.load_flat(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], &[0.1; 8]);
         let state = TrunkState {
             gdn: vec![None],
-            k: vec![vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]],
-            v: vec![vec![0.1; 8]],
+            kv: vec![kv],
             tokens: vec![9, 10],
             ple: vec![vec![0.2, 0.3]],
             idx_k: vec![vec![0.5; 8]],
@@ -1206,16 +1360,14 @@ mod tests {
         let back = crate::prefix::decode(&crate::prefix::encode(&snap)).unwrap();
         let mut fresh = TrunkState {
             gdn: vec![None],
-            k: vec![Vec::new()],
-            v: vec![Vec::new()],
+            kv: vec![KvCache::new(4)],
             tokens: Vec::new(),
             ple: vec![vec![0.0; 2]],
             idx_k: vec![Vec::new()],
             idx_pos: vec![Vec::new()],
         };
         write_prefix(&mut fresh, &hp, &back, &[9, 10]).unwrap();
-        assert_eq!(fresh.k, state.k);
-        assert_eq!(fresh.v, state.v);
+        assert_eq!(fresh.kv[0].flat(), state.kv[0].flat());
         assert_eq!(fresh.idx_k, state.idx_k);
         assert_eq!(fresh.idx_pos, state.idx_pos);
         assert_eq!(fresh.ple, state.ple);
@@ -1223,6 +1375,28 @@ mod tests {
         assert_eq!(back.token().unwrap(), 11);
     }
 
+    /// Five tokens, two per page, two hot pages. The third page spills the
+    /// first, and a read of token 0 still returns what was written there.
+    #[test]
+    fn a_full_hot_list_spills_the_oldest_page_and_still_reads_it() {
+        let mut cache = KvCache::with_budget(2, 2, 2);
+        for t in 0..5 {
+            let t = t as f32;
+            cache.push(&[t, t + 0.5], &[10.0 + t, 0.0]);
+        }
+        assert_eq!(cache.spilled_pages(), 1);
+        assert_eq!(cache.tokens(), 5);
+        assert_eq!(cache.k_at(0, 0), 0.0);
+        assert_eq!(cache.k_at(0, 1), 0.5);
+        assert_eq!(cache.v_at(4, 0), 14.0);
+        let (k, v) = cache.flat();
+        let mut again = KvCache::with_budget(2, 2, 2);
+        again.load_flat(&k, &v);
+        assert_eq!(again.flat(), (k, v));
+        assert_eq!(again.spilled_pages(), 1);
+    }
+
+    #[test]
     fn an_empty_prompt_is_refused() {
         let mut arch = Qwen4expArch::new(1);
         let err = arch.generate(&[], 1, true).unwrap_err();
@@ -1248,14 +1422,12 @@ mod tests {
     fn device_attention_matches_the_host() {
         let (hp, w, x) = attn_case();
         for keep in [None, Some(vec![1usize])] {
-            let mut host_k = Vec::new();
-            let mut host_v = Vec::new();
-            let mut dev_k = Vec::new();
-            let mut dev_v = Vec::new();
+            let mut host = KvCache::new(hp.kv_rows());
+            let mut dev = KvCache::new(hp.kv_rows());
             for pos in 0..2 {
                 let mask = keep.as_deref().filter(|_| pos == 1);
-                let h = attention(&x, &w, &mut host_k, &mut host_v, &hp, pos, mask).unwrap();
-                let d = attention_device(&x, &w, &mut dev_k, &mut dev_v, &hp, pos, mask).unwrap();
+                let h = attention(&x, &w, &mut host, &hp, pos, mask).unwrap();
+                let d = attention_device(&x, &w, &mut dev, &hp, pos, mask).unwrap();
                 for (a, b) in h.iter().zip(&d) {
                     assert!(
                         (a - b).abs() < 1e-4,
@@ -1263,6 +1435,8 @@ mod tests {
                     );
                 }
             }
+            let (host_k, _) = host.flat();
+            let (dev_k, _) = dev.flat();
             for (a, b) in host_k.iter().zip(&dev_k) {
                 assert!((a - b).abs() < 1e-4, "k cache {a} vs {b}");
             }

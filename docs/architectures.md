@@ -56,6 +56,9 @@ that architecture and its experts are what the streaming work is for:
   reads the first of them. The router file pages are pinned with `mlock2`;
   an expert is pinned one at a time, not the bank. `HOSHINO_PREFIX_CACHE`
   resumes a qwen4exp prompt on a 256-token boundary; the stored KV is f32.
+  Attention keys live in pages of 16 tokens. Past 256 hot pages the oldest
+  page moves to a host spill list, and the score reads it through the block
+  table.
   The engram table
   (`per_layer_token_embd`) stays in
   host RAM and is read by window.
