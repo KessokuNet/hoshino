@@ -139,7 +139,10 @@ impl ExpertGroup {
 /// Both halves of one projection: the bulk tensor and the frequent-expert one.
 pub struct ExpertBank {
     pub lo: ExpertGroup,
-    pub hi: ExpertGroup,
+    /// The frequent-expert codec. T-Qwen4 ships it on 29 of the 40 trunk
+    /// blocks and keeps all 256 experts in `lo` on the rest, so an absent half
+    /// is ordinary: it holds no expert rather than an empty group.
+    pub hi: Option<ExpertGroup>,
 }
 
 impl ExpertBank {
@@ -165,12 +168,16 @@ impl ExpertBank {
                 &format!("{map}_lo.weight"),
                 n_expert,
             )?,
-            hi: ExpertGroup::open(
-                file,
-                &format!("{stem}_hi.weight"),
-                &format!("{map}_hi.weight"),
-                n_expert,
-            )?,
+            hi: if file.tensor(&format!("{stem}_hi.weight")).is_some() {
+                Some(ExpertGroup::open(
+                    file,
+                    &format!("{stem}_hi.weight"),
+                    &format!("{map}_hi.weight"),
+                    n_expert,
+                )?)
+            } else {
+                None
+            },
         })
     }
 
@@ -179,8 +186,10 @@ impl ExpertBank {
         if let Some(s) = self.lo.slice(expert) {
             return Ok((&self.lo, s));
         }
-        if let Some(s) = self.hi.slice(expert) {
-            return Ok((&self.hi, s));
+        if let Some(hi) = &self.hi
+            && let Some(s) = hi.slice(expert)
+        {
+            return Ok((hi, s));
         }
         Err(format!("expert {expert} is in neither half of the group"))
     }
@@ -197,7 +206,10 @@ impl ExpertBank {
     /// the faults overlap instead of landing inside the first matvec.
     pub fn prefetch(&self, experts: &[usize]) -> Result<(), String> {
         self.lo.prefetch(experts)?;
-        self.hi.prefetch(experts)
+        match &self.hi {
+            Some(hi) => hi.prefetch(experts),
+            None => Ok(()),
+        }
     }
 }
 
