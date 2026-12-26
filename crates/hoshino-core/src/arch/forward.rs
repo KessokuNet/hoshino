@@ -19,7 +19,7 @@
 use crate::arch::delta::{GateAct, GdnState, GdnWeights, gdn_block_device};
 use crate::arch::hc::{HcMix, combine, mix_device};
 use crate::arch::head::Head;
-use crate::arch::moe::{KeyCache, MoeBanks, MoeWeights, moe_ffn_device};
+use crate::arch::moe::{DecodedCache, KeyCache, MoeBanks, MoeWeights, moe_ffn_device};
 use crate::arch::ple::Ple;
 use crate::arch::qwen4exp::Hparams;
 use hoshino_gguf::loader::GgufFile;
@@ -287,6 +287,8 @@ pub struct Trunk {
     /// Packed expert slices already on the device. The budget is one route
     /// for every trunk layer: eight experts, three projections each.
     experts: KeyCache<backend::Tensor<1>>,
+    /// Trellis experts decoded to f32 on the host, kept across steps.
+    decoded: DecodedCache,
 }
 
 impl Trunk {
@@ -370,6 +372,10 @@ impl Trunk {
             ));
         }
         let expert_slots = hp.n_expert_used * 3 * layers;
+        let decoded_mb: usize = std::env::var("HOSHINO_DECODED_MB")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1024);
         Ok(Self {
             head_mix: HcMix::load_head(file, hp.hc, hp.n_embd, hp.hc_low_rank, hp.eps)?,
             head: Head::load(file, hp.n_embd)?,
@@ -384,6 +390,7 @@ impl Trunk {
             ple,
             indexer,
             experts: KeyCache::new(expert_slots),
+            decoded: DecodedCache::new(decoded_mb * 1024 * 1024),
         })
     }
 
@@ -507,6 +514,7 @@ impl Trunk {
             n_used,
             layer,
             &mut self.experts,
+            &mut self.decoded,
         )?;
         combine(
             res,

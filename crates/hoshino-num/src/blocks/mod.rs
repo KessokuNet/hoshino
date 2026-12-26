@@ -168,12 +168,33 @@ fn dequant_eq_row(
     block_bytes: usize,
 ) {
     let n = out.len() / QK_EQ;
-    for (i, c) in bytes[..n * block_bytes]
-        .chunks_exact(block_bytes)
-        .enumerate()
-    {
-        decode(c, &mut out[i * QK_EQ..(i + 1) * QK_EQ]);
+    let threads = std::thread::available_parallelism()
+        .map(|t| t.get())
+        .unwrap_or(1)
+        .min(n / 32)
+        .max(1);
+    if threads <= 1 {
+        for (i, c) in bytes[..n * block_bytes]
+            .chunks_exact(block_bytes)
+            .enumerate()
+        {
+            decode(c, &mut out[i * QK_EQ..(i + 1) * QK_EQ]);
+        }
+        return;
     }
+    let per = n.div_ceil(threads);
+    std::thread::scope(|s| {
+        for (ti, chunk) in out[..n * QK_EQ].chunks_mut(per * QK_EQ).enumerate() {
+            let start = ti * per;
+            let end = start + chunk.len() / QK_EQ;
+            let src = &bytes[start * block_bytes..end * block_bytes];
+            s.spawn(move || {
+                for (i, c) in src.chunks_exact(block_bytes).enumerate() {
+                    decode(c, &mut chunk[i * QK_EQ..(i + 1) * QK_EQ]);
+                }
+            });
+        }
+    });
 }
 
 /// Dequantize one packed row (`in_dim` elements of GGML `kind`) to f32.

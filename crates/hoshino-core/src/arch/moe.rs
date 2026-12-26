@@ -88,6 +88,86 @@ impl<T: Clone> KeyCache<T> {
     }
 }
 
+/// Decoded trellis experts kept in host RAM, bounded by bytes.
+///
+/// The EQ codecs have no device word, so a routed expert is decoded to f32
+/// before its matvec. A decoded expert is about 29x its packed size (EQ1 stores
+/// 256 weights in 35 bytes and f32 is 4 bytes each), so the budget is in bytes
+/// rather than slices: one route is 24 slices per layer, 96 MB of f32. The
+/// least recently used slice leaves when the budget is full.
+pub struct DecodedCache {
+    budget_bytes: usize,
+    used_bytes: usize,
+    order: VecDeque<ExpertKey>,
+    map: HashMap<ExpertKey, Vec<f32>>,
+    lookups: u64,
+    hits: u64,
+}
+
+impl DecodedCache {
+    pub fn new(budget_bytes: usize) -> Self {
+        Self {
+            budget_bytes,
+            used_bytes: 0,
+            order: VecDeque::new(),
+            map: HashMap::new(),
+            lookups: 0,
+            hits: 0,
+        }
+    }
+
+    pub fn budget_bytes(&self) -> usize {
+        self.budget_bytes
+    }
+
+    pub fn used_bytes(&self) -> usize {
+        self.used_bytes
+    }
+
+    pub fn lookups(&self) -> u64 {
+        self.lookups
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    /// The decoded slice for `key`, or `None` when it has to be decoded.
+    pub fn get(&mut self, key: ExpertKey) -> Option<&[f32]> {
+        self.lookups += 1;
+        if !self.map.contains_key(&key) {
+            return None;
+        }
+        self.hits += 1;
+        self.order.retain(|k| *k != key);
+        self.order.push_back(key);
+        self.map.get(&key).map(|v| v.as_slice())
+    }
+
+    /// Keep `data` for `key`, evicting the oldest slices until it fits.
+    pub fn insert(&mut self, key: ExpertKey, data: Vec<f32>) {
+        let bytes = data.len() * std::mem::size_of::<f32>();
+        if self.budget_bytes == 0 || bytes > self.budget_bytes {
+            return;
+        }
+        if let Some(old) = self.map.remove(&key) {
+            self.used_bytes -= old.len() * std::mem::size_of::<f32>();
+            self.order.retain(|k| *k != key);
+        }
+        while self.used_bytes + bytes > self.budget_bytes {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(v) = self.map.remove(&old) {
+                self.used_bytes -= v.len() * std::mem::size_of::<f32>();
+            }
+        }
+        self.used_bytes += bytes;
+        self.order.push_back(key);
+        self.map.insert(key, data);
+    }
+}
+
 /// Experts a token routes to (`qwen4exp.expert_used_count`).
 pub const N_USED: usize = 8;
 
@@ -332,6 +412,7 @@ pub fn moe_ffn_device(
     n_used: usize,
     layer: usize,
     cache: &mut KeyCache<backend::Tensor<1>>,
+    decoded: &mut DecodedCache,
 ) -> Result<Vec<f32>, String> {
     if x.len() != w.n_embd {
         return Err(format!(
@@ -351,7 +432,8 @@ pub fn moe_ffn_device(
     let ys = backend::upload_f32(&device, &[0.0]);
     for (&expert, &weight) in r.experts.iter().zip(r.weights.iter()) {
         let (gate_group, gate_slice) = banks.gate.locate(expert)?;
-        let (gate_kind, gate_w) = cached_weight(cache, &device, layer, 0, expert, gate_group)?;
+        let (gate_kind, gate_w) =
+            cached_weight(cache, decoded, &device, layer, 0, expert, gate_group)?;
         let gate = launch_expert(
             gate_kind,
             gate_w,
@@ -363,7 +445,8 @@ pub fn moe_ffn_device(
             gate_slice.cols,
         );
         let (up_group, up_slice) = banks.up.locate(expert)?;
-        let (up_kind, up_w) = cached_weight(cache, &device, layer, 1, expert, up_group)?;
+        let (up_kind, up_w) =
+            cached_weight(cache, decoded, &device, layer, 1, expert, up_group)?;
         let up = launch_expert(
             up_kind,
             up_w,
@@ -377,7 +460,8 @@ pub fn moe_ffn_device(
         let act = backend::swiglu(gate, up);
         let (qa, qas) = q8(&device, &act, w.n_ff)?;
         let (down_group, down_slice) = banks.down.locate(expert)?;
-        let (down_kind, down_w) = cached_weight(cache, &device, layer, 2, expert, down_group)?;
+        let (down_kind, down_w) =
+            cached_weight(cache, decoded, &device, layer, 2, expert, down_group)?;
         let down = launch_expert(
             down_kind,
             down_w,
@@ -477,6 +561,7 @@ fn is_trellis(kind: u32) -> bool {
 /// packed bytes, not that expansion.
 fn cached_weight(
     cache: &mut KeyCache<backend::Tensor<1>>,
+    decoded: &mut DecodedCache,
     device: &burn::tensor::Device,
     layer: usize,
     proj: usize,
@@ -487,26 +572,24 @@ fn cached_weight(
     let slice = group
         .slice(expert)
         .ok_or_else(|| format!("expert {expert} is not in this group"))?;
-    let launch_kind = if is_trellis(slice.kind) {
-        0
-    } else {
-        slice.kind
-    };
+    if is_trellis(slice.kind) {
+        if let Some(d) = decoded.get(key) {
+            return Ok((0, backend::upload_f32(device, d)));
+        }
+        let d = group.decode(expert)?;
+        let w = backend::upload_f32(device, &d);
+        decoded.insert(key, d);
+        return Ok((0, w));
+    }
     if let Some(w) = cache.get(key) {
-        return Ok((launch_kind, w));
+        return Ok((slice.kind, w));
     }
-    let w = if is_trellis(slice.kind) {
-        backend::upload_f32(device, &group.decode(expert)?)
-    } else {
-        let bytes = group
-            .bytes(expert)
-            .ok_or_else(|| format!("expert {expert} is not in this group"))?;
-        upload_packed(device, bytes, slice.kind, slice.rows, slice.cols)?
-    };
-    if !is_trellis(slice.kind) {
-        cache.insert(key, w.clone());
-    }
-    Ok((launch_kind, w))
+    let bytes = group
+        .bytes(expert)
+        .ok_or_else(|| format!("expert {expert} is not in this group"))?;
+    let w = upload_packed(device, bytes, slice.kind, slice.rows, slice.cols)?;
+    cache.insert(key, w.clone());
+    Ok((slice.kind, w))
 }
 
 fn launch_expert(
@@ -672,6 +755,20 @@ mod tests {
         assert_eq!(cache.get((0, 0, 1)), Some(10));
         assert_eq!(cache.lookups(), 4);
         assert_eq!(cache.hits(), 2);
+    }
+
+    #[test]
+    fn a_decoded_cache_evicts_by_bytes() {
+        let mut cache = DecodedCache::new(4 * 4 * 2);
+        assert!(cache.get((0, 0, 1)).is_none());
+        cache.insert((0, 0, 1), vec![1.0; 4]);
+        cache.insert((0, 0, 2), vec![2.0; 4]);
+        assert_eq!(cache.used_bytes(), 32);
+        cache.insert((0, 0, 3), vec![3.0; 4]);
+        assert_eq!(cache.used_bytes(), 32);
+        assert!(cache.get((0, 0, 1)).is_none());
+        assert_eq!(cache.get((0, 0, 2)).unwrap()[0], 2.0);
+        assert_eq!(cache.get((0, 0, 3)).unwrap()[0], 3.0);
     }
 
     #[test]
