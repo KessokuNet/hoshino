@@ -4133,6 +4133,7 @@ version = "0.1.0"
 dependencies = [
  "gguf-rs",
  "hoshino-num",
+ "memmap2",
  "serde_json",
 ]
 

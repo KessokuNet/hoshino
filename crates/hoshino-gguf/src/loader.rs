@@ -3,8 +3,8 @@ use hoshino_num::ggml as ggml_kind;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub const TOKENIZER_ARRAY_BOUND: u64 = 1_000_000;
 
@@ -24,11 +24,16 @@ pub struct TensorInfo {
 /// `section_start` is where that section begins once the shards are laid end to
 /// end, which is the space [`TensorInfo::offset`] and [`GgufFile::read_at`]
 /// work in.
+///
+/// `map` is the whole file, mapped once. Pages the caller never reads are never
+/// faulted in, which is the difference between a 32 GB expert group and the
+/// handful of slices one token actually touches.
 struct Shard {
     path: PathBuf,
     data_offset: u64,
     data_len: u64,
     section_start: u64,
+    map: Arc<memmap2::Mmap>,
 }
 
 pub struct GgufFile {
@@ -74,6 +79,7 @@ pub fn open_gguf(path: &Path) -> Result<GgufFile, String> {
             data_offset: container.data_offset,
             data_len,
             section_start,
+            map: map_file(shard_path)?,
         });
         section_start += data_len;
         if model.is_none() {
@@ -311,8 +317,8 @@ impl GgufFile {
             }
             let from = offset.max(lo) - lo;
             let take = (hi - offset.max(lo)).min((out.len() - done) as u64) as usize;
-            read_range(
-                &shard.path,
+            copy_mapped(
+                shard,
                 shard.data_offset + from,
                 &mut out[done..done + take],
             )?;
@@ -327,18 +333,86 @@ impl GgufFile {
         Ok(())
     }
 
+    /// A window of the model's data section that stays mapped, so a caller that
+    /// reads the same tensor many times (a routed-expert group, one slice per
+    /// token) pays the fault once instead of copying the bytes out each time.
+    /// The window is one shard: a tensor never straddles two, because each
+    /// shard's data section is its own file.
+    pub fn map_at(&self, offset: u64, len: u64) -> Result<Mapped, String> {
+        let shard = self.shards.iter().find(|s| {
+            let lo = s.section_start;
+            let hi = lo + s.data_len;
+            offset >= lo && offset + len <= hi
+        });
+        let Some(shard) = shard else {
+            return Err(format!(
+                "a window of {len} bytes at {offset} does not fit in one shard"
+            ));
+        };
+        let start = (shard.data_offset + (offset - shard.section_start)) as usize;
+        let end = start + len as usize;
+        if end > shard.map.len() {
+            return Err(format!(
+                "{} is {} bytes, short of the window ending at {end}",
+                shard.path.display(),
+                shard.map.len()
+            ));
+        }
+        Ok(Mapped {
+            map: shard.map.clone(),
+            start,
+            len: len as usize,
+        })
+    }
+
     /// Data-section length of the whole model, all shards together.
     pub fn data_len(&self) -> u64 {
         self.shards.iter().map(|s| s.data_len).sum()
     }
 }
 
-fn read_range(path: &Path, offset: u64, out: &mut [u8]) -> Result<(), String> {
-    let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|e| format!("seek {}: {e}", path.display()))?;
-    file.read_exact(out)
-        .map_err(|e| format!("read {}: {e}", path.display()))
+/// The whole file, mapped once and shared by every window taken out of it.
+fn map_file(path: &Path) -> Result<Arc<memmap2::Mmap>, String> {
+    let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    // The file is opened read-only, so the map cannot be written through.
+    let map = unsafe { memmap2::Mmap::map(&file) }
+        .map_err(|e| format!("map {}: {e}", path.display()))?;
+    Ok(Arc::new(map))
+}
+
+fn copy_mapped(shard: &Shard, offset: u64, out: &mut [u8]) -> Result<(), String> {
+    let start = offset as usize;
+    let end = start + out.len();
+    let Some(src) = shard.map.get(start..end) else {
+        return Err(format!(
+            "{} is {} bytes, short of a read ending at {end}",
+            shard.path.display(),
+            shard.map.len()
+        ));
+    };
+    out.copy_from_slice(src);
+    Ok(())
+}
+
+/// A slice of one mapped shard. Holds its own reference to the map, so it
+/// outlives the [`GgufFile`] it was taken from.
+pub struct Mapped {
+    map: Arc<memmap2::Mmap>,
+    start: usize,
+    len: usize,
+}
+
+impl Mapped {
+    pub fn as_slice(&self) -> &[u8] {
+        &self.map[self.start..self.start + self.len]
+    }
+}
+
+impl std::ops::Deref for Mapped {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
 }
 
 #[cfg(test)]
