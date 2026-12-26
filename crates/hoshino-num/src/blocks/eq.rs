@@ -6,6 +6,10 @@
 //! residuals. The Hadamard sign mask is not in the block: this is the value
 //! the reference decode returns.
 
+use cubecl::prelude::*;
+
+use crate::cube::word_at;
+
 /// Weights in one Elastic block.
 pub const QK_EQ: usize = 256;
 pub const EQ1_BLOCK_BYTES: usize = 35;
@@ -17,6 +21,8 @@ pub const EQ8_BLOCK_BYTES: usize = 263;
 
 /// Clamped SignSwap base, 512 rows of 4 lanes. The hash below indexes it.
 const BASE: [i8; 2048] = include!("eq_base.inc");
+/// The same table as bytes, for the device matvec's lookup.
+pub const EQ_BASE: [i8; 2048] = BASE;
 
 /// Decode one EQ1 block into `out`.
 pub fn dequant_eq1(block: &[u8], out: &mut [f32]) {
@@ -118,6 +124,139 @@ fn ue4m3(byte: u8) -> f32 {
 
 fn pow2(exp: i32) -> f32 {
     f32::from_bits(((exp + 127) as u32) << 23)
+}
+
+/// Unsigned E4M3, byte in the low 8 bits of `byte`. `0x7f` is NaN; a zero
+/// exponent is the subnormal `m * 2^-9`. The device twin of [`ue4m3`].
+#[cube]
+fn eq_scale(byte: u32) -> f32 {
+    let b = byte & 0x7fu32;
+    let e = (b >> 3u32) & 0xfu32;
+    let m = f32::cast_from(b & 7u32);
+    if e == 0u32 {
+        let mut s = 1.0f32;
+        let mut t = 9i32;
+        while t > 0i32 {
+            s *= 0.5f32;
+            t -= 1i32;
+        }
+        m * s
+    } else {
+        let mut s = 1.0f32;
+        let mut ee = i32::cast_from(e) - 10i32;
+        while ee > 0i32 {
+            s *= 2.0f32;
+            ee -= 1i32;
+        }
+        while ee < 0i32 {
+            s *= 0.5f32;
+            ee += 1i32;
+        }
+        (8.0f32 + m) * s
+    }
+}
+
+#[cube]
+fn eq_base_byte(tab: &[u32], i: usize) -> i32 {
+    let word = tab[i / 4usize];
+    let v = (word >> u32::cast_from((i % 4usize) * 8usize)) & 0xFFu32;
+    if v >= 128u32 {
+        i32::cast_from(v) - 256i32
+    } else {
+        i32::cast_from(v)
+    }
+}
+
+/// One 32-weight slice of an Elastic block, dotted with the Q8 activation.
+/// `kind` selects the level count (and, for EQ6/EQ8, the residual plane).
+#[cube]
+pub fn eq_slice_dot(
+    w: &[u32],
+    tab: &[u32],
+    base: usize,
+    si: usize,
+    y: &[Vector<i32, Const<4>>],
+    xbase: usize,
+    kind: u32,
+) -> f32 {
+    let mut planes = 4usize;
+    if kind == 10101u32 {
+        planes = 1usize;
+    } else if kind == 10102u32 || kind == 10106u32 {
+        planes = 2usize;
+    } else if kind == 10103u32 {
+        planes = 3usize;
+    }
+    let residual = kind == 10106u32 || kind == 10108u32;
+    let init_bytes = (10usize * planes + 7usize) / 8usize;
+    let words_off = 1usize + init_bytes;
+    let vec0 = xbase / 4usize;
+    let mut dot_acc = 0i32;
+    let mut k = 0usize;
+    while k < planes {
+        let bit = 10usize * k;
+        let fword = word_at(w, base + 1usize + bit / 8usize);
+        let init_plane = (fword >> u32::cast_from(bit % 8usize)) & 0x3ffu32;
+        let plane = base + words_off + 32usize * k;
+        let wg = word_at(w, plane + si * 4usize);
+        let carry = if si == 0usize {
+            init_plane
+        } else {
+            word_at(w, plane + (si - 1usize) * 4usize) & 0x3ffu32
+        };
+        let mut lane_dot = 0i32;
+        let mut q = 0usize;
+        while q < 8usize {
+            let shift = 28usize - 4usize * q;
+            let raw = if q >= 3usize {
+                (wg >> u32::cast_from(shift)) & 0x3fffu32
+            } else {
+                let low = wg >> u32::cast_from(shift);
+                let high = carry << u32::cast_from(32usize - shift);
+                (low | high) & 0x3fffu32
+            };
+            let sgn = raw >> 10u32;
+            let lo = raw & 0x3ffu32;
+            let h = (lo * 0x9e37_79b1u32) >> 21u32;
+            let perm = (h >> 9u32) & 3u32;
+            let idx = (h & 511u32) as usize;
+            #[unroll]
+            for jj in 0..4usize {
+                let perm_j = jj ^ (perm as usize);
+                let v = eq_base_byte(tab, idx * 4usize + perm_j);
+                let signed = if ((sgn >> u32::cast_from(jj)) & 1u32) != 0u32 {
+                    -v
+                } else {
+                    v
+                };
+                lane_dot += signed * y[vec0 + q].extract(jj);
+            }
+            q += 1usize;
+        }
+        dot_acc = dot_acc * 2i32 + lane_dot;
+        k += 1usize;
+    }
+    let scale = eq_scale(word_at(w, base) & 0xFFu32);
+    let mut total = f32::cast_from(dot_acc);
+    if residual {
+        let at = 1usize + init_bytes + 32usize * planes;
+        let rel = eq_scale(word_at(w, base + at) & 0xFFu32) * 0.0625f32;
+        let mut res_dot = 0i32;
+        #[unroll]
+        for m in 0..32usize {
+            let word = word_at(w, base + at + 1usize + 16usize * si + m / 2usize);
+            let byte = (word >> u32::cast_from((m % 2usize) * 8usize)) & 0xFFu32;
+            let nib = if m % 2usize == 0usize {
+                byte & 0xfu32
+            } else {
+                byte >> 4u32
+            };
+            let qv = 2i32 * i32::cast_from(nib) - 15i32;
+            res_dot += qv * y[vec0 + m / 4usize].extract(m % 4usize);
+        }
+        total += rel * f32::cast_from(res_dot);
+    }
+    total * scale
 }
 
 #[cfg(test)]

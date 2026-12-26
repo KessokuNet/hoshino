@@ -167,6 +167,59 @@ mod tests {
         }
     }
 
+    /// Elastic trellis blocks (EQ1 and the residual EQ6) device matvec vs the
+    /// scalar decode oracle.
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn cube_matvec_eq_matches_num_oracle_on_vulkan() {
+        let client = crate::probe_client();
+        for (fmt, res_at) in [
+            (hoshino_num::QuantFormat::EQ1, None),
+            (hoshino_num::QuantFormat::EQ6, Some(68usize)),
+        ] {
+            let blk_len = fmt.block_bytes;
+            let mut blk = vec![0u8; blk_len];
+            for (i, b) in blk.iter_mut().enumerate() {
+                *b = ((i * 17 + 3) & 0xff) as u8;
+            }
+            blk[0] = 0x38;
+            if let Some(at) = res_at {
+                blk[at] = 0x30;
+            }
+            // Two rows of two blocks each; in_dim = 512.
+            let mut rows = Vec::new();
+            for _ in 0..4 {
+                rows.extend_from_slice(&blk);
+            }
+            let x: Vec<f32> = (0..512).map(|i| (i as f32) * 0.01 - 1.3).collect();
+            let xbytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+            let w = client.create_from_slice(&rows);
+            let xh = client.create_from_slice(&xbytes);
+            let y = client.empty(512 * 4);
+            let ys = client.empty(16 * 4);
+            let out = client.empty(2 * 4);
+            crate::ops::Ops::quantize_q8(&client, &xh, &y, &ys, 512);
+            crate::ops::Ops::matvec(&client, fmt, &w, &y, &ys, &out, 2, 512);
+            let got: Vec<u8> = client.read_one(out).expect("read out").to_vec();
+            let got: Vec<f32> = got
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+
+            let row = hoshino_num::dequant_row(fmt.kind, &rows[..2 * blk_len], 512).unwrap();
+            let abs: f32 = row.iter().zip(&x).map(|(w, v)| (w * v).abs()).sum();
+            let want: f32 = row.iter().zip(&x).map(|(w, v)| w * v).sum();
+            for g in &got {
+                assert!(
+                    (g - want).abs() <= 2e-3 * abs,
+                    "{} cube Vulkan {g} vs oracle {want} (abs dot {abs})",
+                    fmt.name
+                );
+            }
+        }
+    }
+
     /// Q2_0 is the same bit-plane dot as PQ2_0, at group 64.
     #[test]
     #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]

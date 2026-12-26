@@ -555,13 +555,12 @@ fn is_trellis(kind: u32) -> bool {
     (10101..=10108).contains(&kind)
 }
 
-/// The uploaded weight and the kind the matvec should launch. A trellis expert
-/// is decoded here, scales included, and launched as f32. The decoded f32 is
-/// not cached: a 512x2048 expert is 4 MB, and the packed cache was sized for the
-/// packed bytes, not that expansion.
+/// The uploaded weight and the kind the matvec should launch. The Elastic
+/// trellis codecs decode on the device now, so their packed bytes use the
+/// same cache as the other quantized experts.
 fn cached_weight(
     cache: &mut KeyCache<backend::Tensor<1>>,
-    decoded: &mut DecodedCache,
+    _decoded: &mut DecodedCache,
     device: &burn::tensor::Device,
     layer: usize,
     proj: usize,
@@ -572,15 +571,6 @@ fn cached_weight(
     let slice = group
         .slice(expert)
         .ok_or_else(|| format!("expert {expert} is not in this group"))?;
-    if is_trellis(slice.kind) {
-        if let Some(d) = decoded.get(key) {
-            return Ok((0, backend::upload_f32(device, d)));
-        }
-        let d = group.decode(expert)?;
-        let w = backend::upload_f32(device, &d);
-        decoded.insert(key, d);
-        return Ok((0, w));
-    }
     if let Some(w) = cache.get(key) {
         return Ok((slice.kind, w));
     }
