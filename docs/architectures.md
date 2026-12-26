@@ -48,14 +48,11 @@ earlier one.
 What `qwen4exp` has landed and what it still needs, since T-Qwen4-35B-A3B is
 that architecture and its experts are what the streaming work is for:
 
-- Landing: a split GGUF (its two shards) reads as one model; the routed-expert
-  codecs `T3_2` and `P5_1` decode rows from the real file; and `ExpertPool`
-  decides which expert slices stay on the device. The router prefetches that
-  top-k (`ExpertBank::prefetch`, `madvise(MADV_WILLNEED)`) before the step
-  reads the first of them. The engram table (`per_layer_token_embd`) is 21.7 GB
-  on its own, so it stays in host RAM and is read by window.
-- Missing before it can generate: the hyper-connection mix, the gated DeltaNet
-  layer the fork runs on `ssm_*`, the two-part output head gathered by
-  `output_inv_perm`, device kernels for the `U27_1`/`U81_1` dense codecs (the
-  host oracles exist; the weights stay on the host until a kernel reads them),
-  and the lightning indexer.
+- Landed, on the host: the hyper-connection mix, the gated DeltaNet, the
+  gathered output head, the per-layer n-gram embedding and the lightning
+  indexer. `Qwen4expArch` runs that trunk through `load_arch`. Routed experts
+  stay mapped and are prefetched before the step reads the first of them. The
+  engram table (`per_layer_token_embd`) stays in host RAM and is read by window.
+- Still missing on the device: matvecs for `P5_1`, `T3_2`, `U27_1` and `U81_1`.
+  Until those exist the step decodes on the CPU, and the report's
+  `vram_peak_mb` stays 0.

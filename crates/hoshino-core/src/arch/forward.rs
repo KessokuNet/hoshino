@@ -226,6 +226,11 @@ impl Trunk {
         self.hp.n_embd
     }
 
+    /// Trunk blocks this step runs. The MTP block is not one of them.
+    pub fn n_layers(&self) -> usize {
+        self.hp.trunk_layers()
+    }
+
     /// One token's embedding, copied `hc` times into the widened residual.
     pub fn embed(&self, token: u32) -> Result<Vec<f32>, String> {
         let row = token as usize;
@@ -648,6 +653,168 @@ fn argmax(logits: &[f32]) -> usize {
     best_i
 }
 
+/// Host generation for qwen4exp.
+///
+/// The ternary codecs have no device matvec, so a request runs [`Trunk`]:
+/// the dense weights are decoded on the CPU and the routed experts stay
+/// mapped. Nothing is uploaded, so the report's `vram_peak_mb` stays 0.
+pub struct Qwen4expArch {
+    trunk: Option<Trunk>,
+    eos_id: u32,
+    ctx: usize,
+}
+
+impl Qwen4expArch {
+    pub fn new(eos_id: u32) -> Self {
+        Self {
+            trunk: None,
+            eos_id,
+            ctx: 0,
+        }
+    }
+
+    pub fn setup(&mut self, file: &GgufFile, ctx: usize) -> Result<(), String> {
+        self.trunk = Some(Trunk::load(file)?);
+        self.ctx = ctx;
+        Ok(())
+    }
+}
+
+impl super::ModelArch for Qwen4expArch {
+    fn name(&self) -> &'static str {
+        "qwen4exp"
+    }
+
+    fn n_layers(&self) -> usize {
+        self.trunk.as_ref().map(Trunk::n_layers).unwrap_or(0)
+    }
+
+    fn generate(
+        &mut self,
+        prompt_ids: &[u32],
+        max_tokens: usize,
+        quiet: bool,
+    ) -> Result<super::GenReport, String> {
+        self.generate_stream(
+            prompt_ids,
+            &crate::GenerateOptions::greedy(max_tokens),
+            quiet,
+            &mut |_| true,
+        )
+    }
+
+    fn generate_stream(
+        &mut self,
+        prompt_ids: &[u32],
+        options: &crate::GenerateOptions,
+        quiet: bool,
+        on_token: &mut dyn FnMut(u32) -> bool,
+    ) -> Result<super::GenReport, String> {
+        if prompt_ids.is_empty() {
+            return Err("empty prompt".into());
+        }
+        if prompt_ids.len() + options.max_tokens > self.ctx {
+            return Err(format!(
+                "prompt {} + max_tokens {} exceeds context {}",
+                prompt_ids.len(),
+                options.max_tokens,
+                self.ctx
+            ));
+        }
+        let trunk = self.trunk.as_ref().ok_or("arch not set up")?;
+        let mut state = TrunkState::new(trunk);
+        let mut sampler = crate::Sampler::new(options.sample.clone());
+        let mut sampler_calls = 0u64;
+
+        let prefill_start = std::time::Instant::now();
+        let mut logits = Vec::new();
+        for (pos, &token) in prompt_ids.iter().enumerate() {
+            logits = trunk.step(token, pos, &mut state)?;
+        }
+        let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+        let prompt_len = prompt_ids.len();
+        let prefill_tok_s = if prefill_ms > 0.0 {
+            prompt_len as f64 / (prefill_ms / 1000.0)
+        } else {
+            0.0
+        };
+        if !quiet {
+            println!("prefill tokens={prompt_len} ms={prefill_ms:.2} tok_s={prefill_tok_s:.2}");
+        }
+
+        let mut generated = Vec::with_capacity(options.max_tokens);
+        let mut history = prompt_ids.to_vec();
+        let mut stop = super::StopReason::MaxTokens;
+        let mut decode_total_ms = 0.0f64;
+        let mut steps_timed = 0usize;
+
+        for step in 0..options.max_tokens {
+            let tok = if let Some(forced) = crate::sample::reasoning_force(
+                &generated,
+                options.reasoning_budget,
+                options.think_end,
+            ) {
+                forced
+            } else {
+                sampler_calls += 1;
+                sampler.sample(&mut logits, &history, self.eos_id)
+            };
+            generated.push(tok);
+            history.push(tok);
+            if !on_token(tok) {
+                stop = super::StopReason::Cancelled;
+                break;
+            }
+            if tok == self.eos_id {
+                stop = super::StopReason::Eos;
+                break;
+            }
+            if generated.len() == options.max_tokens {
+                break;
+            }
+            // The next token's logits. The first sample came from prefill,
+            // so only these later steps are decode time.
+            let t0 = std::time::Instant::now();
+            logits = trunk.step(tok, prompt_len + step, &mut state)?;
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            decode_total_ms += ms;
+            steps_timed += 1;
+            if !quiet {
+                println!(
+                    "step {} token={tok} decode_ms={ms:.2} tok_s={:.2}",
+                    step + 1,
+                    1000.0 / ms
+                );
+            }
+        }
+
+        let decode_ms_per_tok = if steps_timed > 0 {
+            decode_total_ms / steps_timed as f64
+        } else {
+            0.0
+        };
+        let decode_tok_s = if decode_ms_per_tok > 0.0 {
+            1000.0 / decode_ms_per_tok
+        } else {
+            0.0
+        };
+        Ok(super::GenReport {
+            prompt_tokens: prompt_len,
+            gen_tokens: generated.len(),
+            generated,
+            prefill_ms,
+            prefill_tok_s,
+            decode_ms_per_tok,
+            decode_tok_s,
+            kv_ops: 0,
+            sampler_calls,
+            prefix_cached: 0,
+            vram_peak_mb: 0.0,
+            stop_reason: stop,
+        })
+    }
+}
+
 fn dense(file: &GgufFile, name: &str, out_dim: usize, in_dim: usize) -> Result<Vec<f32>, String> {
     let info = file
         .tensor(name)
@@ -658,6 +825,24 @@ fn dense(file: &GgufFile, name: &str, out_dim: usize, in_dim: usize) -> Result<V
 
 #[cfg(test)]
 mod tests {
+    use super::Qwen4expArch;
+    use crate::arch::ModelArch;
+
+    #[test]
+    fn an_empty_prompt_is_refused() {
+        let mut arch = Qwen4expArch::new(1);
+        let err = arch.generate(&[], 1, true).unwrap_err();
+        assert!(err.contains("empty prompt"), "{err}");
+    }
+
+    #[test]
+    fn a_prompt_past_the_context_is_refused() {
+        let mut arch = Qwen4expArch::new(1);
+        arch.ctx = 4;
+        let err = arch.generate(&[1, 2, 3], 2, true).unwrap_err();
+        assert!(err.contains("exceeds context"), "{err}");
+    }
+
     use super::*;
 
     const MODEL: &str = "/mnt/scratch/hf/hub/TQwen4/T-Qwen4-35B-A3B-8.9GB-00001-of-00002.gguf";

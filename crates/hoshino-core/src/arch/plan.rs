@@ -2,9 +2,10 @@
 //!
 //! The names are llama.cpp's `general.architecture` strings, the same list as
 //! infr's `arch::ALL`. A name here is recognized so a GGUF fails with what it
-//! is waiting on, instead of as an unknown architecture. `qwen35` and `lfm3`
-//! are absent on purpose: those load and run. `dory2` also runs; it is not in
-//! infr's set, so it is not a row here either.
+//! is waiting on, instead of as an unknown architecture. `qwen35`, `lfm3` and
+//! `qwen4exp` are absent on purpose: those load and run. qwen4exp's step is
+//! the host trunk; it has no device matvec yet. `dory2` also runs, and it is
+//! not in infr's set, so it is not a row here either.
 
 /// One GGUF architecture that does not run here yet.
 pub struct Planned {
@@ -61,10 +62,6 @@ pub const PLANNED: &[Planned] = &[
     Planned {
         name: "qwen35moe",
         needs: "the qwen35 mixer with a routed expert and a sigmoid-gated shared expert on every layer",
-    },
-    Planned {
-        name: "qwen4exp",
-        needs: "a device forward and a load_arch arm; the host trunk already steps one token",
     },
     Planned {
         name: "gemma3",
@@ -145,7 +142,7 @@ mod tests {
         "qwen4exp",
     ];
 
-    const RUNNING: &[&str] = &["qwen35", "lfm3"];
+    const RUNNING: &[&str] = &["qwen35", "lfm3", "qwen4exp"];
 
     #[test]
     fn planned_is_infr_minus_what_runs() {

@@ -19,6 +19,7 @@ pub mod qwen35;
 pub mod qwen4exp;
 
 pub use dory2::Dory2Arch;
+pub use forward::Qwen4expArch;
 pub use gemma4::Gemma4Arch;
 pub use lfm3::Lfm3Arch;
 pub use plan::{PLANNED, Planned, planned};

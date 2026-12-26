@@ -2,7 +2,7 @@ mod serve;
 
 use clap::{Args, Parser, Subcommand};
 use hoshino_core::ModelArch;
-use hoshino_core::arch::{Lfm3Arch, Qwen35Arch, planned};
+use hoshino_core::arch::{Lfm3Arch, Qwen4expArch, Qwen35Arch, planned};
 use hoshino_gguf::metadata_str;
 use hoshino_hub::{ModelSpec, ModelStore};
 use hoshino_kernels::probe_client;
@@ -377,10 +377,18 @@ pub(crate) fn load_arch(
             arch.setup(gguf, ctx)?;
             Ok(Box::new(arch))
         }
+        "qwen4exp" => {
+            let eos_id = gguf
+                .eos_id()
+                .ok_or("GGUF is missing tokenizer.ggml.eos_token_id")?;
+            let mut arch = Qwen4expArch::new(eos_id);
+            arch.setup(gguf, ctx)?;
+            Ok(Box::new(arch))
+        }
         other => match planned(other) {
             Some(arch) => Err(arch.unimplemented()),
             None => Err(format!(
-                "unsupported model architecture '{other}', expected qwen35, lfm3 or dory2"
+                "unsupported model architecture '{other}', expected qwen35, lfm3, dory2 or qwen4exp"
             )),
         },
     }
