@@ -142,10 +142,7 @@ pub fn gdn_block(
             w.time_step_rank
         ));
     }
-    if w.time_step_rank < w.n_v_heads
-        || w.a.len() < w.n_v_heads
-        || w.dt_bias.len() < w.n_v_heads
-    {
+    if w.time_step_rank < w.n_v_heads || w.a.len() < w.n_v_heads || w.dt_bias.len() < w.n_v_heads {
         return Err(format!(
             "{} value heads need that many decay rows, the layer has {}",
             w.n_v_heads,
@@ -163,7 +160,13 @@ pub fn gdn_block(
     matvec(&w.alpha_rows, x, &mut alpha_in, w.time_step_rank, w.n_embd);
 
     let (q, k, v) = convolve(&conv_in, w, st, pos);
-    let qn = l2_heads(&q, w.n_k_heads, w.gdn_dim, w.eps, 1.0 / (w.gdn_dim as f32).sqrt());
+    let qn = l2_heads(
+        &q,
+        w.n_k_heads,
+        w.gdn_dim,
+        w.eps,
+        1.0 / (w.gdn_dim as f32).sqrt(),
+    );
     let kn = l2_heads(&k, w.n_k_heads, w.gdn_dim, w.eps, 1.0);
 
     let (decay, beta) = gates(&beta_in, &alpha_in, w);
@@ -320,7 +323,11 @@ impl GdnWeights {
         }
         let time_step_rank = merged_rows / 2;
         let gdn_dim = dim1(file, &p("ssm_norm.weight"), 0)?;
-        if file.tensor(&p("ssm_norm.weight")).map_or(1, |t| t.shape.len()) != 1 {
+        if file
+            .tensor(&p("ssm_norm.weight"))
+            .map_or(1, |t| t.shape.len())
+            != 1
+        {
             return Err("ssm_norm.weight is not a flat per-lane gamma".into());
         }
         if value_dim % gdn_dim != 0 {
@@ -360,15 +367,22 @@ impl GdnWeights {
 }
 
 fn shape2(file: &GgufFile, name: &str) -> Result<(usize, usize), String> {
-    let t = file.tensor(name).ok_or_else(|| format!("{name} not found"))?;
+    let t = file
+        .tensor(name)
+        .ok_or_else(|| format!("{name} not found"))?;
     if t.shape.len() < 2 {
-        return Err(format!("{name} has shape {:?}, expected two dimensions", t.shape));
+        return Err(format!(
+            "{name} has shape {:?}, expected two dimensions",
+            t.shape
+        ));
     }
     Ok((t.shape[0] as usize, t.shape[1] as usize))
 }
 
 fn dim1(file: &GgufFile, name: &str, axis: usize) -> Result<usize, String> {
-    let t = file.tensor(name).ok_or_else(|| format!("{name} not found"))?;
+    let t = file
+        .tensor(name)
+        .ok_or_else(|| format!("{name} not found"))?;
     t.shape
         .get(axis)
         .map(|v| *v as usize)
@@ -383,7 +397,9 @@ fn dense_rows(
     rows: usize,
     cols: usize,
 ) -> Result<Vec<f32>, String> {
-    let info = file.tensor(name).ok_or_else(|| format!("{name} not found"))?;
+    let info = file
+        .tensor(name)
+        .ok_or_else(|| format!("{name} not found"))?;
     let rb = row_bytes(info.kind, cols)
         .ok_or_else(|| format!("kind {} cannot pack a {cols}-wide row of {name}", info.kind))?;
     let bytes = file.read_tensor_bytes_at(info)?;
@@ -401,7 +417,9 @@ fn dense_rows(
 }
 
 fn dense(file: &GgufFile, name: &str) -> Result<Vec<f32>, String> {
-    let info = file.tensor(name).ok_or_else(|| format!("{name} not found"))?;
+    let info = file
+        .tensor(name)
+        .ok_or_else(|| format!("{name} not found"))?;
     let bytes = file.read_tensor_bytes_at(info)?;
     let n: u64 = info.shape.iter().product();
     dequant_row(info.kind, &bytes, n as usize)
@@ -448,7 +466,7 @@ mod tests {
         }
         let mut beta_rows = vec![0.0f32; 2 * n_embd];
         beta_rows[0] = 0.0 * 1.0; // placeholder, overwritten below
-        // beta head 0 reads lane 0, head 1 lane 1.
+                                  // beta head 0 reads lane 0, head 1 lane 1.
         for h in 0..2 {
             beta_rows[h * n_embd + h] = 1.0;
         }
@@ -621,5 +639,115 @@ mod tests {
             );
         }
         assert!(st.s.iter().any(|v| v.abs() > 1e-6), "the state never moved");
+    }
+
+    /// Four key heads, not sixteen: a kernel that pairs with `hv % 16` reads
+    /// the padding and disagrees with [`delta_step`]. Both output gates are
+    /// checked, because a SiLU is not a sigmoid.
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn device_delta_step_matches_the_host_for_both_gates() {
+        use hoshino_kernels::backend;
+
+        let n_k = 4usize;
+        let n_v = 8usize;
+        let dim = 8usize;
+        let eps = 1e-6f32;
+        let w = GdnWeights {
+            conv_rows: Vec::new(),
+            gate_rows: Vec::new(),
+            beta_rows: Vec::new(),
+            alpha_rows: Vec::new(),
+            conv: Vec::new(),
+            a: Vec::new(),
+            dt_bias: Vec::new(),
+            norm: Vec::new(),
+            ssm_out: Vec::new(),
+            n_embd: 1,
+            n_k_heads: n_k,
+            n_v_heads: n_v,
+            gdn_dim: dim,
+            conv_kernel: 4,
+            time_step_rank: n_v,
+            eps,
+        };
+        let lane = |n: usize, salt: f32| -> Vec<f32> {
+            (0..n)
+                .map(|i| ((i * 13) % 40) as f32 / 40.0 - 0.5 + salt)
+                .collect()
+        };
+        let q = lane(n_k * dim, 0.0);
+        let k = lane(n_k * dim, 0.1);
+        let v = lane(n_v * dim, -0.2);
+        let decay = (0..n_v).map(|h| 0.4 + 0.05 * h as f32).collect::<Vec<_>>();
+        let beta = (0..n_v).map(|h| 0.15 + 0.08 * h as f32).collect::<Vec<_>>();
+        let mut st = GdnState {
+            ring: Vec::new(),
+            s: lane(n_v * dim * dim, 0.05),
+        };
+        let s0 = st.s.clone();
+        let y = delta_step(&q, &k, &v, &decay, &beta, &w, &mut st);
+
+        let device = backend::vulkan_device();
+        let wide = n_v * dim;
+        let mut q_pad = vec![7.0f32; wide];
+        q_pad[..q.len()].copy_from_slice(&q);
+        let mut k_pad = vec![7.0f32; wide];
+        k_pad[..k.len()].copy_from_slice(&k);
+        let (state, out) = backend::gdn_step(
+            backend::upload_f32(&device, &q_pad),
+            backend::upload_f32(&device, &k_pad),
+            backend::upload_f32(&device, &v),
+            backend::upload_f32(&device, &s0),
+            backend::upload_f32(&device, &vec![0.0; wide]),
+            backend::upload_f32(&device, &decay),
+            backend::upload_f32(&device, &beta),
+            n_v,
+            n_k,
+            dim,
+        );
+        let got_y = backend::read_f32(&out, wide).unwrap();
+        let got_s = backend::read_f32(&state, s0.len()).unwrap();
+        for (i, (g, w)) in got_y.iter().zip(&y).enumerate() {
+            assert!((g - w).abs() <= 1e-4, "y[{i}]: device {g} vs host {w}");
+        }
+        for (i, (g, w)) in got_s.iter().zip(&st.s).enumerate() {
+            assert!((g - w).abs() <= 1e-4, "s[{i}]: device {g} vs host {w}");
+        }
+
+        let z = lane(wide, 0.3);
+        let weight = lane(dim, 0.0);
+        for (sigmoid, act) in [(0u32, GateAct::Silu), (1u32, GateAct::Sigmoid)] {
+            let mut want = vec![0.0f32; wide];
+            for hv in 0..n_v {
+                let base = hv * dim;
+                let mut ss = 0.0f32;
+                for d in 0..dim {
+                    ss += y[base + d] * y[base + d];
+                }
+                let inv = 1.0 / (ss / dim as f32 + eps).sqrt();
+                for d in 0..dim {
+                    want[base + d] = y[base + d] * inv * weight[d] * act.apply(z[base + d]);
+                }
+            }
+            let got = backend::gdn_norm(
+                backend::upload_f32(&device, &y),
+                backend::upload_f32(&device, &vec![0.0; n_v]),
+                backend::upload_f32(&device, &weight),
+                backend::upload_f32(&device, &z),
+                backend::upload_f32(&device, &vec![0.0; wide]),
+                n_v,
+                dim,
+                eps,
+                sigmoid,
+            );
+            let got = backend::read_f32(&got, wide).unwrap();
+            for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+                assert!(
+                    (g - w).abs() <= 1e-4,
+                    "gate {sigmoid} [{i}]: device {g} vs host {w}"
+                );
+            }
+        }
     }
 }

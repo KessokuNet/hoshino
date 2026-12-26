@@ -1,11 +1,11 @@
 //! SwiGLU. Vulkan launches the existing cube kernel; Flex has no cube runtime.
 
-use burn::backend::{Dispatch, Flex, TensorMetadata, backend_extension, tensor::FloatTensor};
+use burn::backend::{backend_extension, tensor::FloatTensor, Dispatch, Flex, TensorMetadata};
 use burn::tensor::DType;
 pub use burn::tensor::Tensor;
-use burn_cubecl::CubeBackend;
 use burn_cubecl::kernel::into_contiguous;
 use burn_cubecl::tensor::CubeTensor;
+use burn_cubecl::CubeBackend;
 use hoshino_num::QuantFormat;
 
 use crate::Ops;
@@ -378,8 +378,8 @@ pub trait Backend: burn::backend::Backend {
         unimplemented!("gdn_gates runs on the cube backend")
     }
 
-    #[fusion(meta = |q, k, v, state, out, decay, beta, n_v_heads, head_dim| {
-        let _ = (q, k, v, decay, beta, n_v_heads, head_dim);
+    #[fusion(meta = |q, k, v, state, out, decay, beta, n_v_heads, n_k_heads, head_dim| {
+        let _ = (q, k, v, decay, beta, n_v_heads, n_k_heads, head_dim);
         (
             burn::backend::fusion::custom::TensorSpec::new(state.shape.clone(), state.dtype),
             burn::backend::fusion::custom::TensorSpec::new(out.shape.clone(), out.dtype),
@@ -394,9 +394,12 @@ pub trait Backend: burn::backend::Backend {
         decay: FloatTensor<Self>,
         beta: FloatTensor<Self>,
         n_v_heads: usize,
+        n_k_heads: usize,
         head_dim: usize,
     ) -> (FloatTensor<Self>, FloatTensor<Self>) {
-        let _ = (q, k, v, state, out, decay, beta, n_v_heads, head_dim);
+        let _ = (
+            q, k, v, state, out, decay, beta, n_v_heads, n_k_heads, head_dim,
+        );
         unimplemented!("gdn_step runs on the cube backend")
     }
 
@@ -410,8 +413,9 @@ pub trait Backend: burn::backend::Backend {
         n_heads: usize,
         dim: usize,
         eps: f32,
+        gate_sigmoid: u32,
     ) -> FloatTensor<Self> {
-        let _ = (y, inv, weight, z, out, n_heads, dim, eps);
+        let _ = (y, inv, weight, z, out, n_heads, dim, eps, gate_sigmoid);
         unimplemented!("gdn_norm runs on the cube backend")
     }
 
@@ -977,6 +981,7 @@ impl Backend for CubeBackend {
         decay: FloatTensor<Self>,
         beta: FloatTensor<Self>,
         n_v_heads: usize,
+        n_k_heads: usize,
         head_dim: usize,
     ) -> (FloatTensor<Self>, FloatTensor<Self>) {
         Ops::gdn_step(
@@ -989,6 +994,7 @@ impl Backend for CubeBackend {
             &decay.handle,
             &beta.handle,
             n_v_heads,
+            n_k_heads,
             head_dim,
         );
         (state, out)
@@ -1003,6 +1009,7 @@ impl Backend for CubeBackend {
         n_heads: usize,
         dim: usize,
         eps: f32,
+        gate_sigmoid: u32,
     ) -> FloatTensor<Self> {
         Ops::gdn_norm(
             &out.client,
@@ -1014,6 +1021,7 @@ impl Backend for CubeBackend {
             n_heads,
             dim,
             eps,
+            gate_sigmoid,
         );
         out
     }
@@ -1652,6 +1660,7 @@ pub fn gdn_step(
     decay: Tensor<1>,
     beta: Tensor<1>,
     n_v_heads: usize,
+    n_k_heads: usize,
     head_dim: usize,
 ) -> (Tensor<1>, Tensor<1>) {
     let (state, out) = Dispatch::gdn_step(
@@ -1663,6 +1672,7 @@ pub fn gdn_step(
         decay.into_dispatch(),
         beta.into_dispatch(),
         n_v_heads,
+        n_k_heads,
         head_dim,
     );
     (float(state), float(out))
@@ -1677,6 +1687,7 @@ pub fn gdn_norm(
     n_heads: usize,
     dim: usize,
     eps: f32,
+    gate_sigmoid: u32,
 ) -> Tensor<1> {
     float(Dispatch::gdn_norm(
         y.into_dispatch(),
@@ -1687,6 +1698,7 @@ pub fn gdn_norm(
         n_heads,
         dim,
         eps,
+        gate_sigmoid,
     ))
 }
 

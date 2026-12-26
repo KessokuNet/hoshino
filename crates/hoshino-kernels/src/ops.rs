@@ -1202,6 +1202,7 @@ pub fn gdn_step(
     decay: &[f32],
     beta: &[f32],
     n_v_heads: usize,
+    n_k_heads: usize,
     head_dim: usize,
 ) {
     let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
@@ -1209,7 +1210,10 @@ pub fn gdn_step(
     if i < total {
         let hv = i / head_dim;
         let hd = i % head_dim;
-        let qh = hv % 16usize;
+        // A value head reads the key head it is paired with. qwen35 and this
+        // T-Qwen4 file both pair 32 with 16, which is a property of the file,
+        // not of the rule.
+        let qh = hv % n_k_heads;
         let d = decay[hv];
         let b = beta[hv];
         let sbase = hv * head_dim * head_dim;
@@ -1253,6 +1257,7 @@ pub fn gdn_norm_apply(
     out: &mut [f32],
     n_heads: usize,
     dim: usize,
+    gate_sigmoid: u32,
 ) {
     let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
     let total = n_heads * dim;
@@ -1260,8 +1265,15 @@ pub fn gdn_norm_apply(
         let h = i / dim;
         let d = i % dim;
         let g = z[i];
-        let silu = g / (1.0f32 + (-g).exp());
-        out[i] = y[i] * inv[h] * weight[d] * silu;
+        let e = 1.0f32 + (-g).exp();
+        // qwen35 multiplies by SiLU. qwen4exp multiplies by a sigmoid, and the
+        // two are not a rescale of each other.
+        let gate = if gate_sigmoid == 0u32 {
+            g / e
+        } else {
+            1.0f32 / e
+        };
+        out[i] = y[i] * inv[h] * weight[d] * gate;
     }
 }
 
@@ -2582,6 +2594,7 @@ impl Ops {
         decay: &Handle,
         beta: &Handle,
         n_v_heads: usize,
+        n_k_heads: usize,
         head_dim: usize,
     ) {
         let total = n_v_heads * head_dim;
@@ -2599,6 +2612,7 @@ impl Ops {
                 arg(decay, n_v_heads),
                 arg(beta, n_v_heads),
                 n_v_heads,
+                n_k_heads,
                 head_dim,
             );
         }
@@ -2614,6 +2628,7 @@ impl Ops {
         n_heads: usize,
         dim: usize,
         eps: f32,
+        gate_sigmoid: u32,
     ) {
         let (count, block) = grid(n_heads);
         unsafe {
@@ -2641,6 +2656,7 @@ impl Ops {
                 arg(out, n_heads * dim),
                 n_heads,
                 dim,
+                gate_sigmoid,
             );
         }
     }

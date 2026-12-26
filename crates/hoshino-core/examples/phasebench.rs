@@ -154,11 +154,13 @@ fn main() {
     });
     let gdn = bench!(attn_ms, 100, RECURRENT_LAYERS, {
         Ops::gdn_step(
-            &c, &gq, &gk, &cv, &state, &gy, &inv, &beta, N_V_HEADS, GDN_DIM,
+            &c, &gq, &gk, &cv, &state, &gy, &inv, &beta, N_V_HEADS, 16, GDN_DIM,
         );
     });
     let gnorm = bench!(attn_ms, 100, RECURRENT_LAYERS, {
-        Ops::gdn_norm(&c, &gy, &inv, &qnormw, &gy, &gy, N_V_HEADS, GDN_DIM, 1e-6);
+        Ops::gdn_norm(
+            &c, &gy, &inv, &qnormw, &gy, &gy, N_V_HEADS, GDN_DIM, 1e-6, 0,
+        );
     });
     let rope = bench!(attn_ms, 100, 2 * FULL_LAYERS, {
         Ops::rope_apply(&c, &qnorm, N_HEADS, HEAD_DIM, 64, 5, 1e7);

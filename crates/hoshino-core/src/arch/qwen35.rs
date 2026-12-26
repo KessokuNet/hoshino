@@ -1781,6 +1781,7 @@ impl Inference {
             self.decay.clone(),
             self.beta.clone(),
             N_V_HEADS,
+            N_K_HEADS,
             GDN_DIM,
         );
         self.gdn_state.insert(il, st);
@@ -1798,6 +1799,7 @@ impl Inference {
             N_V_HEADS,
             GDN_DIM,
             EPS,
+            0,
         );
         let ssm = format!("blk.{il}.ssm_out.weight");
         let gdn = self.hadamard.as_ref().and_then(|h| h.gdn);
