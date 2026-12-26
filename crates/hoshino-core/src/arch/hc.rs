@@ -278,7 +278,7 @@ mod tests {
             return;
         }
         let file = hoshino_gguf::open_gguf(path).unwrap();
-        let w = load_block(&file, 0, "attn", 4, 2048, 256, 1e-6).unwrap();
+        let w = HcMix::load_block(&file, 0, "attn", 4, 2048, 256, 1e-6).unwrap();
         let res: Vec<f32> = (0..8192).map(|i| ((i * 13) % 97) as f32 / 97.0 - 0.5).collect();
         let out = mix(&res, &w).unwrap();
         assert_eq!(out.dst.len(), 2048);
@@ -292,9 +292,19 @@ mod tests {
         combine(&mut widened, &out.dst, &inj, 4, 2048).unwrap();
         assert!(widened.iter().all(|v| v.is_finite()));
     }
+}
 
+fn dense(file: &hoshino_gguf::GgufFile, name: &str, n: usize) -> Result<Vec<f32>, String> {
+    let info = file
+        .tensor(name)
+        .ok_or_else(|| format!("tensor {name} not found"))?;
+    let bytes = file.read_tensor_bytes_at(info)?;
+    hoshino_num::dequant_row(info.kind, &bytes, n)
+}
+
+impl HcMix {
     /// Load one sublayer's mix weights from the file. `sub` is `attn` or `ffn`.
-    pub(crate) fn load_block(
+    pub fn load_block(
         file: &hoshino_gguf::GgufFile,
         layer: usize,
         sub: &str,
@@ -324,7 +334,7 @@ mod tests {
     /// Load the output head's mixer. It has the same shape as a block's, minus
     /// the inject rows: the head collapses the widened residual instead of
     /// scattering a sublayer output back into it.
-    pub(crate) fn load_head(
+    pub fn load_head(
         file: &hoshino_gguf::GgufFile,
         hc: usize,
         ne: usize,
@@ -342,13 +352,5 @@ mod tests {
             inject_rows: 0,
             eps,
         })
-    }
-
-    fn dense(file: &hoshino_gguf::GgufFile, name: &str, n: usize) -> Result<Vec<f32>, String> {
-        let info = file
-            .tensor(name)
-            .ok_or_else(|| format!("tensor {name} not found"))?;
-        let bytes = file.read_tensor_bytes_at(info)?;
-        hoshino_num::dequant_row(info.kind, &bytes, n)
     }
 }

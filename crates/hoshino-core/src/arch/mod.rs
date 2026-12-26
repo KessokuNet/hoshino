@@ -6,6 +6,7 @@
 
 pub mod delta;
 pub mod dory2;
+pub mod forward;
 pub mod gemma4;
 mod hadamard;
 pub mod hc;
