@@ -48,13 +48,14 @@ earlier one.
 What `qwen4exp` has landed and what it still needs, since T-Qwen4-35B-A3B is
 that architecture and its experts are what the streaming work is for:
 
-- Landed, on the host: the hyper-connection mix, the gathered output head,
-  the per-layer n-gram embedding and the lightning indexer. `Qwen4expArch`
-  runs that trunk through `load_arch`. Routed experts stay mapped and are
-  prefetched before the step reads the first of them. The engram table
-  (`per_layer_token_embd`) stays in host RAM and is read by window.
-- A token's gated DeltaNet and its FFN run on the device. The FFN dots the
-  routed experts with the `P5_1`, `T3_2`, `U27_1` and `U81_1` matvec, after a
-  Q8 quantize of the activation. The mix, the attention, the indexer and the
-  head are still host code, so a `Qwen4expArch` report keeps `vram_peak_mb`
-  at 0.
+- Landed, on the host: the gathered output head, the per-layer n-gram
+  embedding and the lightning indexer. `Qwen4expArch` runs that trunk through
+  `load_arch`. Routed experts stay mapped and are prefetched before the step
+  reads the first of them. The engram table (`per_layer_token_embd`) stays in
+  host RAM and is read by window.
+- A token's hyper-connection mix, its gated DeltaNet and its FFN run on the
+  device. The mix's grouped norm and the mean over streams stay on the host;
+  the three matvecs do not. The FFN dots the routed experts with the `P5_1`,
+  `T3_2`, `U27_1` and `U81_1` matvec, after a Q8 quantize of the activation.
+  The attention, the indexer and the head are still host code, so a
+  `Qwen4expArch` report keeps `vram_peak_mb` at 0.

@@ -2,11 +2,10 @@
 //!
 //! A trunk block is the reference's graph, in its order: the residual is `hc`
 //! copies of the hidden vector, each sublayer mixes it down to one vector,
-//! runs, and scatters its output back. A recurrent layer runs the gated
-//! DeltaNet on the device; a full-attention layer runs the plain attention
-//! with its partial RoPE on the host. The routed experts stay mapped, are
-//! hinted before the step reads the first of them, and their projections run
-//! on the device.
+//! runs, and scatters its output back. The mix, a recurrent layer's gated
+//! DeltaNet and the FFN run on the device. A full-attention layer runs the
+//! plain attention with its partial RoPE on the host. The routed experts stay
+//! mapped and are hinted before the step reads the first of them.
 //!
 //! The per-layer n-gram embedding runs on the layers that carry one, before
 //! that layer's mix: a hash of the token window gathers rows of
@@ -16,7 +15,7 @@
 //! tail; under the budget that is every cached token.
 
 use crate::arch::delta::{gdn_block_device, GateAct, GdnState, GdnWeights};
-use crate::arch::hc::{combine, mix, HcMix};
+use crate::arch::hc::{combine, mix_device, HcMix};
 use crate::arch::head::Head;
 use crate::arch::moe::{moe_ffn_device, MoeBanks, MoeWeights};
 use crate::arch::ple::Ple;
@@ -258,7 +257,7 @@ impl Trunk {
             self.block(layer, &mut res, token, &prev, pos, state)?;
         }
         state.tokens.push(token);
-        let mixed = mix(&res, &self.head_mix)?;
+        let mixed = mix_device(&res, &self.head_mix)?;
         if mixed.inject.is_some() {
             return Err("the output mixer has inject rows, so it is a block mixer".into());
         }
@@ -283,7 +282,7 @@ impl Trunk {
         if let Some(ple) = &self.ple[layer] {
             ple.apply(res, token, prev, &mut state.ple[layer])?;
         }
-        let attn = mix(res, &self.hc_attn[layer])?;
+        let attn = mix_device(res, &self.hc_attn[layer])?;
         let sub = if self.hp.recurrent[layer] {
             let w = self.gdn[layer]
                 .as_ref()
@@ -324,7 +323,7 @@ impl Trunk {
             self.hp.n_embd,
         )?;
 
-        let ffn = mix(res, &self.hc_ffn[layer])?;
+        let ffn = mix_device(res, &self.hc_ffn[layer])?;
         let sub = moe_ffn_device(
             &ffn.dst,
             &self.moe[layer],

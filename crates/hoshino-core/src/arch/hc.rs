@@ -12,6 +12,8 @@
 //! The head form has no inject rows: it collapses the widened residual to the
 //! single vector the output head reads.
 
+use hoshino_kernels::backend;
+
 /// The mix weights of one sublayer.
 pub struct HcMix {
     /// `[hc * ne]`, the per-stream RMS-norm gamma, laid out stream-major.
@@ -94,6 +96,75 @@ pub fn mix(res: &[f32], w: &HcMix) -> Result<MixOut, String> {
         *v *= scale;
     }
     Ok(MixOut { dst, inject })
+}
+
+/// The same mix on the device. The grouped norm and the mean over streams are
+/// a few thousand lanes, so they stay here; the three matvecs are the cost,
+/// and those run on the device.
+pub fn mix_device(res: &[f32], w: &HcMix) -> Result<MixOut, String> {
+    let hcw = w.hc * w.ne;
+    if res.len() != hcw {
+        return Err(format!(
+            "hyper-connection mix reads {hcw} wide, the residual is {}",
+            res.len()
+        ));
+    }
+    let xn = grouped_rms_norm(res, &w.norm, w.hc, w.ne, w.eps)?;
+    let device = backend::vulkan_device();
+    let ys = backend::upload_f32(&device, &[0.0]);
+    let xn_t = backend::upload_f32(&device, &xn);
+    let lo_w = &w.down_inject[..w.low_rank * hcw];
+    let lo_t = f32_matvec(&device, &ys, lo_w, &xn_t, w.low_rank, hcw);
+    let mut lo = backend::read_f32(&lo_t, w.low_rank)?;
+    let scale = 1.0 / w.hc as f32;
+    for v in lo.iter_mut() {
+        *v = silu(*v * scale);
+    }
+    let inject = if w.inject_rows > 0 {
+        let start = w.low_rank * hcw;
+        let inj_w = &w.down_inject[start..start + w.inject_rows * hcw];
+        let inj_t = f32_matvec(&device, &ys, inj_w, &xn_t, w.inject_rows, hcw);
+        let mut inj = backend::read_f32(&inj_t, w.inject_rows)?;
+        for v in inj.iter_mut() {
+            *v *= scale;
+        }
+        Some(inj)
+    } else {
+        None
+    };
+    let lo_t = backend::upload_f32(&device, &lo);
+    let gate_t = f32_matvec(&device, &ys, &w.up, &lo_t, hcw, w.low_rank);
+    let gate = backend::read_f32(&gate_t, hcw)?;
+    let mut dst = vec![0.0f32; w.ne];
+    for s in 0..w.hc {
+        let base = s * w.ne;
+        for i in 0..w.ne {
+            dst[i] += xn[base + i] * sigmoid(gate[base + i]);
+        }
+    }
+    for v in dst.iter_mut() {
+        *v *= scale;
+    }
+    Ok(MixOut { dst, inject })
+}
+
+fn f32_matvec(
+    device: &burn::tensor::Device,
+    ys: &backend::Tensor<1>,
+    w: &[f32],
+    x: &backend::Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+) -> backend::Tensor<1> {
+    backend::matvec(
+        0,
+        backend::upload_f32(device, w),
+        x.clone(),
+        ys.clone(),
+        backend::alloc_f32(device, out_dim),
+        out_dim,
+        in_dim,
+    )
 }
 
 /// Scatter the sublayer output `sub` (`[ne]`) back across every stream of the
@@ -263,6 +334,34 @@ mod tests {
         assert!(err.contains("reads 4 wide"), "{err}");
         let err = combine(&mut vec![0.0; 4], &[1.0], &[0.0], 2, 2).unwrap_err();
         assert!(err.contains("sublayer 2"), "{err}");
+    }
+
+    /// The device matvecs have to reproduce the host collapse, including a
+    /// head mix that has no inject rows.
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn device_mix_matches_the_host() {
+        let (w, res) = tiny();
+        let host = mix(&res, &w).unwrap();
+        let device = mix_device(&res, &w).unwrap();
+        for (a, b) in host.dst.iter().zip(&device.dst) {
+            assert!((a - b).abs() < 1e-4, "{:?} vs {:?}", host.dst, device.dst);
+        }
+        let hi = host.inject.expect("a block has inject rows");
+        let di = device.inject.expect("a block has inject rows");
+        for (a, b) in hi.iter().zip(&di) {
+            assert!((a - b).abs() < 1e-4, "{hi:?} vs {di:?}");
+        }
+
+        let (mut head, res) = tiny();
+        head.inject_rows = 0;
+        head.down_inject.truncate(head.low_rank * head.hc * head.ne);
+        let host = mix(&res, &head).unwrap();
+        let device = mix_device(&res, &head).unwrap();
+        assert!(device.inject.is_none());
+        for (a, b) in host.dst.iter().zip(&device.dst) {
+            assert!((a - b).abs() < 1e-4, "{:?} vs {:?}", host.dst, device.dst);
+        }
     }
 
     /// The real file: one block's attention mix over a token, checked against
