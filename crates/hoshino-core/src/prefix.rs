@@ -15,7 +15,9 @@
 //!
 //! Set `HOSHINO_PREFIX_CACHE` to a directory to turn the cache on. The store
 //! creates it mode 0700 and writes files mode 0600, via a temp name and rename.
-//! Unset, qwen35 prefills from scratch. Other architectures do not read it.
+//! Unset, a prefill starts from scratch. qwen35 stores whatever
+//! `HOSHINO_PREFIX_KV` names. qwen4exp always stores f32: the pq2_0m round
+//! trip is not checked against that attention layout.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
@@ -39,6 +41,9 @@ const KIND_KV_V: u32 = 2;
 const KIND_GDN: u32 = 3;
 const KIND_CONV: u32 = 4;
 const KIND_TOKEN: u32 = 5;
+const KIND_IDX_K: u32 = 6;
+const KIND_IDX_POS: u32 = 7;
+const KIND_PLE: u32 = 8;
 
 /// How full-attention KV is stored. Recurrent sections ignore this and stay f32.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +102,33 @@ impl Snapshot {
         self.f32_section(KIND_CONV, layer)
     }
 
+    pub fn idx_k(&self, layer: usize) -> Result<Vec<f32>, String> {
+        self.f32_section(KIND_IDX_K, layer)
+    }
+
+    pub fn idx_pos(&self, layer: usize) -> Result<Vec<u32>, String> {
+        let s = self
+            .sections
+            .iter()
+            .find(|s| s.kind == KIND_IDX_POS && s.layer == layer as u32)
+            .ok_or_else(|| format!("prefix snapshot missing indexer positions layer {layer}"))?;
+        if s.dtype != ggml::I32 || s.bytes.len() % 4 != 0 {
+            return Err(format!(
+                "indexer positions layer {layer} are dtype {} and {} bytes",
+                s.dtype,
+                s.bytes.len()
+            ));
+        }
+        Ok(s.bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
+    pub fn ple(&self, layer: usize) -> Result<Vec<f32>, String> {
+        self.f32_section(KIND_PLE, layer)
+    }
+
     pub fn token(&self) -> Result<u32, String> {
         let s = self
             .sections
@@ -140,6 +172,12 @@ pub struct Capture {
     pub kv_v: Vec<(usize, Vec<f32>)>,
     pub gdn: Vec<(usize, Vec<f32>)>,
     pub conv: Vec<(usize, Vec<f32>)>,
+    /// Raw indexer keys and the position each one was written at. Empty on an
+    /// architecture that does not pool keys.
+    pub idx_k: Vec<(usize, Vec<f32>)>,
+    pub idx_pos: Vec<(usize, Vec<u32>)>,
+    /// Per-layer n-gram conv history. Empty where the layer has none.
+    pub ple: Vec<(usize, Vec<f32>)>,
     pub token: u32,
 }
 
@@ -157,6 +195,15 @@ impl Capture {
         }
         for (layer, vals) in &self.conv {
             sections.push(pack_f32(KIND_CONV, *layer, vals));
+        }
+        for (layer, vals) in &self.idx_k {
+            sections.push(pack_f32(KIND_IDX_K, *layer, vals));
+        }
+        for (layer, vals) in &self.idx_pos {
+            sections.push(pack_u32(KIND_IDX_POS, *layer, vals));
+        }
+        for (layer, vals) in &self.ple {
+            sections.push(pack_f32(KIND_PLE, *layer, vals));
         }
         sections.push(Section {
             kind: KIND_TOKEN,
@@ -179,6 +226,19 @@ fn pack_f32(kind: u32, layer: usize, vals: &[f32]) -> Section {
         layer: layer as u32,
         dtype: ggml::F32,
         bytes: f32_to_bytes(vals),
+    }
+}
+
+fn pack_u32(kind: u32, layer: usize, vals: &[u32]) -> Section {
+    let mut bytes = Vec::with_capacity(vals.len() * 4);
+    for v in vals {
+        bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    Section {
+        kind,
+        layer: layer as u32,
+        dtype: ggml::I32,
+        bytes,
     }
 }
 
@@ -501,6 +561,17 @@ pub struct Cache {
 
 impl Cache {
     pub fn from_env(path: &Path, gguf: &GgufFile, arch: &str) -> Option<Self> {
+        Self::open_env(path, gguf, arch, false)
+    }
+
+    /// Same directory as [`Self::from_env`], but the stored KV is f32 even
+    /// when the environment asks for pq2_0m. qwen4exp uses this: that codec
+    /// has no parity check against its attention layout.
+    pub fn from_env_f32(path: &Path, gguf: &GgufFile, arch: &str) -> Option<Self> {
+        Self::open_env(path, gguf, arch, true)
+    }
+
+    fn open_env(path: &Path, gguf: &GgufFile, arch: &str, force_f32: bool) -> Option<Self> {
         let dir = std::env::var("HOSHINO_PREFIX_CACHE").ok()?;
         if dir.is_empty() {
             return None;
@@ -515,6 +586,16 @@ impl Cache {
                 );
                 return None;
             }
+        };
+        let kv = if force_f32 {
+            if kv == KvDtype::Pq2_0m {
+                tracing::warn!(
+                    "qwen4exp prefix KV stays f32; pq2_0m is not checked for this layout"
+                );
+            }
+            KvDtype::F32
+        } else {
+            kv
         };
         let ram = (env_mb("HOSHINO_PREFIX_RAM_MB", 512) * 1024 * 1024) as usize;
         let disk = env_mb("HOSHINO_PREFIX_DISK_MB", 8192) * 1024 * 1024;
@@ -601,6 +682,9 @@ mod tests {
             kv_v: vec![(3, vals.clone())],
             gdn: vec![(0, vec![0.5, -0.25, 0.125, 1.0])],
             conv: vec![(0, vec![1.0, 2.0, 3.0, 4.0])],
+            idx_k: Vec::new(),
+            idx_pos: Vec::new(),
+            ple: Vec::new(),
             token: 42,
         }
         .snapshot(kv)
@@ -608,6 +692,27 @@ mod tests {
     }
 
     #[test]
+    fn indexer_and_ple_round_trip() {
+        let snap = Capture {
+            n_tokens: 256,
+            kv_k: Vec::new(),
+            kv_v: Vec::new(),
+            gdn: Vec::new(),
+            conv: Vec::new(),
+            idx_k: vec![(3, vec![0.25, -0.5])],
+            idx_pos: vec![(3, vec![0, 4])],
+            ple: vec![(1, vec![1.0, 2.0, 3.0])],
+            token: 7,
+        }
+        .snapshot(KvDtype::F32)
+        .unwrap();
+        let back = decode(&encode(&snap)).unwrap();
+        assert_eq!(back.idx_k(3).unwrap(), vec![0.25, -0.5]);
+        assert_eq!(back.idx_pos(3).unwrap(), vec![0, 4]);
+        assert_eq!(back.ple(1).unwrap(), vec![1.0, 2.0, 3.0]);
+        assert_eq!(back.token().unwrap(), 7);
+    }
+
     fn f32_round_trip_is_the_same_bytes() {
         let snap = sample(KvDtype::F32);
         let back = decode(&encode(&snap)).unwrap();

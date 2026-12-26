@@ -16,10 +16,10 @@
 //! scores its indexer key-pools and attends the top pools plus the incomplete
 //! tail; under the budget that is every cached token.
 
-use crate::arch::delta::{gdn_block_device, GateAct, GdnState, GdnWeights};
-use crate::arch::hc::{combine, mix_device, HcMix};
+use crate::arch::delta::{GateAct, GdnState, GdnWeights, gdn_block_device};
+use crate::arch::hc::{HcMix, combine, mix_device};
 use crate::arch::head::Head;
-use crate::arch::moe::{moe_ffn_device, MoeBanks, MoeWeights};
+use crate::arch::moe::{MoeBanks, MoeWeights, moe_ffn_device};
 use crate::arch::ple::Ple;
 use crate::arch::qwen4exp::Hparams;
 use hoshino_gguf::loader::GgufFile;
@@ -807,13 +807,11 @@ fn argmax(logits: &[f32]) -> usize {
     best_i
 }
 
-/// Host generation for qwen4exp.
-///
-/// The ternary codecs have no device matvec, so a request runs [`Trunk`]:
-/// the dense weights are decoded on the CPU and the routed experts stay
-/// mapped. Nothing is uploaded, so the report's `vram_peak_mb` stays 0.
+/// Host-scheduled generation for qwen4exp. Device work is not metered, so
+/// `vram_peak_mb` stays 0. A prefix hit skips the tokens already stepped.
 pub struct Qwen4expArch {
     trunk: Option<Trunk>,
+    prefix: Option<crate::prefix::Cache>,
     eos_id: u32,
     ctx: usize,
 }
@@ -822,13 +820,28 @@ impl Qwen4expArch {
     pub fn new(eos_id: u32) -> Self {
         Self {
             trunk: None,
+            prefix: None,
             eos_id,
             ctx: 0,
         }
     }
 
     pub fn setup(&mut self, file: &GgufFile, ctx: usize) -> Result<(), String> {
-        self.trunk = Some(Trunk::load(file)?);
+        let trunk = Trunk::load(file)?;
+        let hp = &trunk.hp;
+        let arch = format!(
+            "qwen4exp embd={} layers={} heads={} kv={} hd={} rope={} experts={} hc={}",
+            hp.n_embd,
+            hp.trunk_layers(),
+            hp.n_head,
+            hp.n_kv,
+            hp.head_dim,
+            hp.rope_dim,
+            hp.n_expert,
+            hp.hc
+        );
+        self.prefix = crate::prefix::Cache::from_env_f32(&file.path, file, &arch);
+        self.trunk = Some(trunk);
         self.ctx = ctx;
         Ok(())
     }
@@ -875,20 +888,49 @@ impl super::ModelArch for Qwen4expArch {
                 self.ctx
             ));
         }
-        let trunk = self.trunk.as_ref().ok_or("arch not set up")?;
-        let mut state = TrunkState::new(trunk);
+        let mut state = TrunkState::new(self.trunk.as_ref().ok_or("arch not set up")?);
         let mut sampler = crate::Sampler::new(options.sample.clone());
         let mut sampler_calls = 0u64;
+        let (mut resume, mut cached_tok) =
+            take_prefix(self, &mut state, prompt_ids).unwrap_or((0, None));
+        let first_forced =
+            crate::sample::reasoning_force(&[], options.reasoning_budget, options.think_end)
+                .is_some();
+        // A full hit stores the greedy argmax, not the logits. A non-greedy
+        // sample cannot use that token, so it prefills cold.
+        if !sampler.is_greedy()
+            && !first_forced
+            && resume == prompt_ids.len()
+            && !prompt_ids.is_empty()
+        {
+            state = TrunkState::new(self.trunk.as_ref().expect("arch not set up"));
+            resume = 0;
+            cached_tok = None;
+        }
+        let cached_first = if resume == prompt_ids.len() {
+            cached_tok
+        } else {
+            None
+        };
 
         let prefill_start = std::time::Instant::now();
         let mut logits = Vec::new();
-        for (pos, &token) in prompt_ids.iter().enumerate() {
-            logits = trunk.step(token, pos, &mut state)?;
+        for (pos, &token) in prompt_ids.iter().enumerate().skip(resume) {
+            logits = self
+                .trunk
+                .as_ref()
+                .expect("arch not set up")
+                .step(token, pos, &mut state)?;
+            let done = pos + 1;
+            if done.is_multiple_of(crate::prefix::GRID) {
+                store_boundary(self, &state, prompt_ids, done, argmax(&logits) as u32);
+            }
         }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
         let prompt_len = prompt_ids.len();
-        let prefill_tok_s = if prefill_ms > 0.0 {
-            prompt_len as f64 / (prefill_ms / 1000.0)
+        let computed = prompt_len - resume;
+        let prefill_tok_s = if prefill_ms > 0.0 && computed > 0 {
+            computed as f64 / (prefill_ms / 1000.0)
         } else {
             0.0
         };
@@ -909,6 +951,10 @@ impl super::ModelArch for Qwen4expArch {
                 options.think_end,
             ) {
                 forced
+            } else if step == 0
+                && let Some(tok) = cached_first
+            {
+                tok
             } else {
                 sampler_calls += 1;
                 sampler.sample(&mut logits, &history, self.eos_id)
@@ -929,7 +975,11 @@ impl super::ModelArch for Qwen4expArch {
             // The next token's logits. The first sample came from prefill,
             // so only these later steps are decode time.
             let t0 = std::time::Instant::now();
-            logits = trunk.step(tok, prompt_len + step, &mut state)?;
+            logits = self.trunk.as_ref().expect("arch not set up").step(
+                tok,
+                prompt_len + step,
+                &mut state,
+            )?;
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             decode_total_ms += ms;
             steps_timed += 1;
@@ -962,11 +1012,162 @@ impl super::ModelArch for Qwen4expArch {
             decode_tok_s,
             kv_ops: 0,
             sampler_calls,
-            prefix_cached: 0,
+            prefix_cached: resume,
             vram_peak_mb: 0.0,
             stop_reason: stop,
         })
     }
+}
+
+/// Longest grid hit, written over a fresh state. A bad snapshot is dropped.
+fn take_prefix(
+    arch: &mut Qwen4expArch,
+    state: &mut TrunkState,
+    ids: &[u32],
+) -> Option<(usize, Option<u32>)> {
+    let found = {
+        let cache = arch.prefix.as_mut()?;
+        cache.longest(ids)
+    };
+    let (n, snap) = found?;
+    let trunk = arch.trunk.as_ref()?;
+    if let Err(e) = write_prefix(state, &trunk.hp, &snap, ids) {
+        tracing::warn!(error = %e, "prefix restore failed");
+        *state = TrunkState::new(trunk);
+        return None;
+    }
+    match snap.token() {
+        Ok(tok) => Some((n, Some(tok))),
+        Err(e) => {
+            tracing::warn!(error = %e, "prefix restore failed");
+            *state = TrunkState::new(trunk);
+            None
+        }
+    }
+}
+
+fn store_boundary(arch: &mut Qwen4expArch, state: &TrunkState, ids: &[u32], n: usize, token: u32) {
+    let Some(cache) = arch.prefix.as_mut() else {
+        return;
+    };
+    let capture = match capture_prefix(state, n, token) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "prefix capture failed");
+            return;
+        }
+    };
+    cache.store_capture(ids, &capture);
+}
+
+fn capture_prefix(
+    state: &TrunkState,
+    n_tokens: usize,
+    token: u32,
+) -> Result<crate::prefix::Capture, String> {
+    let mut kv_k = Vec::new();
+    let mut kv_v = Vec::new();
+    for (layer, k) in state.k.iter().enumerate() {
+        if k.is_empty() {
+            continue;
+        }
+        kv_k.push((layer, k.clone()));
+        kv_v.push((layer, state.v[layer].clone()));
+    }
+    let mut gdn = Vec::new();
+    let mut conv = Vec::new();
+    for (layer, st) in state.gdn.iter().enumerate() {
+        if let Some(st) = st {
+            gdn.push((layer, st.s.clone()));
+            conv.push((layer, st.ring.clone()));
+        }
+    }
+    let mut idx_k = Vec::new();
+    let mut idx_pos = Vec::new();
+    for (layer, k) in state.idx_k.iter().enumerate() {
+        if k.is_empty() && state.idx_pos[layer].is_empty() {
+            continue;
+        }
+        let mut pos = Vec::with_capacity(state.idx_pos[layer].len());
+        for &p in &state.idx_pos[layer] {
+            pos.push(
+                u32::try_from(p).map_err(|_| format!("indexer position {p} does not fit u32"))?,
+            );
+        }
+        idx_k.push((layer, k.clone()));
+        idx_pos.push((layer, pos));
+    }
+    let mut ple = Vec::new();
+    for (layer, h) in state.ple.iter().enumerate() {
+        if !h.is_empty() {
+            ple.push((layer, h.clone()));
+        }
+    }
+    Ok(crate::prefix::Capture {
+        n_tokens,
+        kv_k,
+        kv_v,
+        gdn,
+        conv,
+        idx_k,
+        idx_pos,
+        ple,
+        token,
+    })
+}
+
+fn write_prefix(
+    state: &mut TrunkState,
+    hp: &Hparams,
+    snap: &crate::prefix::Snapshot,
+    ids: &[u32],
+) -> Result<(), String> {
+    let n = snap.n_tokens as usize;
+    if n > ids.len() {
+        return Err(format!("prefix is {n} tokens, the prompt is {}", ids.len()));
+    }
+    let layers = state.k.len();
+    for layer in 0..layers {
+        if hp.recurrent[layer] {
+            let s = snap.gdn(layer)?;
+            let ring = snap.conv(layer)?;
+            let st = state.gdn[layer]
+                .as_mut()
+                .ok_or_else(|| format!("recurrent layer {layer} has no state"))?;
+            if s.len() != st.s.len() || ring.len() != st.ring.len() {
+                return Err(format!("gdn layer {layer} length"));
+            }
+            st.s.clone_from(&s);
+            st.ring.clone_from(&ring);
+        } else {
+            let k = snap.kv_k(layer)?;
+            let v = snap.kv_v(layer)?;
+            let row = hp.kv_rows();
+            if k.len() != n * row || v.len() != n * row {
+                return Err(format!("kv layer {layer} length"));
+            }
+            state.k[layer] = k;
+            state.v[layer] = v;
+        }
+        if hp.compress_ratios.get(layer).copied().unwrap_or(0) > 0 {
+            let k = snap.idx_k(layer)?;
+            let pos = snap.idx_pos(layer)?;
+            if k.len() != n * hp.indexer_dim || pos.len() != n {
+                return Err(format!("indexer layer {layer} length"));
+            }
+            state.idx_k[layer] = k;
+            state.idx_pos[layer] = pos.into_iter().map(|p| p as usize).collect();
+        }
+        if !state.ple[layer].is_empty() {
+            let h = snap.ple(layer)?;
+            if h.len() != state.ple[layer].len() {
+                return Err(format!("ple layer {layer} length"));
+            }
+            state.ple[layer] = h;
+        }
+    }
+    state.tokens = ids[..n].to_vec();
+    Ok(())
 }
 
 fn dense(file: &GgufFile, name: &str, out_dim: usize, in_dim: usize) -> Result<Vec<f32>, String> {
@@ -983,6 +1184,45 @@ mod tests {
     use crate::arch::ModelArch;
 
     #[test]
+    /// A snapshot of one attention layer, plus an indexer and a PLE history,
+    /// restores onto a fresh state. The grid size is not involved: this is the
+    /// bytes, not the store.
+    #[test]
+    fn a_prefix_snapshot_restores_the_host_state() {
+        let (mut hp, _, _) = attn_case();
+        hp.compress_ratios = vec![2];
+        hp.indexer_dim = 4;
+        let state = TrunkState {
+            gdn: vec![None],
+            k: vec![vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]],
+            v: vec![vec![0.1; 8]],
+            tokens: vec![9, 10],
+            ple: vec![vec![0.2, 0.3]],
+            idx_k: vec![vec![0.5; 8]],
+            idx_pos: vec![vec![0, 1]],
+        };
+        let cap = capture_prefix(&state, 2, 11).unwrap();
+        let snap = cap.snapshot(crate::prefix::KvDtype::F32).unwrap();
+        let back = crate::prefix::decode(&crate::prefix::encode(&snap)).unwrap();
+        let mut fresh = TrunkState {
+            gdn: vec![None],
+            k: vec![Vec::new()],
+            v: vec![Vec::new()],
+            tokens: Vec::new(),
+            ple: vec![vec![0.0; 2]],
+            idx_k: vec![Vec::new()],
+            idx_pos: vec![Vec::new()],
+        };
+        write_prefix(&mut fresh, &hp, &back, &[9, 10]).unwrap();
+        assert_eq!(fresh.k, state.k);
+        assert_eq!(fresh.v, state.v);
+        assert_eq!(fresh.idx_k, state.idx_k);
+        assert_eq!(fresh.idx_pos, state.idx_pos);
+        assert_eq!(fresh.ple, state.ple);
+        assert_eq!(fresh.tokens, vec![9, 10]);
+        assert_eq!(back.token().unwrap(), 11);
+    }
+
     fn an_empty_prompt_is_refused() {
         let mut arch = Qwen4expArch::new(1);
         let err = arch.generate(&[], 1, true).unwrap_err();

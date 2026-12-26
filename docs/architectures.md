@@ -54,7 +54,9 @@ that architecture and its experts are what the streaming work is for:
   `Qwen4expArch` runs that trunk through
   `load_arch`. Routed experts stay mapped and are prefetched before the step
   reads the first of them. The router file pages are pinned with `mlock2`;
-  an expert is pinned one at a time, not the bank. The engram table
+  an expert is pinned one at a time, not the bank. `HOSHINO_PREFIX_CACHE`
+  resumes a qwen4exp prompt on a 256-token boundary; the stored KV is f32.
+  The engram table
   (`per_layer_token_embd`) stays in
   host RAM and is read by window.
 - A token's hyper-connection mix, its gated DeltaNet, its FFN and its

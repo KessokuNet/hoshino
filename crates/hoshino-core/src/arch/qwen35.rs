@@ -696,6 +696,9 @@ impl Inference {
             kv_v,
             gdn,
             conv,
+            idx_k: Vec::new(),
+            idx_pos: Vec::new(),
+            ple: Vec::new(),
             token: self.read_tok(),
         })
     }
