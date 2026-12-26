@@ -11,10 +11,11 @@
 //! tile-quant schemes that library implements.
 
 use crate::blocks::{
-    ggml, P5_1_BLOCK_BYTES, PQ2_0M_BLOCK_BYTES, PQ2_0_BLOCK_BYTES, Q2_0_BLOCK_BYTES,
+    EQ1_BLOCK_BYTES, EQ2_BLOCK_BYTES, EQ3_BLOCK_BYTES, EQ4_BLOCK_BYTES, EQ6_BLOCK_BYTES,
+    EQ8_BLOCK_BYTES, P5_1_BLOCK_BYTES, PQ2_0_BLOCK_BYTES, PQ2_0M_BLOCK_BYTES, Q2_0_BLOCK_BYTES,
     Q4_0_BLOCK_BYTES, Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES,
-    QK2_0, QK4_0, QK8_0, QK_K, QK_P5_1, QK_PQ2_0, QK_PQ2_0M, QK_T3_2, QK_U27_1, QK_U81_1,
-    T3_2_BLOCK_BYTES, U27_1_BLOCK_BYTES, U81_1_BLOCK_BYTES,
+    QK_EQ, QK_K, QK_P5_1, QK_PQ2_0, QK_PQ2_0M, QK_T3_2, QK_U27_1, QK_U81_1, QK2_0, QK4_0, QK8_0,
+    T3_2_BLOCK_BYTES, U27_1_BLOCK_BYTES, U81_1_BLOCK_BYTES, ggml,
 };
 
 /// A packed weight format: `ggml_type` id, name, and its block geometry.
@@ -46,6 +47,14 @@ impl QuantFormat {
     pub const U27_1: Self = Self::new(ggml::U27_1, "U27_1", QK_U27_1, U27_1_BLOCK_BYTES);
     pub const T3_2: Self = Self::new(ggml::T3_2, "T3_2", QK_T3_2, T3_2_BLOCK_BYTES);
     pub const U81_1: Self = Self::new(ggml::U81_1, "U81_1", QK_U81_1, U81_1_BLOCK_BYTES);
+    /// Magnitude Elastic trellis. The host oracle decodes these. The device
+    /// matvec does not run them yet.
+    pub const EQ1: Self = Self::new(ggml::EQ1, "EQ1", QK_EQ, EQ1_BLOCK_BYTES);
+    pub const EQ2: Self = Self::new(ggml::EQ2, "EQ2", QK_EQ, EQ2_BLOCK_BYTES);
+    pub const EQ3: Self = Self::new(ggml::EQ3, "EQ3", QK_EQ, EQ3_BLOCK_BYTES);
+    pub const EQ4: Self = Self::new(ggml::EQ4, "EQ4", QK_EQ, EQ4_BLOCK_BYTES);
+    pub const EQ6: Self = Self::new(ggml::EQ6, "EQ6", QK_EQ, EQ6_BLOCK_BYTES);
+    pub const EQ8: Self = Self::new(ggml::EQ8, "EQ8", QK_EQ, EQ8_BLOCK_BYTES);
     /// KV-cache codec. Absent from [`Self::from_kind`]: a model weight of this
     /// type is not a matvec the kernels can run.
     pub const PQ2_0M: Self = Self::new(ggml::PQ2_0M, "PQ2_0M", QK_PQ2_0M, PQ2_0M_BLOCK_BYTES);
@@ -81,6 +90,12 @@ impl QuantFormat {
             ggml::U27_1 => Some(Self::U27_1),
             ggml::T3_2 => Some(Self::T3_2),
             ggml::U81_1 => Some(Self::U81_1),
+            ggml::EQ1 => Some(Self::EQ1),
+            ggml::EQ2 => Some(Self::EQ2),
+            ggml::EQ3 => Some(Self::EQ3),
+            ggml::EQ4 => Some(Self::EQ4),
+            ggml::EQ6 => Some(Self::EQ6),
+            ggml::EQ8 => Some(Self::EQ8),
             _ => None,
         }
     }
@@ -150,6 +165,12 @@ mod tests {
             QuantFormat::U27_1,
             QuantFormat::T3_2,
             QuantFormat::U81_1,
+            QuantFormat::EQ1,
+            QuantFormat::EQ2,
+            QuantFormat::EQ3,
+            QuantFormat::EQ4,
+            QuantFormat::EQ6,
+            QuantFormat::EQ8,
         ] {
             assert_eq!(QuantFormat::from_kind(fmt.kind), Some(fmt));
         }

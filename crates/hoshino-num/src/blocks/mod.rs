@@ -3,13 +3,14 @@
 //! word type the device kernels read through.
 //!
 //! Each format lives in its own module (`q4_k`, `q5_k`, `q6_k`, `q8_0`,
-//! `q4_0`, `q2_0`, `pq2_0`, `pq2_0m`, `p5_1`, `t3_2`, `u27_1`, `u81_1`) holding its block size and
+//! `q4_0`, `q2_0`, `pq2_0`, `pq2_0m`, `p5_1`, `t3_2`, `u27_1`, `u81_1`, `eq`) holding its block size and
 //! offsets, its host `dequant_*` oracle and, for the weight formats, its device
 //! word. `pq2_0m` is the KV-cache codec and has no device word. Constants are
 //! shared, so the layout table exists once.
 
 use crate::floats::{bf16_at, f16_at, f32_at};
 
+pub mod eq;
 pub mod p5_1;
 pub mod pq2_0;
 pub mod pq2_0m;
@@ -23,6 +24,7 @@ pub mod t3_2;
 pub mod u27_1;
 pub mod u81_1;
 
+pub use eq::*;
 pub use p5_1::*;
 pub use pq2_0::*;
 pub use pq2_0m::*;
@@ -62,6 +64,13 @@ pub mod ggml {
     pub const U27_1: u32 = 66;
     /// TernaryNet fork U81_1: 81-level weights, one scale, routed experts only.
     pub const U81_1: u32 = 68;
+    /// Magnitude Elastic trellis. Private ids, 256 weights, one UE4M3 scale.
+    pub const EQ1: u32 = 10101;
+    pub const EQ2: u32 = 10102;
+    pub const EQ3: u32 = 10103;
+    pub const EQ4: u32 = 10104;
+    pub const EQ6: u32 = 10106;
+    pub const EQ8: u32 = 10108;
     /// Scalar integer kinds, stored one value per element like F32.
     pub const I8: u32 = 24;
     pub const I16: u32 = 25;
@@ -83,6 +92,7 @@ pub fn elems_per_block(kind: u32) -> Option<usize> {
         ggml::T3_2 => Some(QK_T3_2),
         ggml::U27_1 => Some(QK_U27_1),
         ggml::U81_1 => Some(QK_U81_1),
+        ggml::EQ1 | ggml::EQ2 | ggml::EQ3 | ggml::EQ4 | ggml::EQ6 | ggml::EQ8 => Some(QK_EQ),
         ggml::Q4_K | ggml::Q5_K | ggml::Q6_K => Some(QK_K),
         _ => None,
     }
@@ -107,6 +117,12 @@ pub fn block_bytes(kind: u32) -> Option<usize> {
         ggml::T3_2 => Some(T3_2_BLOCK_BYTES),
         ggml::U27_1 => Some(U27_1_BLOCK_BYTES),
         ggml::U81_1 => Some(U81_1_BLOCK_BYTES),
+        ggml::EQ1 => Some(EQ1_BLOCK_BYTES),
+        ggml::EQ2 => Some(EQ2_BLOCK_BYTES),
+        ggml::EQ3 => Some(EQ3_BLOCK_BYTES),
+        ggml::EQ4 => Some(EQ4_BLOCK_BYTES),
+        ggml::EQ6 => Some(EQ6_BLOCK_BYTES),
+        ggml::EQ8 => Some(EQ8_BLOCK_BYTES),
         ggml::Q4_K => Some(Q4_K_BLOCK_BYTES),
         ggml::Q5_K => Some(Q5_K_BLOCK_BYTES),
         ggml::Q6_K => Some(Q6_K_BLOCK_BYTES),
@@ -136,6 +152,21 @@ pub fn scale_min_k4(scales: &[u8], j: usize) -> (u8, u8) {
         let d = (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4);
         let m = (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4);
         (d, m)
+    }
+}
+
+fn dequant_eq_row(
+    bytes: &[u8],
+    out: &mut [f32],
+    decode: fn(&[u8], &mut [f32]),
+    block_bytes: usize,
+) {
+    let n = out.len() / QK_EQ;
+    for (i, c) in bytes[..n * block_bytes]
+        .chunks_exact(block_bytes)
+        .enumerate()
+    {
+        decode(c, &mut out[i * QK_EQ..(i + 1) * QK_EQ]);
     }
 }
 
@@ -240,6 +271,12 @@ pub fn dequant_row(kind: u32, bytes: &[u8], in_dim: usize) -> Result<Vec<f32>, S
                 dequant_u81_1(c, &mut out[i * QK_U81_1..(i + 1) * QK_U81_1]);
             }
         }
+        ggml::EQ1 => dequant_eq_row(bytes, &mut out, dequant_eq1, EQ1_BLOCK_BYTES),
+        ggml::EQ2 => dequant_eq_row(bytes, &mut out, dequant_eq2, EQ2_BLOCK_BYTES),
+        ggml::EQ3 => dequant_eq_row(bytes, &mut out, dequant_eq3, EQ3_BLOCK_BYTES),
+        ggml::EQ4 => dequant_eq_row(bytes, &mut out, dequant_eq4, EQ4_BLOCK_BYTES),
+        ggml::EQ6 => dequant_eq_row(bytes, &mut out, dequant_eq6, EQ6_BLOCK_BYTES),
+        ggml::EQ8 => dequant_eq_row(bytes, &mut out, dequant_eq8, EQ8_BLOCK_BYTES),
         ggml::Q4_K => {
             for (i, c) in bytes[..need].chunks_exact(Q4_K_BLOCK_BYTES).enumerate() {
                 dequant_q4_k(c, &mut out[i * QK_K..(i + 1) * QK_K]);
