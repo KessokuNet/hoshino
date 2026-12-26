@@ -64,7 +64,7 @@ pub const PLANNED: &[Planned] = &[
     },
     Planned {
         name: "qwen4exp",
-        needs: "hyper-connections, per-layer n-gram embeddings, and the lightning indexer; infr itself refuses this off CPU",
+        needs: "a device forward and a load_arch arm; the host trunk already steps one token",
     },
     Planned {
         name: "gemma3",

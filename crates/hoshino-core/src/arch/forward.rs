@@ -10,14 +10,14 @@
 //! The per-layer n-gram embedding runs on the layers that carry one, before
 //! that layer's mix: a hash of the token window gathers rows of
 //! `per_layer_token_embd`, and the gated value plus a dilated depthwise conv
-//! are added onto the residual. The lightning indexer scores a top-k of keys
-//! before a full-attention layer reads them, and it has no host reference yet,
-//! so a file that names one refuses to load instead of attending every key.
+//! are added onto the residual. A full-attention layer with a compress ratio
+//! scores its indexer key-pools and attends the top pools plus the incomplete
+//! tail; under the budget that is every cached token.
 
-use crate::arch::delta::{gdn_block, GateAct, GdnState, GdnWeights};
-use crate::arch::hc::{combine, mix, HcMix};
+use crate::arch::delta::{GateAct, GdnState, GdnWeights, gdn_block};
+use crate::arch::hc::{HcMix, combine, mix};
 use crate::arch::head::Head;
-use crate::arch::moe::{moe_ffn, MoeBanks, MoeWeights};
+use crate::arch::moe::{MoeBanks, MoeWeights, moe_ffn};
 use crate::arch::ple::Ple;
 use crate::arch::qwen4exp::Hparams;
 use hoshino_gguf::loader::GgufFile;
@@ -35,6 +35,13 @@ pub struct TrunkState {
     /// Conv history of each trunk layer's PLE, oldest step first. Empty where
     /// the layer has none.
     ple: Vec<Vec<f32>>,
+    /// Raw indexer keys, `[tokens, indexer_dim]`, one entry per trunk layer.
+    /// Pooling, the norm and RoPE happen when the pool is scored, so the
+    /// stored key has none of them. Empty where the layer does not pool.
+    idx_k: Vec<Vec<f32>>,
+    /// Position each raw indexer key was written at. A pool rotates at its
+    /// first member's position.
+    idx_pos: Vec<Vec<usize>>,
 }
 
 impl TrunkState {
@@ -50,6 +57,8 @@ impl TrunkState {
             k: vec![Vec::new(); model.hp.trunk_layers()],
             v: vec![Vec::new(); model.hp.trunk_layers()],
             tokens: Vec::new(),
+            idx_k: vec![Vec::new(); model.hp.trunk_layers()],
+            idx_pos: vec![Vec::new(); model.hp.trunk_layers()],
             ple: model
                 .ple
                 .iter()
@@ -66,8 +75,16 @@ impl TrunkState {
     /// Drop the cached keys and values. The DeltaNet state is left alone: it
     /// carries the sequence, and clearing it is a new sequence.
     pub fn clear_cache(&mut self) {
-        for cache in self.k.iter_mut().chain(self.v.iter_mut()) {
+        for cache in self
+            .k
+            .iter_mut()
+            .chain(self.v.iter_mut())
+            .chain(self.idx_k.iter_mut())
+        {
             cache.clear();
+        }
+        for pos in &mut self.idx_pos {
+            pos.clear();
         }
     }
 }
@@ -102,22 +119,16 @@ pub struct Trunk {
     banks: Vec<MoeBanks>,
     /// `Some` on the single layer that carries the per-layer embedding.
     ple: Vec<Option<Ple>>,
+    /// `Some` on a full-attention layer whose compress ratio pools keys.
+    indexer: Vec<Option<IndexerWeights>>,
     head_mix: HcMix,
     head: Head,
 }
 
 impl Trunk {
-    /// Load the trunk. Refuses a file whose header names a lightning indexer,
-    /// because this step cannot score one yet and a token produced without it
-    /// would not be the model's.
+    /// Load the trunk.
     pub fn load(file: &GgufFile) -> Result<Self, String> {
         let hp = Hparams::from_gguf(file)?;
-        if hp.indexer_heads > 0 {
-            return Err(format!(
-                "qwen4exp lightning indexer has {} heads, and this step does not run it yet",
-                hp.indexer_heads
-            ));
-        }
         let layers = hp.trunk_layers();
 
         let emb_info = file
@@ -133,6 +144,7 @@ impl Trunk {
         let mut moe = Vec::with_capacity(layers);
         let mut banks = Vec::with_capacity(layers);
         let mut ple = Vec::with_capacity(layers);
+        let mut indexer = Vec::with_capacity(layers);
         for layer in 0..layers {
             gdn.push(
                 hp.recurrent[layer]
@@ -176,6 +188,16 @@ impl Trunk {
             } else {
                 None
             });
+            indexer.push(if hp.compress_ratios[layer] > 0 {
+                Some(IndexerWeights::load(
+                    file,
+                    layer,
+                    &hp,
+                    hp.compress_ratios[layer],
+                )?)
+            } else {
+                None
+            });
         }
         if ple.iter().all(Option::is_none) && !hp.ple_layers.is_empty() {
             return Err(format!(
@@ -195,6 +217,7 @@ impl Trunk {
             moe,
             banks,
             ple,
+            indexer,
         })
     }
 
@@ -267,6 +290,16 @@ impl Trunk {
             let w = self.attn[layer]
                 .as_ref()
                 .expect("an attention layer has its weights");
+            let keep = match &self.indexer[layer] {
+                Some(ix) => Some(ix.select(
+                    &attn.dst,
+                    &mut state.idx_k[layer],
+                    &mut state.idx_pos[layer],
+                    pos,
+                    &self.hp,
+                )?),
+                None => None,
+            };
             attention(
                 &attn.dst,
                 w,
@@ -274,6 +307,7 @@ impl Trunk {
                 &mut state.v[layer],
                 &self.hp,
                 pos,
+                keep.as_deref(),
             )?
         };
         combine(
@@ -317,6 +351,102 @@ impl AttnWeights {
 
 /// One full-attention layer: project, RMS-norm and partially rotate q and k,
 /// attend over the cache, gate per head, project back.
+/// One full-attention layer's lightning indexer: a few short heads whose
+/// rectified dots pick which key-pools the attention may read.
+struct IndexerWeights {
+    /// `[heads * dim, n_embd]`.
+    q: Vec<f32>,
+    /// `[dim, n_embd]`. The raw key; the pool mean is what gets normalized.
+    k: Vec<f32>,
+    q_norm: Vec<f32>,
+    k_norm: Vec<f32>,
+    /// Cells in one pool. The header's compress ratio for this layer.
+    kpool: usize,
+}
+
+impl IndexerWeights {
+    fn load(file: &GgufFile, layer: usize, hp: &Hparams, kpool: usize) -> Result<Self, String> {
+        if hp.rope_dim > hp.indexer_dim {
+            return Err(format!(
+                "rope.dimension_count {} does not fit the indexer key length {}",
+                hp.rope_dim, hp.indexer_dim
+            ));
+        }
+        let p = |s: &str| format!("blk.{layer}.{s}");
+        let q_rows = hp.indexer_heads * hp.indexer_dim;
+        Ok(Self {
+            q: dense(file, &p("indexer.q_proj.weight"), q_rows, hp.n_embd)?,
+            k: dense(file, &p("indexer.k_proj.weight"), hp.indexer_dim, hp.n_embd)?,
+            q_norm: dense(file, &p("indexer.q_norm.weight"), hp.indexer_dim, 1)?,
+            k_norm: dense(file, &p("indexer.k_norm.weight"), hp.indexer_dim, 1)?,
+            kpool,
+        })
+    }
+
+    /// Append this token's raw key and return the cache rows attention may
+    /// read. Pools are means of `kpool` consecutive raw keys, normalized and
+    /// rotated at the first member's position; the incomplete tail is kept
+    /// whole, and the rest is the top `top_k / kpool` pools by rectified score.
+    fn select(
+        &self,
+        x: &[f32],
+        raw: &mut Vec<f32>,
+        positions: &mut Vec<usize>,
+        pos: usize,
+        hp: &Hparams,
+    ) -> Result<Vec<usize>, String> {
+        let dim = hp.indexer_dim;
+        let heads = hp.indexer_heads;
+        let mut q = vec![0.0f32; heads * dim];
+        matvec(&self.q, x, &mut q, heads * dim, hp.n_embd);
+        rms_norm_heads(&mut q, heads, dim, &self.q_norm, hp.eps);
+        rope_tail(&mut q, heads, dim, hp.rope_dim, pos, hp.rope_base);
+
+        let mut k = vec![0.0f32; dim];
+        matvec(&self.k, x, &mut k, dim, hp.n_embd);
+        raw.extend_from_slice(&k);
+        positions.push(pos);
+        let n_tokens = positions.len();
+        if raw.len() != n_tokens * dim {
+            return Err(format!(
+                "indexer cache has {} values for {n_tokens} keys of {dim}",
+                raw.len()
+            ));
+        }
+
+        let n_pool = n_tokens / self.kpool;
+        let mut scores = Vec::with_capacity(n_pool);
+        for p in 0..n_pool {
+            let mut mean = vec![0.0f32; dim];
+            for t in 0..self.kpool {
+                let base = (p * self.kpool + t) * dim;
+                for d in 0..dim {
+                    mean[d] += raw[base + d];
+                }
+            }
+            let inv = 1.0 / self.kpool as f32;
+            for v in &mut mean {
+                *v *= inv;
+            }
+            rms_norm_heads(&mut mean, 1, dim, &self.k_norm, hp.eps);
+            rope_tail(
+                &mut mean,
+                1,
+                dim,
+                hp.rope_dim,
+                positions[p * self.kpool],
+                hp.rope_base,
+            );
+            scores.push(rectified_score(&q, &mean, heads, dim));
+        }
+        let keep = kept_cells(&scores, n_tokens, self.kpool, hp.indexer_top_k);
+        if keep.is_empty() {
+            return Err("the indexer kept no keys".into());
+        }
+        Ok(keep)
+    }
+}
+
 fn attention(
     x: &[f32],
     w: &AttnWeights,
@@ -324,6 +454,7 @@ fn attention(
     v_cache: &mut Vec<f32>,
     hp: &Hparams,
     pos: usize,
+    keep: Option<&[usize]>,
 ) -> Result<Vec<f32>, String> {
     let q_rows = hp.q_rows();
     let mut q_gate = vec![0.0f32; 2 * q_rows];
@@ -361,11 +492,28 @@ fn attention(
 
     let scale = 1.0 / (hp.head_dim as f32).sqrt();
     let group = hp.n_head / hp.n_kv;
+    // `None` is a layer with no indexer, so every cached token is visible.
+    // A selection replaces the causal mask: the reference drops the kq mask
+    // once the pools have been chosen.
+    let mut attend = vec![true; tokens];
+    if let Some(keep) = keep {
+        attend.fill(false);
+        for &t in keep {
+            if t >= tokens {
+                return Err(format!("indexer kept token {t} of {tokens}"));
+            }
+            attend[t] = true;
+        }
+    }
     let mut ctx = vec![0.0f32; q_rows];
     for h in 0..hp.n_head {
         let kv = h / group;
         let mut scores = vec![0.0f32; tokens];
         for t in 0..tokens {
+            if !attend[t] {
+                scores[t] = f32::NEG_INFINITY;
+                continue;
+            }
             let mut dot = 0.0f32;
             for d in 0..hp.head_dim {
                 dot += q[h * hp.head_dim + d] * k_cache[t * hp.kv_rows() + kv * hp.head_dim + d];
@@ -445,6 +593,38 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// `sum_h relu(q_h · k) / sqrt(dim)`. The reference fills every lightning
+/// indexer head-weight with that scale and sums the rectified dots.
+fn rectified_score(q: &[f32], k: &[f32], n_heads: usize, dim: usize) -> f32 {
+    let scale = 1.0 / (dim as f32).sqrt();
+    let mut score = 0.0f32;
+    for h in 0..n_heads {
+        let mut dot = 0.0f32;
+        for d in 0..dim {
+            dot += q[h * dim + d] * k[d];
+        }
+        score += scale * dot.max(0.0);
+    }
+    score
+}
+
+/// Cache rows to attend: every cell of the highest-scoring complete pools,
+/// plus the incomplete tail. `scores` has one entry per pool (`n_tokens / kpool`).
+/// A tied score keeps the earlier pool.
+fn kept_cells(scores: &[f32], n_tokens: usize, kpool: usize, top_k: usize) -> Vec<usize> {
+    let n_pool = n_tokens / kpool;
+    let n_keep = n_pool.min(top_k / kpool);
+    let mut order: Vec<usize> = (0..n_pool).collect();
+    order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then(a.cmp(&b)));
+    let mut keep = Vec::with_capacity(n_keep * kpool + kpool);
+    for &p in order.iter().take(n_keep) {
+        keep.extend(p * kpool..(p + 1) * kpool);
+    }
+    keep.extend(n_pool * kpool..n_tokens);
+    keep.sort_unstable();
+    keep
+}
+
 fn matvec(w: &[f32], x: &[f32], out: &mut [f32], rows: usize, cols: usize) {
     for r in 0..rows {
         let row = &w[r * cols..(r + 1) * cols];
@@ -493,17 +673,7 @@ mod tests {
             return;
         }
         let file = hoshino_gguf::open_gguf(path).unwrap();
-        let trunk = match Trunk::load(&file) {
-            Ok(trunk) => trunk,
-            Err(err) => {
-                assert!(
-                    err.contains("does not run it yet"),
-                    "loading failed for a reason other than the missing pieces: {err}"
-                );
-                eprintln!("trunk step refuses this file, as it should: {err}");
-                return;
-            }
-        };
+        let trunk = Trunk::load(&file).unwrap();
         let mut state = TrunkState::new(&trunk);
         let logits = trunk.step(1, 0, &mut state).unwrap();
         assert_eq!(logits.len(), trunk.hp.n_vocab);
@@ -512,5 +682,26 @@ mod tests {
             "a logit is not finite"
         );
         assert!(logits.iter().any(|v| v.abs() > 1e-6), "every logit is zero");
+    }
+
+    #[test]
+    fn the_indexer_keeps_the_top_pools_and_the_incomplete_tail() {
+        // Four pools of two, budget for two pools. The lowest two drop; a
+        // fifth token has no complete pool and stays.
+        let scores = [0.2f32, 1.5, 0.4, 0.9];
+        assert_eq!(kept_cells(&scores, 8, 2, 4), vec![2, 3, 6, 7]);
+        assert_eq!(kept_cells(&scores, 9, 2, 4), vec![2, 3, 6, 7, 8]);
+        // Under the budget every pool fits, so nothing is dropped.
+        assert_eq!(kept_cells(&scores, 8, 2, 8), vec![0, 1, 2, 3, 4, 5, 6, 7]);
+        // Equal scores keep the earlier pool.
+        assert_eq!(kept_cells(&[1.0, 1.0], 4, 2, 2), vec![0, 1]);
+    }
+
+    #[test]
+    fn a_negative_head_dot_does_not_score() {
+        // dim 1, scale 1. Head 0 dots to 6, head 1 to -3, and only the
+        // rectified 6 remains.
+        assert_eq!(rectified_score(&[2.0, -1.0], &[3.0], 2, 1), 6.0);
+        assert_eq!(rectified_score(&[-1.0], &[3.0], 1, 1), 0.0);
     }
 }

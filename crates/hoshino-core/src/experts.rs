@@ -14,7 +14,7 @@
 //! the expert occupies in that tensor, or `-1` when it lives in the other one.
 //! An expert is in exactly one of the two.
 
-use hoshino_gguf::loader::{GgufFile, Mapped};
+use hoshino_gguf::loader::{GgufFile, Mapped, TensorInfo};
 use hoshino_num::{block_bytes, elems_per_block};
 
 /// Where one expert's rows sit inside its group.
@@ -59,31 +59,31 @@ impl ExpertGroup {
         let info = file
             .tensor(tensor)
             .ok_or_else(|| format!("tensor {tensor} not found"))?;
-        if info.shape.len() != 3 {
-            return Err(format!(
-                "{tensor} has shape {:?}, expected [cols, rows, experts]",
-                info.shape
-            ));
-        }
-        let cols = info.shape[0] as usize;
-        let rows = info.shape[1] as usize;
-        // The third dimension is how many experts this half stores, not how
-        // many the router has: the other half holds the rest.
-        let stored = info.shape[2] as usize;
-        let row_bytes = row_bytes_of(info.kind, cols)?;
-        let slice = row_bytes
-            .checked_mul(rows)
-            .ok_or_else(|| format!("{tensor} expert slice overflows"))?;
-        if slice
-            .checked_mul(stored)
-            .is_none_or(|n| n as u64 != info.size)
-        {
-            return Err(format!(
-                "{tensor} is {} bytes, not {stored} experts of {rows} x {row_bytes}",
-                info.size
-            ));
-        }
+        let (rows, cols, stored, row_bytes) = group_shape(tensor, info)?;
         let row_of = read_row_map(file, map_tensor, n_expert, stored)?;
+        Self::from_parts(file, info, row_of, rows, cols, row_bytes)
+    }
+
+    /// The whole bank in one tensor, expert `e` at row `e`. A layer that does
+    /// not split its experts ships no index map, because there is nothing to
+    /// record.
+    pub fn open_identity(file: &GgufFile, tensor: &str) -> Result<Self, String> {
+        let info = file
+            .tensor(tensor)
+            .ok_or_else(|| format!("tensor {tensor} not found"))?;
+        let (rows, cols, stored, row_bytes) = group_shape(tensor, info)?;
+        let row_of = (0..stored).map(Some).collect();
+        Self::from_parts(file, info, row_of, rows, cols, row_bytes)
+    }
+
+    fn from_parts(
+        file: &GgufFile,
+        info: &TensorInfo,
+        row_of: Vec<Option<usize>>,
+        rows: usize,
+        cols: usize,
+        row_bytes: usize,
+    ) -> Result<Self, String> {
         Ok(Self {
             map: file.map_at(info.offset, info.size)?,
             row_of,
@@ -139,9 +139,8 @@ impl ExpertGroup {
 /// Both halves of one projection: the bulk tensor and the frequent-expert one.
 pub struct ExpertBank {
     pub lo: ExpertGroup,
-    /// The frequent-expert codec. T-Qwen4 ships it on 29 of the 40 trunk
-    /// blocks and keeps all 256 experts in `lo` on the rest, so an absent half
-    /// is ordinary: it holds no expert rather than an empty group.
+    /// The frequent-expert codec. Absent on a layer that keeps every expert
+    /// in `lo`; that layer also omits the index map, and expert `e` is row `e`.
     pub hi: Option<ExpertGroup>,
 }
 
@@ -157,17 +156,26 @@ impl ExpertBank {
             stem.replacen("ffn_gate_exps", "ffn_gu_map", 1)
                 .replacen("ffn_up_exps", "ffn_gu_map", 1)
         };
+        let weight = format!("{stem}.weight");
+        let map_lo = format!("{map}_lo.weight");
+        // No map and no hi half: the tensor is the whole bank, in expert order.
+        if file.tensor(&map_lo).is_none() {
+            if file.tensor(&format!("{stem}_hi.weight")).is_some() {
+                return Err(format!(
+                    "{stem} has a hi half but no {map_lo} to say which expert lives where"
+                ));
+            }
+            return Ok(Self {
+                lo: ExpertGroup::open_identity(file, &weight)?,
+                hi: None,
+            });
+        }
         let n_expert = file
-            .tensor(&format!("{map}_lo.weight"))
+            .tensor(&map_lo)
             .map(|t| (t.size / 4) as usize)
-            .ok_or_else(|| format!("tensor {map}_lo.weight not found"))?;
+            .ok_or_else(|| format!("tensor {map_lo} not found"))?;
         Ok(Self {
-            lo: ExpertGroup::open(
-                file,
-                &format!("{stem}.weight"),
-                &format!("{map}_lo.weight"),
-                n_expert,
-            )?,
+            lo: ExpertGroup::open(file, &weight, &map_lo, n_expert)?,
             hi: if file.tensor(&format!("{stem}_hi.weight")).is_some() {
                 Some(ExpertGroup::open(
                     file,
@@ -211,6 +219,36 @@ impl ExpertBank {
             None => Ok(()),
         }
     }
+}
+
+/// `(rows, cols, stored, row_bytes)` of one expert-group tensor.
+///
+/// The third dimension is how many experts this half stores, not how many
+/// the router has: the other half holds the rest.
+fn group_shape(tensor: &str, info: &TensorInfo) -> Result<(usize, usize, usize, usize), String> {
+    if info.shape.len() != 3 {
+        return Err(format!(
+            "{tensor} has shape {:?}, expected [cols, rows, experts]",
+            info.shape
+        ));
+    }
+    let cols = info.shape[0] as usize;
+    let rows = info.shape[1] as usize;
+    let stored = info.shape[2] as usize;
+    let row_bytes = row_bytes_of(info.kind, cols)?;
+    let slice = row_bytes
+        .checked_mul(rows)
+        .ok_or_else(|| format!("{tensor} expert slice overflows"))?;
+    if slice
+        .checked_mul(stored)
+        .is_none_or(|n| n as u64 != info.size)
+    {
+        return Err(format!(
+            "{tensor} is {} bytes, not {stored} experts of {rows} x {row_bytes}",
+            info.size
+        ));
+    }
+    Ok((rows, cols, stored, row_bytes))
 }
 
 fn row_bytes_of(kind: u32, cols: usize) -> Result<usize, String> {
@@ -285,5 +323,25 @@ mod tests {
             row_bytes_of(hoshino_num::ggml::T3_2, 2048).unwrap(),
             4 * 108
         );
+    }
+
+    /// Block 24 stores every gate expert in one tensor and ships no index map.
+    #[test]
+    #[ignore = "needs the T-Qwen4 GGUF"]
+    fn a_layer_without_a_gate_map_keeps_experts_in_order() {
+        let path = std::path::Path::new(
+            "/mnt/scratch/hf/hub/TQwen4/T-Qwen4-35B-A3B-8.9GB-00001-of-00002.gguf",
+        );
+        if !path.exists() {
+            eprintln!("skipping: {path:?} is not here");
+            return;
+        }
+        let file = hoshino_gguf::open_gguf(path).unwrap();
+        let gate = ExpertBank::open(&file, "blk.24.ffn_gate_exps").unwrap();
+        assert!(gate.hi.is_none());
+        let row = gate.lo.slice(3).unwrap();
+        assert_eq!(row.offset, 3 * row.bytes);
+        assert!(gate.lo.slice(255).is_some());
+        assert!(gate.lo.slice(256).is_none());
     }
 }

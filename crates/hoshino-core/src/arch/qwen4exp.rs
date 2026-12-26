@@ -64,6 +64,9 @@ pub struct Hparams {
     pub indexer_heads: usize,
     pub indexer_dim: usize,
     pub indexer_top_k: usize,
+    /// Cells per indexer key-pool (`attention.compress_ratios`), one entry per
+    /// block. Zero on a layer that attends every key.
+    pub compress_ratios: Vec<usize>,
     /// Trailing blocks that are next-token-prediction heads, not trunk layers.
     pub nextn_layers: usize,
     pub n_vocab: usize,
@@ -93,8 +96,8 @@ impl Hparams {
         let inner = need_u64(md, "qwen4exp.ssm.inner_size")? as usize;
         let interval = need_u64(md, "qwen4exp.full_attention_interval")? as usize;
         let hc = opt_u64(md, "qwen4exp.hyper_connection.count").unwrap_or(HC as u64) as usize;
-        let hc_low_rank =
-            opt_u64(md, "qwen4exp.hyper_connection.low_rank").unwrap_or(HC_LOW_RANK as u64) as usize;
+        let hc_low_rank = opt_u64(md, "qwen4exp.hyper_connection.low_rank")
+            .unwrap_or(HC_LOW_RANK as u64) as usize;
         let rope_dim = need_u64(md, "qwen4exp.rope.dimension_count")? as usize;
         let rope_base = opt_f32(md, "qwen4exp.rope.freq_base").unwrap_or(10_000_000.0);
         let eps = opt_f32(md, "qwen4exp.attention.layer_norm_rms_epsilon").unwrap_or(1e-6);
@@ -104,9 +107,11 @@ impl Hparams {
         let n_ff_shexp = need_u64(md, "qwen4exp.expert_shared_feed_forward_length")? as usize;
         let time_step_rank = need_u64(md, "qwen4exp.ssm.time_step_rank")? as usize;
         let conv_kernel = need_u64(md, "qwen4exp.ssm.conv_kernel")? as usize;
-        let pli_dim = opt_u64(md, "qwen4exp.embedding_length_per_layer_input").unwrap_or(0) as usize;
+        let pli_dim =
+            opt_u64(md, "qwen4exp.embedding_length_per_layer_input").unwrap_or(0) as usize;
         let nextn_layers = opt_u64(md, "qwen4exp.nextn_predict_layers").unwrap_or(0) as usize;
-        let indexer_heads = opt_u64(md, "qwen4exp.attention.indexer.head_count").unwrap_or(0) as usize;
+        let indexer_heads =
+            opt_u64(md, "qwen4exp.attention.indexer.head_count").unwrap_or(0) as usize;
         let indexer_dim =
             opt_u64(md, "qwen4exp.attention.indexer.key_length").unwrap_or(0) as usize;
         let indexer_top_k = opt_u64(md, "qwen4exp.attention.indexer.top_k").unwrap_or(0) as usize;
@@ -161,6 +166,46 @@ impl Hparams {
             .map(|v| v as usize)
             .collect();
 
+        // QSA only exists where the indexer pools keys. A ratio on a recurrent
+        // layer would select cells the DeltaNet does not have, and a top-k
+        // that is not a whole number of pools cannot be applied.
+        let compress_ratios = if indexer_heads == 0 {
+            vec![0; n_layer]
+        } else {
+            if indexer_dim == 0 || indexer_top_k == 0 {
+                return Err("the indexer names heads but not a key length and a top-k".into());
+            }
+            let ratios = int_array(md, "qwen4exp.attention.compress_ratios")?;
+            if ratios.len() != n_layer {
+                return Err(format!(
+                    "qwen4exp.attention.compress_ratios has {} entries for {n_layer} blocks",
+                    ratios.len()
+                ));
+            }
+            let mut out = Vec::with_capacity(n_layer);
+            for (i, r) in ratios.into_iter().enumerate() {
+                if r < 0 {
+                    return Err(format!("block {i} compress ratio {r} is negative"));
+                }
+                let r = r as usize;
+                if r > 0 {
+                    if recurrent[i] {
+                        return Err(format!(
+                            "block {i} is recurrent and also pools indexer keys"
+                        ));
+                    }
+                    if indexer_top_k % r != 0 {
+                        return Err(format!(
+                            "indexer top-k {indexer_top_k} is not a multiple of \
+                             block {i}'s compress ratio {r}"
+                        ));
+                    }
+                }
+                out.push(r);
+            }
+            out
+        };
+
         Ok(Self {
             n_layer,
             n_embd,
@@ -189,6 +234,7 @@ impl Hparams {
             indexer_heads,
             indexer_dim,
             indexer_top_k,
+            compress_ratios,
             nextn_layers,
             n_vocab,
         })
@@ -240,17 +286,17 @@ impl Hparams {
         e("token_embd.weight".into(), vec![self.n_embd as u64, 0]);
         // The per-layer embedding table: `[pli_dim, merged heads]`, one column
         // per hash slot, so only its first dimension is a fixed width.
-        e("per_layer_token_embd.weight".into(), vec![self.pli_dim as u64, 0]);
+        e(
+            "per_layer_token_embd.weight".into(),
+            vec![self.pli_dim as u64, 0],
+        );
         // The output head is stored as two codecs gathered by a permutation,
         // so only the row width is fixed and the halves must sum to the vocab.
         e("output_lo.weight".into(), vec![self.n_embd as u64, 0]);
         e("output_hi.weight".into(), vec![self.n_embd as u64, 0]);
         e("output_inv_perm".into(), vec![self.n_vocab as u64]);
         // The head mixer has no inject rows, unlike every block mixer.
-        e(
-            "output_hc_norm.weight".into(),
-            vec![self.hc_width() as u64],
-        );
+        e("output_hc_norm.weight".into(), vec![self.hc_width() as u64]);
         e(
             "output_hc_up.weight".into(),
             vec![self.hc_low_rank as u64, self.hc_width() as u64],
@@ -273,7 +319,10 @@ impl Hparams {
                     vec![hcw, lr + self.hc as u64],
                 );
             }
-            e(p("ffn_gate_inp.weight"), vec![self.n_embd as u64, self.n_expert as u64]);
+            e(
+                p("ffn_gate_inp.weight"),
+                vec![self.n_embd as u64, self.n_expert as u64],
+            );
             e(p("ffn_gate_inp_shexp.weight"), vec![self.n_embd as u64]);
             for proj in ["gate", "up"] {
                 e(
@@ -335,8 +384,14 @@ impl Hparams {
                     p("attn_q.weight"),
                     vec![self.n_embd as u64, 2 * self.q_rows() as u64],
                 );
-                e(p("attn_k.weight"), vec![self.n_embd as u64, self.kv_rows() as u64]);
-                e(p("attn_v.weight"), vec![self.n_embd as u64, self.kv_rows() as u64]);
+                e(
+                    p("attn_k.weight"),
+                    vec![self.n_embd as u64, self.kv_rows() as u64],
+                );
+                e(
+                    p("attn_v.weight"),
+                    vec![self.n_embd as u64, self.kv_rows() as u64],
+                );
                 e(
                     p("attn_output.weight"),
                     vec![self.q_rows() as u64, self.n_embd as u64],
@@ -414,8 +469,7 @@ impl Contract {
     pub fn check(&self, lookup: impl Fn(&str) -> Option<Vec<u64>>) -> Result<(), String> {
         let mut widths = BTreeMap::new();
         for entry in &self.entries {
-            let shape = lookup(&entry.name)
-                .ok_or_else(|| format!("{} is missing", entry.name))?;
+            let shape = lookup(&entry.name).ok_or_else(|| format!("{} is missing", entry.name))?;
             if entry.dims.is_empty() {
                 continue;
             }
@@ -554,6 +608,9 @@ mod tests {
             "qwen4exp.attention.indexer.head_count": 4,
             "qwen4exp.attention.indexer.key_length": 128,
             "qwen4exp.attention.indexer.top_k": 2048,
+            "qwen4exp.attention.compress_ratios": (0..41)
+                .map(|i| if (i + 1) % 4 == 0 || i == 40 { 4 } else { 0 })
+                .collect::<Vec<_>>(),
         });
         md.as_object().unwrap().clone().into_iter().collect()
     }
@@ -583,6 +640,24 @@ mod tests {
         assert!(!h.recurrent[3] && h.recurrent[0] && h.recurrent[2]);
         assert!(!h.recurrent[40], "the MTP head attends");
         assert_eq!(h.ple_layers, vec![1]);
+        assert_eq!(h.compress_ratios[0], 0);
+        assert_eq!(h.compress_ratios[3], 4);
+        assert_eq!(h.compress_ratios[40], 4);
+    }
+
+    #[test]
+    fn a_compress_ratio_on_a_recurrent_block_is_refused() {
+        let mut md = t_qwen4();
+        let mut ratios: Vec<Value> = (0..41)
+            .map(|i| json!(if (i + 1) % 4 == 0 || i == 40 { 4 } else { 0 }))
+            .collect();
+        ratios[0] = json!(4);
+        md.insert(
+            "qwen4exp.attention.compress_ratios".into(),
+            Value::Array(ratios),
+        );
+        let err = Hparams::parse(&md, 248_320).unwrap_err();
+        assert!(err.contains("block 0"), "{err}");
     }
 
     #[test]
@@ -621,7 +696,10 @@ mod tests {
         assert!(has("blk.3.indexer.q_proj.weight"));
         assert!(has("blk.1.ple_key.weight"));
         assert!(!has("blk.0.ple_key.weight"), "only block 1 carries the PLE");
-        assert!(!has("blk.40.ffn_gate_inp.weight"), "block 40 is the MTP head");
+        assert!(
+            !has("blk.40.ffn_gate_inp.weight"),
+            "block 40 is the MTP head"
+        );
         assert!(has("output_hc_up.weight"));
         let gate = c
             .entries
