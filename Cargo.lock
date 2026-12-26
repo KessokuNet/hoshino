@@ -4169,6 +4169,7 @@ dependencies = [
  "float8",
  "half",
  "hoshino-gguf",
+ "rayon",
 ]
 
 [[package]]

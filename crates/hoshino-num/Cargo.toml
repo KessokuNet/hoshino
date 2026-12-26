@@ -6,6 +6,7 @@ description = "Pure-Rust scalar reference number types and GGML quantized block 
 
 [dependencies]
 cubecl = { workspace = true }
+rayon = { workspace = true }
 half = { version = "2.7", default-features = false }
 float8 = "0.7"
 

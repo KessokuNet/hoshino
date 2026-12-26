@@ -180,40 +180,28 @@ pub fn scale_min_k4(scales: &[u8], j: usize) -> (u8, u8) {
     }
 }
 
-fn dequant_eq_row(
+fn dequant_blocks(
     bytes: &[u8],
     out: &mut [f32],
-    decode: fn(&[u8], &mut [f32]),
+    elems: usize,
     block_bytes: usize,
+    decode: impl Fn(&[u8], &mut [f32]) + Sync,
 ) {
-    let n = out.len() / QK_EQ;
-    let threads = std::thread::available_parallelism()
-        .map(|t| t.get())
-        .unwrap_or(1)
-        .min(n / 32)
-        .max(1);
-    if threads <= 1 {
-        for (i, c) in bytes[..n * block_bytes]
-            .chunks_exact(block_bytes)
-            .enumerate()
-        {
-            decode(c, &mut out[i * QK_EQ..(i + 1) * QK_EQ]);
+    use rayon::prelude::*;
+    let n = out.len() / elems;
+    let src = &bytes[..n * block_bytes];
+    if n < 32 {
+        for (i, c) in src.chunks_exact(block_bytes).enumerate() {
+            decode(c, &mut out[i * elems..(i + 1) * elems]);
         }
         return;
     }
-    let per = n.div_ceil(threads);
-    std::thread::scope(|s| {
-        for (ti, chunk) in out[..n * QK_EQ].chunks_mut(per * QK_EQ).enumerate() {
-            let start = ti * per;
-            let end = start + chunk.len() / QK_EQ;
-            let src = &bytes[start * block_bytes..end * block_bytes];
-            s.spawn(move || {
-                for (i, c) in src.chunks_exact(block_bytes).enumerate() {
-                    decode(c, &mut chunk[i * QK_EQ..(i + 1) * QK_EQ]);
-                }
-            });
-        }
-    });
+    out[..n * elems]
+        .par_chunks_mut(elems)
+        .enumerate()
+        .for_each(|(i, chunk)| {
+            decode(&src[i * block_bytes..(i + 1) * block_bytes], chunk);
+        });
 }
 
 /// Dequantize one packed row (`in_dim` elements of GGML `kind`) to f32.
@@ -317,52 +305,66 @@ pub fn dequant_row(kind: u32, bytes: &[u8], in_dim: usize) -> Result<Vec<f32>, S
                 dequant_u81_1(c, &mut out[i * QK_U81_1..(i + 1) * QK_U81_1]);
             }
         }
-        ggml::EQ1 => dequant_eq_row(bytes, &mut out, dequant_eq1, EQ1_BLOCK_BYTES),
-        ggml::EQ2 => dequant_eq_row(bytes, &mut out, dequant_eq2, EQ2_BLOCK_BYTES),
-        ggml::EQ3 => dequant_eq_row(bytes, &mut out, dequant_eq3, EQ3_BLOCK_BYTES),
-        ggml::EQ4 => dequant_eq_row(bytes, &mut out, dequant_eq4, EQ4_BLOCK_BYTES),
-        ggml::EQ6 => dequant_eq_row(bytes, &mut out, dequant_eq6, EQ6_BLOCK_BYTES),
-        ggml::EQ8 => dequant_eq_row(bytes, &mut out, dequant_eq8, EQ8_BLOCK_BYTES),
+        ggml::EQ1 => dequant_blocks(bytes, &mut out, QK_EQ, EQ1_BLOCK_BYTES, dequant_eq1),
+        ggml::EQ2 => dequant_blocks(bytes, &mut out, QK_EQ, EQ2_BLOCK_BYTES, dequant_eq2),
+        ggml::EQ3 => dequant_blocks(bytes, &mut out, QK_EQ, EQ3_BLOCK_BYTES, dequant_eq3),
+        ggml::EQ4 => dequant_blocks(bytes, &mut out, QK_EQ, EQ4_BLOCK_BYTES, dequant_eq4),
+        ggml::EQ6 => dequant_blocks(bytes, &mut out, QK_EQ, EQ6_BLOCK_BYTES, dequant_eq6),
+        ggml::EQ8 => dequant_blocks(bytes, &mut out, QK_EQ, EQ8_BLOCK_BYTES, dequant_eq8),
         ggml::IQ4_NL => {
             for (i, c) in bytes[..need].chunks_exact(IQ4_NL_BLOCK_BYTES).enumerate() {
                 dequant_iq4_nl(c, &mut out[i * QK4_NL..(i + 1) * QK4_NL]);
             }
         }
-        ggml::IQ2_XXS => {
-            for (i, c) in bytes[..need].chunks_exact(IQ2_XXS_BLOCK_BYTES).enumerate() {
-                dequant_iq2_xxs(c, &mut out[i * QK_IQ..(i + 1) * QK_IQ]);
-            }
-        }
-        ggml::IQ2_XS => {
-            for (i, c) in bytes[..need].chunks_exact(IQ2_XS_BLOCK_BYTES).enumerate() {
-                dequant_iq2_xs(c, &mut out[i * QK_IQ..(i + 1) * QK_IQ]);
-            }
-        }
-        ggml::IQ2_S => {
-            for (i, c) in bytes[..need].chunks_exact(IQ2_S_BLOCK_BYTES).enumerate() {
-                dequant_iq2_s(c, &mut out[i * QK_IQ..(i + 1) * QK_IQ]);
-            }
-        }
-        ggml::IQ3_XXS => {
-            for (i, c) in bytes[..need].chunks_exact(IQ3_XXS_BLOCK_BYTES).enumerate() {
-                dequant_iq3_xxs(c, &mut out[i * QK_IQ..(i + 1) * QK_IQ]);
-            }
-        }
-        ggml::IQ3_S => {
-            for (i, c) in bytes[..need].chunks_exact(IQ3_S_BLOCK_BYTES).enumerate() {
-                dequant_iq3_s(c, &mut out[i * QK_IQ..(i + 1) * QK_IQ]);
-            }
-        }
-        ggml::IQ1_S => {
-            for (i, c) in bytes[..need].chunks_exact(IQ1_S_BLOCK_BYTES).enumerate() {
-                dequant_iq1_s(c, &mut out[i * QK_IQ..(i + 1) * QK_IQ]);
-            }
-        }
-        ggml::IQ4_XS => {
-            for (i, c) in bytes[..need].chunks_exact(IQ4_XS_BLOCK_BYTES).enumerate() {
-                dequant_iq4_xs(c, &mut out[i * QK_IQ..(i + 1) * QK_IQ]);
-            }
-        }
+        ggml::IQ2_XXS => dequant_blocks(
+            bytes,
+            &mut out,
+            QK_IQ,
+            IQ2_XXS_BLOCK_BYTES,
+            dequant_iq2_xxs,
+        ),
+        ggml::IQ2_XS => dequant_blocks(
+            bytes,
+            &mut out,
+            QK_IQ,
+            IQ2_XS_BLOCK_BYTES,
+            dequant_iq2_xs,
+        ),
+        ggml::IQ2_S => dequant_blocks(
+            bytes,
+            &mut out,
+            QK_IQ,
+            IQ2_S_BLOCK_BYTES,
+            dequant_iq2_s,
+        ),
+        ggml::IQ3_XXS => dequant_blocks(
+            bytes,
+            &mut out,
+            QK_IQ,
+            IQ3_XXS_BLOCK_BYTES,
+            dequant_iq3_xxs,
+        ),
+        ggml::IQ3_S => dequant_blocks(
+            bytes,
+            &mut out,
+            QK_IQ,
+            IQ3_S_BLOCK_BYTES,
+            dequant_iq3_s,
+        ),
+        ggml::IQ1_S => dequant_blocks(
+            bytes,
+            &mut out,
+            QK_IQ,
+            IQ1_S_BLOCK_BYTES,
+            dequant_iq1_s,
+        ),
+        ggml::IQ4_XS => dequant_blocks(
+            bytes,
+            &mut out,
+            QK_IQ,
+            IQ4_XS_BLOCK_BYTES,
+            dequant_iq4_xs,
+        ),
         ggml::Q4_K => {
             for (i, c) in bytes[..need].chunks_exact(Q4_K_BLOCK_BYTES).enumerate() {
                 dequant_q4_k(c, &mut out[i * QK_K..(i + 1) * QK_K]);
