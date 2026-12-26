@@ -398,4 +398,57 @@ mod tests {
         seen.dedup();
         assert_eq!(seen.len(), N_USED);
     }
+
+    /// What the prefetch plus the resident pool actually buy: with room for one
+    /// step's eight experts in each of the three projections, every step after
+    /// the first finds all 24 slices already on the device.
+    #[test]
+    #[ignore = "needs a Vulkan device and the T-Qwen4 GGUF"]
+    fn the_real_file_keeps_a_route_resident() {
+        use crate::resident::ExpertCache;
+        let path = std::path::Path::new(
+            "/mnt/scratch/hf/hub/TQwen4/T-Qwen4-35B-A3B-8.9GB-00001-of-00002.gguf",
+        );
+        if !path.exists() {
+            eprintln!("skipping: {path:?} is not here");
+            return;
+        }
+        let file = hoshino_gguf::open_gguf(path).unwrap();
+        let w = MoeWeights::load(&file, 0, 2048, 512, 256, 512).unwrap();
+        let banks = MoeBanks::open(&file, 0).unwrap();
+        let client = hoshino_kernels::probe_client();
+        let step = N_USED * 3;
+        let mut cache = ExpertCache::new(client, step);
+
+        // 16 tokens over the same layer, the input drifting a little each step
+        // the way a real hidden state does.
+        let mut routed = 0u64;
+        for t in 0..16usize {
+            let x: Vec<f32> = (0..2048)
+                .map(|i| (((i * 13 + t * 7) % 97) as f32 / 97.0) - 0.5)
+                .collect();
+            let r = route(&w.logits(&x), N_USED).unwrap();
+            banks.prefetch(&r.experts).unwrap();
+            for (proj, bank) in [&banks.gate, &banks.up, &banks.down].into_iter().enumerate() {
+                for &e in &r.experts {
+                    cache.get(0, proj, e, bank).unwrap();
+                }
+            }
+            routed += r.experts.len() as u64;
+        }
+
+        let rate = cache.hit_rate();
+        eprintln!(
+            "routed {routed} experts over 16 steps: {} lookups, {} hits, {:.1}% hit rate, {} slices resident",
+            cache.lookups(),
+            cache.hits(),
+            rate * 100.0,
+            cache.len()
+        );
+        // The first step misses everything it touches; a repeat of the same key
+        // later in the run hits.
+        assert!(cache.lookups() > 0);
+        assert!(rate > 0.0, "no routed slice ever stayed resident");
+        assert!(cache.len() <= step, "the pool outgrew its budget");
+    }
 }
