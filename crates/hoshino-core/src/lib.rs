@@ -3,6 +3,7 @@ pub mod buffer;
 pub mod expert;
 pub mod experts;
 pub mod prefix;
+mod resident;
 pub mod sample;
 
 pub use arch::{

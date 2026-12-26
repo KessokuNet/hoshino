@@ -63,6 +63,16 @@ impl<V> ExpertPool<V> {
         self.slots.is_empty()
     }
 
+    /// Lookups handed out since the pool was created.
+    pub fn lookups(&self) -> u64 {
+        self.lookups
+    }
+
+    /// Lookups that found the slice already resident.
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
     /// Share of lookups that found the slice already on the device.
     pub fn hit_rate(&self) -> f64 {
         if self.lookups == 0 {
@@ -70,6 +80,12 @@ impl<V> ExpertPool<V> {
         } else {
             self.hits as f64 / self.lookups as f64
         }
+    }
+
+    /// Whether `key` is resident. Does not count as a lookup: a caller
+    /// that is about to upload on a miss has not been served a slice.
+    pub fn contains(&self, key: ExpertKey) -> bool {
+        self.slots.contains_key(&key)
     }
 
     /// The slice for `key` if it is resident, marking it most recently used.
@@ -87,6 +103,12 @@ impl<V> ExpertPool<V> {
     /// Make room for and record `key`. Returns the keys evicted to do it, which
     /// the caller is expected to drop from its device memory.
     pub fn insert(&mut self, key: ExpertKey, value: V) -> Vec<ExpertKey> {
+        self.record(key, value).0
+    }
+
+    /// [`insert`](Self::insert), also handing back the slot it just recorded so
+    /// the caller can use it without a second lookup.
+    pub fn record(&mut self, key: ExpertKey, value: V) -> (Vec<ExpertKey>, &V) {
         let evicted: Vec<ExpertKey> = self
             .evict_for(&[key])
             .into_iter()
@@ -98,13 +120,15 @@ impl<V> ExpertPool<V> {
         self.clock += 1;
         self.touched.insert(key, self.clock);
         self.slots.insert(key, value);
-        evicted
+        let slot = self.slots.get(&key).expect("just recorded");
+        (evicted, slot)
     }
 
     /// The keys that must go if the slices in `wanted` were to be resident:
     /// everything not named by `wanted`, least recently used first. A caller
     /// that is about to read `wanted` in order can call this once and load the
     /// set, instead of paying the eviction decision per slice.
+    ///
     pub fn evict_for(&self, wanted: &[ExpertKey]) -> Vec<ExpertKey> {
         let keep: std::collections::HashSet<ExpertKey> = wanted.iter().copied().collect();
         let mut stale: Vec<(u64, ExpertKey)> = self
@@ -113,7 +137,14 @@ impl<V> ExpertPool<V> {
             .filter(|k| !keep.contains(k))
             .map(|k| (self.touched.get(k).copied().unwrap_or(0), *k))
             .collect();
-        let room = self.capacity.saturating_sub(wanted.len().min(self.capacity));
+        // A wanted key that is not resident yet takes a slot, and so does
+        // one that is resident but that this call is about to re-record:
+        // `insert` removes the displaced keys and then adds `wanted`, so a
+        // key already here still occupies its slot at the end. Either way
+        // every wanted key costs one slot.
+        let room = self
+            .capacity
+            .saturating_sub(wanted.len().min(self.capacity));
         if stale.len() <= room {
             return Vec::new();
         }
