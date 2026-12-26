@@ -11,6 +11,7 @@
 use crate::floats::{bf16_at, f16_at, f32_at};
 
 pub mod eq;
+pub mod iq;
 pub mod iq4_nl;
 pub mod p5_1;
 pub mod pq2_0;
@@ -26,6 +27,7 @@ pub mod u27_1;
 pub mod u81_1;
 
 pub use eq::*;
+pub use iq::*;
 pub use iq4_nl::*;
 pub use p5_1::*;
 pub use pq2_0::*;
@@ -81,6 +83,14 @@ pub mod ggml {
     pub const F64: u32 = 28;
     /// IQ4_NL. The Magnitude n-gram table is this kind.
     pub const IQ4_NL: u32 = 20;
+    /// IQ2/IQ3/IQ1/IQ4 elastic-quant family.
+    pub const IQ2_XXS: u32 = 16;
+    pub const IQ2_XS: u32 = 17;
+    pub const IQ3_XXS: u32 = 18;
+    pub const IQ1_S: u32 = 19;
+    pub const IQ3_S: u32 = 21;
+    pub const IQ2_S: u32 = 22;
+    pub const IQ4_XS: u32 = 23;
 }
 
 /// Elements per block for a GGML type id; `None` for scalar types (kind 0/1/30,
@@ -98,6 +108,8 @@ pub fn elems_per_block(kind: u32) -> Option<usize> {
         ggml::U81_1 => Some(QK_U81_1),
         ggml::EQ1 | ggml::EQ2 | ggml::EQ3 | ggml::EQ4 | ggml::EQ6 | ggml::EQ8 => Some(QK_EQ),
         ggml::IQ4_NL => Some(QK4_NL),
+        ggml::IQ2_XXS | ggml::IQ2_XS | ggml::IQ2_S | ggml::IQ3_XXS | ggml::IQ3_S
+        | ggml::IQ1_S | ggml::IQ4_XS => Some(QK_IQ),
         ggml::Q4_K | ggml::Q5_K | ggml::Q6_K => Some(QK_K),
         _ => None,
     }
@@ -129,6 +141,13 @@ pub fn block_bytes(kind: u32) -> Option<usize> {
         ggml::EQ6 => Some(EQ6_BLOCK_BYTES),
         ggml::EQ8 => Some(EQ8_BLOCK_BYTES),
         ggml::IQ4_NL => Some(IQ4_NL_BLOCK_BYTES),
+        ggml::IQ2_XXS => Some(IQ2_XXS_BLOCK_BYTES),
+        ggml::IQ2_XS => Some(IQ2_XS_BLOCK_BYTES),
+        ggml::IQ2_S => Some(IQ2_S_BLOCK_BYTES),
+        ggml::IQ3_XXS => Some(IQ3_XXS_BLOCK_BYTES),
+        ggml::IQ3_S => Some(IQ3_S_BLOCK_BYTES),
+        ggml::IQ1_S => Some(IQ1_S_BLOCK_BYTES),
+        ggml::IQ4_XS => Some(IQ4_XS_BLOCK_BYTES),
         ggml::Q4_K => Some(Q4_K_BLOCK_BYTES),
         ggml::Q5_K => Some(Q5_K_BLOCK_BYTES),
         ggml::Q6_K => Some(Q6_K_BLOCK_BYTES),
@@ -307,6 +326,41 @@ pub fn dequant_row(kind: u32, bytes: &[u8], in_dim: usize) -> Result<Vec<f32>, S
         ggml::IQ4_NL => {
             for (i, c) in bytes[..need].chunks_exact(IQ4_NL_BLOCK_BYTES).enumerate() {
                 dequant_iq4_nl(c, &mut out[i * QK4_NL..(i + 1) * QK4_NL]);
+            }
+        }
+        ggml::IQ2_XXS => {
+            for (i, c) in bytes[..need].chunks_exact(IQ2_XXS_BLOCK_BYTES).enumerate() {
+                dequant_iq2_xxs(c, &mut out[i * QK_IQ..(i + 1) * QK_IQ]);
+            }
+        }
+        ggml::IQ2_XS => {
+            for (i, c) in bytes[..need].chunks_exact(IQ2_XS_BLOCK_BYTES).enumerate() {
+                dequant_iq2_xs(c, &mut out[i * QK_IQ..(i + 1) * QK_IQ]);
+            }
+        }
+        ggml::IQ2_S => {
+            for (i, c) in bytes[..need].chunks_exact(IQ2_S_BLOCK_BYTES).enumerate() {
+                dequant_iq2_s(c, &mut out[i * QK_IQ..(i + 1) * QK_IQ]);
+            }
+        }
+        ggml::IQ3_XXS => {
+            for (i, c) in bytes[..need].chunks_exact(IQ3_XXS_BLOCK_BYTES).enumerate() {
+                dequant_iq3_xxs(c, &mut out[i * QK_IQ..(i + 1) * QK_IQ]);
+            }
+        }
+        ggml::IQ3_S => {
+            for (i, c) in bytes[..need].chunks_exact(IQ3_S_BLOCK_BYTES).enumerate() {
+                dequant_iq3_s(c, &mut out[i * QK_IQ..(i + 1) * QK_IQ]);
+            }
+        }
+        ggml::IQ1_S => {
+            for (i, c) in bytes[..need].chunks_exact(IQ1_S_BLOCK_BYTES).enumerate() {
+                dequant_iq1_s(c, &mut out[i * QK_IQ..(i + 1) * QK_IQ]);
+            }
+        }
+        ggml::IQ4_XS => {
+            for (i, c) in bytes[..need].chunks_exact(IQ4_XS_BLOCK_BYTES).enumerate() {
+                dequant_iq4_xs(c, &mut out[i * QK_IQ..(i + 1) * QK_IQ]);
             }
         }
         ggml::Q4_K => {

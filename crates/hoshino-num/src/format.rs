@@ -12,9 +12,11 @@
 
 use crate::blocks::{
     EQ1_BLOCK_BYTES, EQ2_BLOCK_BYTES, EQ3_BLOCK_BYTES, EQ4_BLOCK_BYTES, EQ6_BLOCK_BYTES,
-    EQ8_BLOCK_BYTES, IQ4_NL_BLOCK_BYTES, P5_1_BLOCK_BYTES, PQ2_0_BLOCK_BYTES, PQ2_0M_BLOCK_BYTES,
+    EQ8_BLOCK_BYTES, IQ1_S_BLOCK_BYTES, IQ2_S_BLOCK_BYTES, IQ2_XS_BLOCK_BYTES,
+    IQ2_XXS_BLOCK_BYTES, IQ3_S_BLOCK_BYTES, IQ3_XXS_BLOCK_BYTES, IQ4_NL_BLOCK_BYTES,
+    IQ4_XS_BLOCK_BYTES, P5_1_BLOCK_BYTES, PQ2_0_BLOCK_BYTES, PQ2_0M_BLOCK_BYTES,
     Q2_0_BLOCK_BYTES, Q4_0_BLOCK_BYTES, Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES,
-    Q8_0_BLOCK_BYTES, QK_EQ, QK_K, QK_P5_1, QK_PQ2_0, QK_PQ2_0M, QK_T3_2, QK_U27_1, QK_U81_1,
+    Q8_0_BLOCK_BYTES, QK_EQ, QK_IQ, QK_K, QK_P5_1, QK_PQ2_0, QK_PQ2_0M, QK_T3_2, QK_U27_1, QK_U81_1,
     QK2_0, QK4_0, QK4_NL, QK8_0, T3_2_BLOCK_BYTES, U27_1_BLOCK_BYTES, U81_1_BLOCK_BYTES, ggml,
 };
 
@@ -57,6 +59,14 @@ impl QuantFormat {
     pub const EQ8: Self = Self::new(ggml::EQ8, "EQ8", QK_EQ, EQ8_BLOCK_BYTES);
     /// IQ4_NL. Host decode only: the n-gram table is read a row at a time.
     pub const IQ4_NL: Self = Self::new(ggml::IQ4_NL, "IQ4_NL", QK4_NL, IQ4_NL_BLOCK_BYTES);
+    /// IQ2/IQ3/IQ1/IQ4 family. Host decode only for now.
+    pub const IQ2_XXS: Self = Self::new(ggml::IQ2_XXS, "IQ2_XXS", QK_IQ, IQ2_XXS_BLOCK_BYTES);
+    pub const IQ2_XS: Self = Self::new(ggml::IQ2_XS, "IQ2_XS", QK_IQ, IQ2_XS_BLOCK_BYTES);
+    pub const IQ2_S: Self = Self::new(ggml::IQ2_S, "IQ2_S", QK_IQ, IQ2_S_BLOCK_BYTES);
+    pub const IQ3_XXS: Self = Self::new(ggml::IQ3_XXS, "IQ3_XXS", QK_IQ, IQ3_XXS_BLOCK_BYTES);
+    pub const IQ3_S: Self = Self::new(ggml::IQ3_S, "IQ3_S", QK_IQ, IQ3_S_BLOCK_BYTES);
+    pub const IQ1_S: Self = Self::new(ggml::IQ1_S, "IQ1_S", QK_IQ, IQ1_S_BLOCK_BYTES);
+    pub const IQ4_XS: Self = Self::new(ggml::IQ4_XS, "IQ4_XS", QK_IQ, IQ4_XS_BLOCK_BYTES);
     /// KV-cache codec. Absent from [`Self::from_kind`]: a model weight of this
     /// type is not a matvec the kernels can run.
     pub const PQ2_0M: Self = Self::new(ggml::PQ2_0M, "PQ2_0M", QK_PQ2_0M, PQ2_0M_BLOCK_BYTES);
@@ -99,6 +109,13 @@ impl QuantFormat {
             ggml::EQ6 => Some(Self::EQ6),
             ggml::EQ8 => Some(Self::EQ8),
             ggml::IQ4_NL => Some(Self::IQ4_NL),
+            ggml::IQ2_XXS => Some(Self::IQ2_XXS),
+            ggml::IQ2_XS => Some(Self::IQ2_XS),
+            ggml::IQ2_S => Some(Self::IQ2_S),
+            ggml::IQ3_XXS => Some(Self::IQ3_XXS),
+            ggml::IQ3_S => Some(Self::IQ3_S),
+            ggml::IQ1_S => Some(Self::IQ1_S),
+            ggml::IQ4_XS => Some(Self::IQ4_XS),
             _ => None,
         }
     }
