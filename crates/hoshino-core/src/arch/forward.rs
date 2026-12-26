@@ -4,8 +4,9 @@
 //! copies of the hidden vector, each sublayer mixes it down to one vector,
 //! runs, and scatters its output back. A recurrent layer runs the gated
 //! DeltaNet on the device; a full-attention layer runs the plain attention
-//! with its partial RoPE on the host. The routed experts stay mapped and are
-//! hinted before the step reads the first of them.
+//! with its partial RoPE on the host. The routed experts stay mapped, are
+//! hinted before the step reads the first of them, and their projections run
+//! on the device.
 //!
 //! The per-layer n-gram embedding runs on the layers that carry one, before
 //! that layer's mix: a hash of the token window gathers rows of
@@ -17,7 +18,7 @@
 use crate::arch::delta::{gdn_block_device, GateAct, GdnState, GdnWeights};
 use crate::arch::hc::{combine, mix, HcMix};
 use crate::arch::head::Head;
-use crate::arch::moe::{moe_ffn, MoeBanks, MoeWeights};
+use crate::arch::moe::{moe_ffn_device, MoeBanks, MoeWeights};
 use crate::arch::ple::Ple;
 use crate::arch::qwen4exp::Hparams;
 use hoshino_gguf::loader::GgufFile;
@@ -324,7 +325,7 @@ impl Trunk {
         )?;
 
         let ffn = mix(res, &self.hc_ffn[layer])?;
-        let sub = moe_ffn(
+        let sub = moe_ffn_device(
             &ffn.dst,
             &self.moe[layer],
             &self.banks[layer],

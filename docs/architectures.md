@@ -53,7 +53,8 @@ that architecture and its experts are what the streaming work is for:
   runs that trunk through `load_arch`. Routed experts stay mapped and are
   prefetched before the step reads the first of them. The engram table
   (`per_layer_token_embd`) stays in host RAM and is read by window.
-- A token's gated DeltaNet runs on the device and is checked against the host
-  block. The device matvec knows `P5_1`, `T3_2`, `U27_1` and `U81_1`. The
-  rest of the graph is still host code, so a `Qwen4expArch` report keeps
-  `vram_peak_mb` at 0.
+- A token's gated DeltaNet and its FFN run on the device. The FFN dots the
+  routed experts with the `P5_1`, `T3_2`, `U27_1` and `U81_1` matvec, after a
+  Q8 quantize of the activation. The mix, the attention, the indexer and the
+  head are still host code, so a `Qwen4expArch` report keeps `vram_peak_mb`
+  at 0.

@@ -13,6 +13,7 @@
 
 use crate::experts::ExpertBank;
 use hoshino_gguf::loader::GgufFile;
+use hoshino_kernels::backend;
 use hoshino_num::{dequant_row, row_bytes};
 
 /// Experts a token routes to (`qwen4exp.expert_used_count`).
@@ -224,6 +225,168 @@ pub fn moe_ffn(
     Ok(out)
 }
 
+/// The same FFN on the device. Routing stays on the host: it is a sort of a
+/// few hundred logits. The shared expert and every routed projection are
+/// matvecs, and those run on the device. A routed activation is Q8, which is
+/// what the codec kernels dot, so it is not bit-identical to [`moe_ffn`].
+pub fn moe_ffn_device(
+    x: &[f32],
+    w: &MoeWeights,
+    banks: &MoeBanks,
+    n_used: usize,
+) -> Result<Vec<f32>, String> {
+    if x.len() != w.n_embd {
+        return Err(format!(
+            "FFN input is {} wide, the block reads {}",
+            x.len(),
+            w.n_embd
+        ));
+    }
+    let router = w.logits(x);
+    let r = route(&router, n_used)?;
+    banks.prefetch(&r.experts)?;
+
+    let device = backend::vulkan_device();
+    let x_t = backend::upload_f32(&device, x);
+    let mut out = shared_expert_device(&device, &x_t, w)?;
+    let (qx, qs) = q8(&device, &x_t, w.n_embd)?;
+    for (&expert, &weight) in r.experts.iter().zip(r.weights.iter()) {
+        let (gate_group, gate_slice) = banks.gate.locate(expert)?;
+        let gate_bytes = gate_group.bytes(expert).expect("locate found it");
+        let gate = packed_matvec(
+            &device,
+            &gate_bytes,
+            gate_slice.kind,
+            &qx,
+            &qs,
+            gate_slice.rows,
+            gate_slice.cols,
+        )?;
+        let (up_group, up_slice) = banks.up.locate(expert)?;
+        let up_bytes = up_group.bytes(expert).expect("locate found it");
+        let up = packed_matvec(
+            &device,
+            &up_bytes,
+            up_slice.kind,
+            &qx,
+            &qs,
+            up_slice.rows,
+            up_slice.cols,
+        )?;
+        let act = backend::swiglu(gate, up);
+        let (qa, qas) = q8(&device, &act, w.n_ff)?;
+        let (down_group, down_slice) = banks.down.locate(expert)?;
+        let down_bytes = down_group.bytes(expert).expect("locate found it");
+        let down = packed_matvec(
+            &device,
+            &down_bytes,
+            down_slice.kind,
+            &qa,
+            &qas,
+            down_slice.rows,
+            down_slice.cols,
+        )?;
+        let down = backend::read_f32(&down, w.n_embd)?;
+        for i in 0..w.n_embd {
+            out[i] += weight * down[i];
+        }
+    }
+    Ok(out)
+}
+
+fn shared_expert_device(
+    device: &burn::tensor::Device,
+    x: &backend::Tensor<1>,
+    w: &MoeWeights,
+) -> Result<Vec<f32>, String> {
+    let ys = backend::upload_f32(device, &[0.0]);
+    let gate = f32_matvec(device, &ys, &w.shexp_gate, x, w.n_ff_shexp, w.n_embd);
+    let up = f32_matvec(device, &ys, &w.shexp_up, x, w.n_ff_shexp, w.n_embd);
+    let act = backend::swiglu(gate, up);
+    let down = f32_matvec(device, &ys, &w.shexp_down, &act, w.n_embd, w.n_ff_shexp);
+    let glyph = f32_matvec(device, &ys, &w.router_shexp, x, 1, w.n_embd);
+    let g = backend::read_f32(&glyph, 1)?;
+    let s = 1.0 / (1.0 + (-g[0]).exp());
+    let mut out = backend::read_f32(&down, w.n_embd)?;
+    for v in &mut out {
+        *v *= s;
+    }
+    Ok(out)
+}
+
+fn f32_matvec(
+    device: &burn::tensor::Device,
+    ys: &backend::Tensor<1>,
+    w: &[f32],
+    x: &backend::Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+) -> backend::Tensor<1> {
+    backend::matvec(
+        0,
+        backend::upload_f32(device, w),
+        x.clone(),
+        ys.clone(),
+        backend::alloc_f32(device, out_dim),
+        out_dim,
+        in_dim,
+    )
+}
+
+/// One Q8 activation. `n` is a multiple of 32, which every expert width here is.
+fn q8(
+    device: &burn::tensor::Device,
+    x: &backend::Tensor<1>,
+    n: usize,
+) -> Result<(backend::Tensor<1>, backend::Tensor<1>), String> {
+    if n == 0 || n % 32 != 0 {
+        return Err(format!("a Q8 activation must be a multiple of 32, got {n}"));
+    }
+    Ok(backend::quantize_q8(
+        x.clone(),
+        backend::alloc_f32(device, n),
+        backend::alloc_f32(device, n / 32),
+        n,
+    ))
+}
+
+/// Device matvec of one packed expert. The spare word is the one a block
+/// loader reads past the last byte.
+fn packed_matvec(
+    device: &burn::tensor::Device,
+    bytes: &[u8],
+    kind: u32,
+    y: &backend::Tensor<1>,
+    ys: &backend::Tensor<1>,
+    rows: usize,
+    cols: usize,
+) -> Result<backend::Tensor<1>, String> {
+    let rb = row_bytes(kind, cols)
+        .ok_or_else(|| format!("kind {kind} cannot pack a {cols}-wide row"))?;
+    if bytes.len() < rb * rows {
+        return Err(format!(
+            "packed matvec has {} bytes for {rows} rows of {rb}",
+            bytes.len()
+        ));
+    }
+    if cols == 0 || cols % 32 != 0 {
+        return Err(format!(
+            "a packed matvec width must be a multiple of 32, got {cols}"
+        ));
+    }
+    let mut padded = bytes[..rb * rows].to_vec();
+    padded.extend_from_slice(&[0, 0, 0, 0]);
+    Ok(backend::matvec(
+        kind,
+        backend::upload_bytes(device, &padded),
+        y.clone(),
+        ys.clone(),
+        backend::alloc_f32(device, rows),
+        rows,
+        cols,
+    ))
+}
+
 /// The shared expert, gated by the router's second head: `sigmoid(g·x)` scales
 /// a dense SwiGLU FFN. Every token takes it, so it is not part of the route.
 fn shared_expert(x: &[f32], w: &MoeWeights) -> Vec<f32> {
@@ -296,12 +459,7 @@ fn matvec_packed(
     Ok(())
 }
 
-fn dense(
-    file: &GgufFile,
-    name: &str,
-    out_dim: usize,
-    in_dim: usize,
-) -> Result<Vec<f32>, String> {
+fn dense(file: &GgufFile, name: &str, out_dim: usize, in_dim: usize) -> Result<Vec<f32>, String> {
     let info = file
         .tensor(name)
         .ok_or_else(|| format!("tensor {name} not found"))?;
@@ -365,6 +523,68 @@ mod tests {
         assert!(err.contains("not finite"), "{err}");
     }
 
+    /// Two U27 rows. The device dot is Q8, so the bound is the same relative
+    /// one the codec kernel is already held to, not a bit match.
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn device_expert_matvec_matches_the_host_dot() {
+        let kind = hoshino_num::ggml::U27_1;
+        let elems = 128usize;
+        let rows = 2usize;
+        let mut bytes = Vec::new();
+        for mark in [0u8, 0xA5] {
+            let mut blk = vec![0u8; 80];
+            blk[0..2].copy_from_slice(&hoshino_num::f32_to_f16(1.0).to_le_bytes());
+            blk[4] = mark;
+            bytes.extend_from_slice(&blk);
+        }
+        let x: Vec<f32> = (0..elems).map(|i| i as f32 * 0.01 - 0.3).collect();
+        let mut host = vec![0.0f32; rows];
+        matvec_packed(&bytes, kind, &x, &mut host, rows, elems).unwrap();
+
+        let device = backend::vulkan_device();
+        let uploaded = backend::upload_f32(&device, &x);
+        let (q, qs) = q8(&device, &uploaded, elems).unwrap();
+        let got = packed_matvec(&device, &bytes, kind, &q, &qs, rows, elems).unwrap();
+        let got = backend::read_f32(&got, rows).unwrap();
+        for (r, (g, want)) in got.iter().zip(&host).enumerate() {
+            let row = dequant_row(kind, &bytes[r * 80..(r + 1) * 80], elems).unwrap();
+            let abs: f32 = row.iter().zip(&x).map(|(w, v)| (w * v).abs()).sum();
+            assert!(
+                (g - want).abs() <= 2e-3 * abs.max(1.0),
+                "row {r}: device {g} vs host {want}"
+            );
+        }
+    }
+
+    /// The shared expert is dense f32. The device path has to match it, gate
+    /// included, or the token's residual drifts before any routed expert.
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn device_shared_expert_matches_the_host() {
+        let n = 4usize;
+        let ff = 4usize;
+        let w = MoeWeights {
+            router: vec![0.0; n],
+            router_shexp: vec![0.25, -0.5, 0.125, 0.0],
+            shexp_gate: (0..ff * n).map(|i| i as f32 * 0.01).collect(),
+            shexp_up: (0..ff * n).map(|i| 0.02 * i as f32 - 0.1).collect(),
+            shexp_down: (0..n * ff).map(|i| 0.03 * ((i * 3) % 7) as f32).collect(),
+            n_embd: n,
+            n_ff: ff,
+            n_expert: 1,
+            n_ff_shexp: ff,
+        };
+        let x = [0.5f32, -0.25, 0.75, 0.1];
+        let host = shared_expert(&x, &w);
+        let device = backend::vulkan_device();
+        let uploaded = backend::upload_f32(&device, &x);
+        let got = shared_expert_device(&device, &uploaded, &w).unwrap();
+        for (a, b) in host.iter().zip(&got) {
+            assert!((a - b).abs() < 1e-4, "{host:?} vs {got:?}");
+        }
+    }
+
     /// The real file: one block's FFN over a token, and the residency the
     /// prefetch buys when the same experts come back.
     #[test]
@@ -380,7 +600,9 @@ mod tests {
         let file = hoshino_gguf::open_gguf(path).unwrap();
         let w = MoeWeights::load(&file, 0, 2048, 512, 256, 512).unwrap();
         let banks = MoeBanks::open(&file, 0).unwrap();
-        let x: Vec<f32> = (0..2048).map(|i| ((i * 13) % 97) as f32 / 97.0 - 0.5).collect();
+        let x: Vec<f32> = (0..2048)
+            .map(|i| ((i * 13) % 97) as f32 / 97.0 - 0.5)
+            .collect();
         let out = moe_ffn(&x, &w, &banks, N_USED).unwrap();
         assert_eq!(out.len(), 2048);
         assert!(
@@ -429,7 +651,10 @@ mod tests {
                 .collect();
             let r = route(&w.logits(&x), N_USED).unwrap();
             banks.prefetch(&r.experts).unwrap();
-            for (proj, bank) in [&banks.gate, &banks.up, &banks.down].into_iter().enumerate() {
+            for (proj, bank) in [&banks.gate, &banks.up, &banks.down]
+                .into_iter()
+                .enumerate()
+            {
                 for &e in &r.experts {
                     cache.get(0, proj, e, bank).unwrap();
                 }
