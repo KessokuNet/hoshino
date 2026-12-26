@@ -4,8 +4,9 @@
 //! copies of the hidden vector, each sublayer mixes it down to one vector,
 //! runs, and scatters its output back. The mix, a recurrent layer's gated
 //! DeltaNet and the FFN run on the device. A full-attention layer's projections
-//! and head norm run on the device; the partial RoPE and the masked scores stay
-//! on the host. The routed experts stay
+//! and head norm run on the device, as do the indexer's query and key. The
+//! partial RoPE, the pool scores and the masked dots stay on the host. The
+//! routed experts stay
 //! mapped and are hinted before the step reads the first of them.
 //!
 //! The per-layer n-gram embedding runs on the layers that carry one, before
@@ -298,7 +299,7 @@ impl Trunk {
                 .as_ref()
                 .expect("an attention layer has its weights");
             let keep = match &self.indexer[layer] {
-                Some(ix) => Some(ix.select(
+                Some(ix) => Some(ix.select_device(
                     &attn.dst,
                     &mut state.idx_k[layer],
                     &mut state.idx_pos[layer],
@@ -411,7 +412,55 @@ impl IndexerWeights {
 
         let mut k = vec![0.0f32; dim];
         matvec(&self.k, x, &mut k, dim, hp.n_embd);
-        raw.extend_from_slice(&k);
+        self.score(q, &k, raw, positions, pos, hp)
+    }
+
+    /// The same selection with the query and key projections, and the query
+    /// norm, on the device. The raw key is stored before it is normalized, so
+    /// the pool mean, its norm and its RoPE stay here.
+    fn select_device(
+        &self,
+        x: &[f32],
+        raw: &mut Vec<f32>,
+        positions: &mut Vec<usize>,
+        pos: usize,
+        hp: &Hparams,
+    ) -> Result<Vec<usize>, String> {
+        let dim = hp.indexer_dim;
+        let heads = hp.indexer_heads;
+        let device = backend::vulkan_device();
+        let ys = backend::upload_f32(&device, &[0.0]);
+        let x_t = backend::upload_f32(&device, x);
+        let q_t = f32_matvec(&device, &ys, &self.q, &x_t, heads * dim, hp.n_embd);
+        let q = backend::read_f32(&q_t, heads * dim)?;
+        let qn = backend::rms_norm_heads(
+            backend::upload_f32(&device, &q),
+            backend::upload_f32(&device, &self.q_norm),
+            backend::alloc_f32(&device, heads * dim),
+            heads,
+            dim,
+            dim,
+            hp.eps,
+        );
+        let mut q = backend::read_f32(&qn, heads * dim)?;
+        rope_tail(&mut q, heads, dim, hp.rope_dim, pos, hp.rope_base);
+        let k_t = f32_matvec(&device, &ys, &self.k, &x_t, dim, hp.n_embd);
+        let k = backend::read_f32(&k_t, dim)?;
+        self.score(q, &k, raw, positions, pos, hp)
+    }
+
+    fn score(
+        &self,
+        q: Vec<f32>,
+        k: &[f32],
+        raw: &mut Vec<f32>,
+        positions: &mut Vec<usize>,
+        pos: usize,
+        hp: &Hparams,
+    ) -> Result<Vec<usize>, String> {
+        let dim = hp.indexer_dim;
+        let heads = hp.indexer_heads;
+        raw.extend_from_slice(k);
         positions.push(pos);
         let n_tokens = positions.len();
         if raw.len() != n_tokens * dim {
@@ -977,6 +1026,47 @@ mod tests {
             for (a, b) in host_k.iter().zip(&dev_k) {
                 assert!((a - b).abs() < 1e-4, "k cache {a} vs {b}");
             }
+        }
+    }
+
+    /// Four tokens, two pools, keep one. The device projections have to pick
+    /// the same pool as the host, and store the same raw key.
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn device_indexer_matches_the_host() {
+        let (mut hp, _, _) = attn_case();
+        hp.indexer_heads = 2;
+        hp.indexer_dim = 4;
+        hp.indexer_top_k = 2;
+        let dim = hp.indexer_dim;
+        let heads = hp.indexer_heads;
+        let n = hp.n_embd;
+        let ramp = |len: usize, scale: f32| -> Vec<f32> {
+            (0..len).map(|i| ((i % 5) as f32 - 2.0) * scale).collect()
+        };
+        let ix = IndexerWeights {
+            q: ramp(heads * dim * n, 0.04),
+            k: ramp(dim * n, 0.06),
+            q_norm: vec![1.0; dim],
+            k_norm: vec![0.8; dim],
+            kpool: 2,
+        };
+        let x = ramp(n, 0.2);
+        let mut host_raw = Vec::new();
+        let mut host_pos = Vec::new();
+        let mut dev_raw = Vec::new();
+        let mut dev_pos = Vec::new();
+        for pos in 0..4 {
+            let h = ix
+                .select(&x, &mut host_raw, &mut host_pos, pos, &hp)
+                .unwrap();
+            let d = ix
+                .select_device(&x, &mut dev_raw, &mut dev_pos, pos, &hp)
+                .unwrap();
+            assert_eq!(h, d, "pos {pos}");
+        }
+        for (a, b) in host_raw.iter().zip(&dev_raw) {
+            assert!((a - b).abs() < 1e-4, "raw key {a} vs {b}");
         }
     }
 
