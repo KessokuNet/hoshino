@@ -42,6 +42,10 @@ pub struct ExpertGroup {
     rows: usize,
     cols: usize,
     row_bytes: usize,
+    /// One f32 per stored expert, or one for the whole tensor. Empty if absent.
+    tensor_scale: Vec<f32>,
+    /// f16 row scales, stored-row major. Empty if absent.
+    row_scale: Vec<f32>,
 }
 
 impl ExpertGroup {
@@ -84,6 +88,7 @@ impl ExpertGroup {
         cols: usize,
         row_bytes: usize,
     ) -> Result<Self, String> {
+        let (tensor_scale, row_scale) = crate::arch::scale::companions(file, &info.name)?;
         Ok(Self {
             map: file.map_at(info.offset, info.size)?,
             row_of,
@@ -91,7 +96,51 @@ impl ExpertGroup {
             rows,
             cols,
             row_bytes,
+            tensor_scale,
+            row_scale,
         })
+    }
+
+    /// One expert as f32, with its companion scales applied. The trellis
+    /// codecs have no device word, so the matvec that follows is an f32 one.
+    pub fn decode(&self, expert: usize) -> Result<Vec<f32>, String> {
+        let stored = self
+            .row_of
+            .get(expert)
+            .and_then(|r| *r)
+            .ok_or_else(|| format!("expert {expert} is not in this group"))?;
+        let bytes = self
+            .bytes(expert)
+            .ok_or_else(|| format!("expert {expert} is not in this group"))?;
+        let mut out = hoshino_num::dequant_row(self.kind, bytes, self.rows * self.cols)?;
+        let s = if self.tensor_scale.len() == 1 {
+            self.tensor_scale[0]
+        } else {
+            self.tensor_scale.get(stored).copied().unwrap_or(1.0)
+        };
+        if self.row_scale.is_empty() {
+            if s != 1.0 {
+                for v in &mut out {
+                    *v *= s;
+                }
+            }
+            return Ok(out);
+        }
+        let base = stored * self.rows;
+        if base + self.rows > self.row_scale.len() {
+            return Err(format!(
+                "expert {expert} needs {} row scales, the tensor has {}",
+                base + self.rows,
+                self.row_scale.len()
+            ));
+        }
+        for r in 0..self.rows {
+            let m = s * self.row_scale[base + r];
+            for v in &mut out[r * self.cols..(r + 1) * self.cols] {
+                *v *= m;
+            }
+        }
+        Ok(out)
     }
 
     pub fn kind(&self) -> u32 {

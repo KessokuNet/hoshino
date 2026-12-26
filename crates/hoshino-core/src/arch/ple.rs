@@ -491,7 +491,9 @@ fn dense_matrix(file: &GgufFile, name: &str, cols: usize, rows: usize) -> Result
         ));
     }
     let bytes = file.read_tensor_bytes_at(info)?;
-    dequant_row(info.kind, &bytes, rows * cols)
+    let mut out = dequant_row(info.kind, &bytes, rows * cols)?;
+    crate::arch::scale::finish(file, name, &mut out, 0)?;
+    Ok(out)
 }
 
 fn dense_flat(file: &GgufFile, name: &str, n: usize) -> Result<Vec<f32>, String> {
@@ -503,7 +505,9 @@ fn dense_flat(file: &GgufFile, name: &str, n: usize) -> Result<Vec<f32>, String>
         return Err(format!("{name} holds {elems} elements, expected {n}"));
     }
     let bytes = file.read_tensor_bytes_at(info)?;
-    dequant_row(info.kind, &bytes, n)
+    let mut out = dequant_row(info.kind, &bytes, n)?;
+    crate::arch::scale::finish(file, name, &mut out, 0)?;
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -17,6 +17,7 @@ mod plan;
 pub mod ple;
 pub mod qwen35;
 pub mod qwen4exp;
+pub mod scale;
 
 pub use dory2::Dory2Arch;
 pub use forward::Qwen4expArch;

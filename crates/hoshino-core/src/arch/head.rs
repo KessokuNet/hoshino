@@ -23,6 +23,10 @@ pub struct HeadHalf {
     pub rows: usize,
     pub row_bytes: usize,
     pub n_embd: usize,
+    /// `<stem>.scale` when the file stores one, else 1.
+    tensor_scale: f32,
+    /// `<stem>.row_scale` in row order. Empty when the file has none.
+    row_scale: Vec<f32>,
 }
 
 impl HeadHalf {
@@ -48,13 +52,45 @@ impl HeadHalf {
                 info.kind
             )
         })?;
+        let (tensor_scale, row_scale) = crate::arch::scale::companions(file, name)?;
+        let tensor_scale = match tensor_scale.as_slice() {
+            [] => 1.0,
+            [s] => *s,
+            other => {
+                return Err(format!(
+                    "{name} has {} tensor scales, the head is one matrix",
+                    other.len()
+                ));
+            }
+        };
+        let rows = info.shape[1] as usize;
+        if !row_scale.is_empty() && row_scale.len() != rows {
+            return Err(format!(
+                "{name} has {} row scales for {rows} rows",
+                row_scale.len()
+            ));
+        }
         Ok(Self {
             bytes: file.read_tensor_bytes_at(info)?,
             kind: info.kind,
-            rows: info.shape[1] as usize,
+            rows,
             row_bytes: rb,
             n_embd,
+            tensor_scale,
+            row_scale,
         })
+    }
+
+    fn empty(n_embd: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            kind: 0,
+            rows: 0,
+            row_bytes: 0,
+            n_embd,
+            tensor_scale: 1.0,
+            row_scale: Vec::new(),
+        }
     }
 
     /// Row `r` of this half, dequantized. Only the row is touched, so a head
@@ -64,7 +100,15 @@ impl HeadHalf {
             return Err(format!("row {r} of a {}-row half", self.rows));
         }
         let at = r * self.row_bytes;
-        dequant_row(self.kind, &self.bytes[at..at + self.row_bytes], self.n_embd)
+        let mut row = dequant_row(self.kind, &self.bytes[at..at + self.row_bytes], self.n_embd)?;
+        let rs = self.row_scale.get(r).copied().unwrap_or(1.0);
+        let m = self.tensor_scale * rs;
+        if m != 1.0 {
+            for v in &mut row {
+                *v *= m;
+            }
+        }
+        Ok(row)
     }
 }
 
@@ -80,6 +124,19 @@ pub struct Head {
 
 impl Head {
     pub fn load(file: &GgufFile, n_embd: usize) -> Result<Self, String> {
+        // Magnitude stores one `output.weight`. T-Qwen stores the gathered pair.
+        if file.tensor("output.weight").is_some() && file.tensor("output_lo.weight").is_none() {
+            let lo = HeadHalf::load(file, "output.weight", n_embd)?;
+            let perm: Vec<i32> = (0..lo.rows as i32).collect();
+            let head = Self {
+                lo,
+                hi: HeadHalf::empty(n_embd),
+                perm,
+                n_embd,
+            };
+            head.check()?;
+            return Ok(head);
+        }
         let lo = HeadHalf::load(file, "output_lo.weight", n_embd)?;
         let hi = HeadHalf::load(file, "output_hi.weight", n_embd)?;
         let info = file
@@ -190,6 +247,11 @@ impl Head {
                 x.len()
             ));
         }
+        // The trellis codecs have no device word. The dot is the same one the
+        // host head already does, one row at a time.
+        if is_trellis(self.lo.kind) || is_trellis(self.hi.kind) {
+            return self.logits(x);
+        }
         let device = backend::vulkan_device();
         let x_t = backend::upload_f32(&device, x);
         let q8 = if self.lo.kind != 0 || self.hi.kind != 0 {
@@ -210,6 +272,10 @@ impl Head {
         }
         Ok(out)
     }
+}
+
+fn is_trellis(kind: u32) -> bool {
+    (10101..=10108).contains(&kind)
 }
 
 fn quantize(
@@ -267,6 +333,8 @@ mod tests {
             rows,
             row_bytes: n_embd * 4,
             n_embd,
+            tensor_scale: 1.0,
+            row_scale: Vec::new(),
         }
     }
 
@@ -323,7 +391,8 @@ mod tests {
         for (v, (g, want)) in device.iter().zip(&host).enumerate() {
             let (half, row) = head.source(v).unwrap();
             let at = row * half.row_bytes;
-            let weights = dequant_row(half.kind, &half.bytes[at..at + half.row_bytes], n_embd).unwrap();
+            let weights =
+                dequant_row(half.kind, &half.bytes[at..at + half.row_bytes], n_embd).unwrap();
             let abs: f32 = weights.iter().zip(&x).map(|(w, a)| (w * a).abs()).sum();
             assert!(
                 (g - want).abs() <= 2e-3 * abs.max(1.0),
@@ -346,6 +415,8 @@ mod tests {
             rows,
             row_bytes: block,
             n_embd,
+            tensor_scale: 1.0,
+            row_scale: Vec::new(),
         }
     }
 

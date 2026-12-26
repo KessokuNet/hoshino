@@ -564,7 +564,9 @@ fn dense_rows(
             at + want
         ));
     }
-    dequant_row(info.kind, &bytes[at..at + want], rows * cols)
+    let mut out = dequant_row(info.kind, &bytes[at..at + want], rows * cols)?;
+    crate::arch::scale::finish(file, name, &mut out, row_off)?;
+    Ok(out)
 }
 
 fn dense(file: &GgufFile, name: &str) -> Result<Vec<f32>, String> {
@@ -573,7 +575,9 @@ fn dense(file: &GgufFile, name: &str) -> Result<Vec<f32>, String> {
         .ok_or_else(|| format!("{name} not found"))?;
     let bytes = file.read_tensor_bytes_at(info)?;
     let n: u64 = info.shape.iter().product();
-    dequant_row(info.kind, &bytes, n as usize)
+    let mut out = dequant_row(info.kind, &bytes, n as usize)?;
+    crate::arch::scale::finish(file, name, &mut out, 0)?;
+    Ok(out)
 }
 
 fn matvec(w: &[f32], x: &[f32], out: &mut [f32], rows: usize, cols: usize) {
@@ -617,7 +621,7 @@ mod tests {
         }
         let mut beta_rows = vec![0.0f32; 2 * n_embd];
         beta_rows[0] = 0.0 * 1.0; // placeholder, overwritten below
-                                  // beta head 0 reads lane 0, head 1 lane 1.
+        // beta head 0 reads lane 0, head 1 lane 1.
         for h in 0..2 {
             beta_rows[h * n_embd + h] = 1.0;
         }

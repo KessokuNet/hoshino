@@ -46,7 +46,9 @@ pub struct GgufFile {
 
 pub fn open_gguf(path: &Path) -> Result<GgufFile, String> {
     let first = parse(path)?;
-    let count = metadata_u64(&first.metadata, "split.count").unwrap_or(1).max(1);
+    let count = metadata_u64(&first.metadata, "split.count")
+        .unwrap_or(1)
+        .max(1);
     let number = metadata_u64(&first.metadata, "split.no").unwrap_or(0);
     if count > 1 && first.metadata.get("split.no").is_none() {
         return Err(format!(
@@ -54,7 +56,21 @@ pub fn open_gguf(path: &Path) -> Result<GgufFile, String> {
             path.display()
         ));
     }
-    let paths = shard_paths(path, count, number)?;
+    // A Magnitude package publishes the second component under a different
+    // name (the n-gram table), and names the weight file as shard 1 of 2
+    // anyway. A sibling that is not on disk is absent, not a corrupt split;
+    // a name that is not `<stem>-NNNNN-of-MMMMM` is one file.
+    let mut paths = match shard_paths(path, count, number) {
+        Ok(paths) => paths,
+        Err(_) => vec![path.to_path_buf()],
+    };
+    // Magnitude stores the n-gram table beside the weight directory, named
+    // `<stem>-ngram-*.gguf`, and numbers the weight file as shard 1 of 2.
+    if paths.iter().any(|p| !p.exists())
+        && let Some(table) = ngram_sibling(path)
+    {
+        paths.push(table);
+    }
 
     let mut shards = Vec::with_capacity(count as usize);
     let mut tensors = Vec::new();
@@ -63,6 +79,12 @@ pub fn open_gguf(path: &Path) -> Result<GgufFile, String> {
     // the order they were named in, decides which one leads.
     let mut model = None;
     for shard_path in &paths {
+        if !shard_path.exists() {
+            if shard_path == path {
+                return Err(format!("{} does not exist", path.display()));
+            }
+            continue;
+        }
         let container = parse(shard_path)?;
         let data_len = container.data_len;
         for t in &container.tensors {
@@ -192,10 +214,7 @@ fn shard_paths(path: &Path, count: u64, number: u64) -> Result<Vec<PathBuf>, Str
     Ok((0..count)
         .map(|n| {
             let digits = format!("{:0width$}", n + 1);
-            dir.join(format!(
-                "{stem}-{digits}-of-{:0width$}.gguf",
-                count
-            ))
+            dir.join(format!("{stem}-{digits}-of-{:0width$}.gguf", count))
         })
         .collect())
 }
@@ -222,8 +241,31 @@ pub fn metadata_str<'a>(metadata: &'a BTreeMap<String, Value>, key: &str) -> Opt
     metadata.get(key).and_then(Value::as_str)
 }
 
+/// `../ngram/<stem>-ngram-*.gguf` next to a Magnitude weight shard.
+fn ngram_sibling(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_str()?;
+    let stem = name.split("-00001-of-").next()?;
+    let dir = path.parent()?.parent()?.join("ngram");
+    std::fs::read_dir(&dir).ok()?.find_map(|entry| {
+        let entry = entry.ok()?;
+        let n = entry.file_name();
+        let n = n.to_str()?;
+        if n.starts_with(&format!("{stem}-ngram-")) && n.ends_with(".gguf") {
+            Some(entry.path())
+        } else {
+            None
+        }
+    })
+}
+
 pub fn metadata_u64(metadata: &BTreeMap<String, Value>, key: &str) -> Option<u64> {
-    metadata.get(key).and_then(Value::as_u64)
+    metadata.get(key).and_then(|v| {
+        v.as_u64().or_else(|| {
+            // GGUF uint16 comes back as a JSON number that serde may store as
+            // a signed integer. split.count and split.no are that width.
+            v.as_i64().and_then(|i| u64::try_from(i).ok())
+        })
+    })
 }
 
 impl GgufFile {
@@ -359,11 +401,7 @@ impl GgufFile {
             }
             let from = offset.max(lo) - lo;
             let take = (hi - offset.max(lo)).min((out.len() - done) as u64) as usize;
-            copy_mapped(
-                shard,
-                shard.data_offset + from,
-                &mut out[done..done + take],
-            )?;
+            copy_mapped(shard, shard.data_offset + from, &mut out[done..done + take])?;
             done += take;
         }
         if done != out.len() {
@@ -417,8 +455,8 @@ impl GgufFile {
 fn map_file(path: &Path) -> Result<Arc<memmap2::Mmap>, String> {
     let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     // The file is opened read-only, so the map cannot be written through.
-    let map = unsafe { memmap2::Mmap::map(&file) }
-        .map_err(|e| format!("map {}: {e}", path.display()))?;
+    let map =
+        unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("map {}: {e}", path.display()))?;
     Ok(Arc::new(map))
 }
 
@@ -624,8 +662,14 @@ mod tests {
         };
         window.lock_onfault(0, 4096).expect("the whole window");
         window.unlock(0, 4096).expect("the lock drops");
-        assert!(window.lock_onfault(4000, 97).is_err(), "one byte past the window");
-        assert!(window.lock_onfault(usize::MAX, 1).is_err(), "offset that overflows");
+        assert!(
+            window.lock_onfault(4000, 97).is_err(),
+            "one byte past the window"
+        );
+        assert!(
+            window.lock_onfault(usize::MAX, 1).is_err(),
+            "offset that overflows"
+        );
         drop(window);
         drop(file);
         std::fs::remove_file(&path).ok();

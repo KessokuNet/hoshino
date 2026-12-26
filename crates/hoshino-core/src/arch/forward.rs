@@ -1384,7 +1384,9 @@ fn dense(file: &GgufFile, name: &str, out_dim: usize, in_dim: usize) -> Result<V
         .tensor(name)
         .ok_or_else(|| format!("tensor {name} not found"))?;
     let bytes = file.read_tensor_bytes_at(info)?;
-    dequant_row(info.kind, &bytes, out_dim * in_dim)
+    let mut out = dequant_row(info.kind, &bytes, out_dim * in_dim)?;
+    crate::arch::scale::finish(file, name, &mut out, 0)?;
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -33,8 +33,8 @@ pub use blocks::{
     dequant_q2_0, dequant_q4_0, dequant_q4_k, dequant_q5_k, dequant_q6_k, dequant_q8_0,
     dequant_row, elems_per_block, ggml, load_pq2_slice, load_q4_0_word, load_q4k_chunk,
     load_q4k_word, load_q5k_chunk, load_q5k_word, load_q6k_word, load_q8_0_word, p5_slice_dot,
-    quantize_pq2_0m, t3_slice_dot, u27_slice_dot, u81_slice_dot,
-    row_bytes, scale_min_k4, store_pq2_slice,
+    quantize_pq2_0m, row_bytes, scale_min_k4, store_pq2_slice, t3_slice_dot, u27_slice_dot,
+    u81_slice_dot,
 };
 pub use cube::*;
 pub use floats::{

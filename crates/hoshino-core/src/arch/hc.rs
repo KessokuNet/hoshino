@@ -76,7 +76,14 @@ pub fn mix(res: &[f32], w: &HcMix) -> Result<MixOut, String> {
 
     let inject = (w.inject_rows > 0).then(|| {
         let mut inj = vec![0.0f32; w.inject_rows];
-        matvec(&w.down_inject, &xn, &mut inj, w.inject_rows, hcw, w.low_rank);
+        matvec(
+            &w.down_inject,
+            &xn,
+            &mut inj,
+            w.inject_rows,
+            hcw,
+            w.low_rank,
+        );
         for v in inj.iter_mut() {
             *v *= scale;
         }
@@ -176,7 +183,13 @@ fn f32_matvec(
 ///
 /// `inject` is what [`mix`] returned, already scaled by `1/hc` there, so no
 /// second scale happens here.
-pub fn combine(res: &mut [f32], sub: &[f32], inject: &[f32], hc: usize, ne: usize) -> Result<(), String> {
+pub fn combine(
+    res: &mut [f32],
+    sub: &[f32],
+    inject: &[f32],
+    hc: usize,
+    ne: usize,
+) -> Result<(), String> {
     if res.len() != hc * ne || sub.len() != ne || inject.len() != hc {
         return Err(format!(
             "hyper-connection combine needs residual {}, sublayer {ne} and {hc} injects, \
@@ -289,8 +302,16 @@ mod tests {
         let s0 = sigmoid(lo);
         let want0 = (0.8485281 * s0) / 2.0;
         let want1 = (1.1313708 * sigmoid(0.0)) / 2.0;
-        assert!((out.dst[0] - want0).abs() < 1e-5, "{} vs {want0}", out.dst[0]);
-        assert!((out.dst[1] - want1).abs() < 1e-5, "{} vs {want1}", out.dst[1]);
+        assert!(
+            (out.dst[0] - want0).abs() < 1e-5,
+            "{} vs {want0}",
+            out.dst[0]
+        );
+        assert!(
+            (out.dst[1] - want1).abs() < 1e-5,
+            "{} vs {want1}",
+            out.dst[1]
+        );
         // Inject row 0 reads the normed first lane of stream 0, row 1 reads
         // stream 1's, both scaled by 1/hc.
         let inj = out.inject.expect("a block has inject rows");
@@ -378,11 +399,16 @@ mod tests {
         }
         let file = hoshino_gguf::open_gguf(path).unwrap();
         let w = HcMix::load_block(&file, 0, "attn", 4, 2048, 256, 1e-6).unwrap();
-        let res: Vec<f32> = (0..8192).map(|i| ((i * 13) % 97) as f32 / 97.0 - 0.5).collect();
+        let res: Vec<f32> = (0..8192)
+            .map(|i| ((i * 13) % 97) as f32 / 97.0 - 0.5)
+            .collect();
         let out = mix(&res, &w).unwrap();
         assert_eq!(out.dst.len(), 2048);
         assert!(out.dst.iter().all(|v| v.is_finite()));
-        assert!(out.dst.iter().any(|v| v.abs() > 1e-6), "the mix collapsed to zero");
+        assert!(
+            out.dst.iter().any(|v| v.abs() > 1e-6),
+            "the mix collapsed to zero"
+        );
         let inj = out.inject.expect("a block mixer has inject rows");
         assert_eq!(inj.len(), 4);
         assert!(inj.iter().all(|v| v.is_finite()));
@@ -398,7 +424,9 @@ fn dense(file: &hoshino_gguf::GgufFile, name: &str, n: usize) -> Result<Vec<f32>
         .tensor(name)
         .ok_or_else(|| format!("tensor {name} not found"))?;
     let bytes = file.read_tensor_bytes_at(info)?;
-    hoshino_num::dequant_row(info.kind, &bytes, n)
+    let mut out = hoshino_num::dequant_row(info.kind, &bytes, n)?;
+    crate::arch::scale::finish(file, name, &mut out, 0)?;
+    Ok(out)
 }
 
 impl HcMix {

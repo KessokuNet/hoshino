@@ -264,6 +264,23 @@ pub fn moe_ffn(
     let mut down = vec![0.0f32; w.n_embd];
     for (&expert, &weight) in r.experts.iter().zip(r.weights.iter()) {
         let (gate_group, gate_slice) = banks.gate.locate(expert)?;
+        if is_trellis(gate_slice.kind) {
+            let gate_mat = gate_group.decode(expert)?;
+            matvec_f32(&gate_mat, x, &mut gate, gate_slice.rows, gate_slice.cols);
+            let up_mat = banks.up.locate(expert)?.0.decode(expert)?;
+            matvec_f32(&up_mat, x, &mut up, gate_slice.rows, gate_slice.cols);
+            for i in 0..w.n_ff {
+                let g = gate[i];
+                act[i] = g / (1.0 + (-g).exp()) * up[i];
+            }
+            let (down_group, down_slice) = banks.down.locate(expert)?;
+            let down_mat = down_group.decode(expert)?;
+            matvec_f32(&down_mat, &act, &mut down, down_slice.rows, down_slice.cols);
+            for i in 0..w.n_embd {
+                out[i] += weight * down[i];
+            }
+            continue;
+        }
         let gate_bytes = &gate_group.bytes(expert).expect("locate found it");
         matvec_packed(
             gate_bytes,
@@ -331,60 +348,41 @@ pub fn moe_ffn_device(
     let x_t = backend::upload_f32(&device, x);
     let mut out = shared_expert_device(&device, &x_t, w)?;
     let (qx, qs) = q8(&device, &x_t, w.n_embd)?;
+    let ys = backend::upload_f32(&device, &[0.0]);
     for (&expert, &weight) in r.experts.iter().zip(r.weights.iter()) {
         let (gate_group, gate_slice) = banks.gate.locate(expert)?;
-        let gate_bytes = gate_group.bytes(expert).expect("locate found it");
-        let gate_w = cached_packed(
-            cache,
-            &device,
-            layer,
-            0,
-            expert,
-            &gate_bytes,
-            gate_slice.kind,
-            gate_slice.rows,
-            gate_slice.cols,
-        )?;
-        let gate = launch_packed(
-            gate_slice.kind,
+        let (gate_kind, gate_w) = cached_weight(cache, &device, layer, 0, expert, gate_group)?;
+        let gate = launch_expert(
+            gate_kind,
             gate_w,
+            &x_t,
+            &ys,
             &qx,
             &qs,
             gate_slice.rows,
             gate_slice.cols,
         );
         let (up_group, up_slice) = banks.up.locate(expert)?;
-        let up_bytes = up_group.bytes(expert).expect("locate found it");
-        let up_w = cached_packed(
-            cache,
-            &device,
-            layer,
-            1,
-            expert,
-            &up_bytes,
-            up_slice.kind,
+        let (up_kind, up_w) = cached_weight(cache, &device, layer, 1, expert, up_group)?;
+        let up = launch_expert(
+            up_kind,
+            up_w,
+            &x_t,
+            &ys,
+            &qx,
+            &qs,
             up_slice.rows,
             up_slice.cols,
-        )?;
-        let up = launch_packed(up_slice.kind, up_w, &qx, &qs, up_slice.rows, up_slice.cols);
+        );
         let act = backend::swiglu(gate, up);
         let (qa, qas) = q8(&device, &act, w.n_ff)?;
         let (down_group, down_slice) = banks.down.locate(expert)?;
-        let down_bytes = down_group.bytes(expert).expect("locate found it");
-        let down_w = cached_packed(
-            cache,
-            &device,
-            layer,
-            2,
-            expert,
-            &down_bytes,
-            down_slice.kind,
-            down_slice.rows,
-            down_slice.cols,
-        )?;
-        let down = launch_packed(
-            down_slice.kind,
+        let (down_kind, down_w) = cached_weight(cache, &device, layer, 2, expert, down_group)?;
+        let down = launch_expert(
+            down_kind,
             down_w,
+            &act,
+            &ys,
             &qa,
             &qas,
             down_slice.rows,
@@ -469,24 +467,59 @@ fn packed_matvec(
     Ok(launch_packed(kind, w, y, ys, rows, cols))
 }
 
-fn cached_packed(
+fn is_trellis(kind: u32) -> bool {
+    (10101..=10108).contains(&kind)
+}
+
+/// The uploaded weight and the kind the matvec should launch. A trellis expert
+/// is decoded here, scales included, and launched as f32.
+fn cached_weight(
     cache: &mut KeyCache<backend::Tensor<1>>,
     device: &burn::tensor::Device,
     layer: usize,
     proj: usize,
     expert: usize,
-    bytes: &[u8],
+    group: &crate::experts::ExpertGroup,
+) -> Result<(u32, backend::Tensor<1>), String> {
+    let key = (layer, proj, expert);
+    let slice = group
+        .slice(expert)
+        .ok_or_else(|| format!("expert {expert} is not in this group"))?;
+    let launch_kind = if is_trellis(slice.kind) {
+        0
+    } else {
+        slice.kind
+    };
+    if let Some(w) = cache.get(key) {
+        return Ok((launch_kind, w));
+    }
+    let w = if is_trellis(slice.kind) {
+        backend::upload_f32(device, &group.decode(expert)?)
+    } else {
+        let bytes = group
+            .bytes(expert)
+            .ok_or_else(|| format!("expert {expert} is not in this group"))?;
+        upload_packed(device, bytes, slice.kind, slice.rows, slice.cols)?
+    };
+    cache.insert(key, w.clone());
+    Ok((launch_kind, w))
+}
+
+fn launch_expert(
     kind: u32,
+    w: backend::Tensor<1>,
+    x: &backend::Tensor<1>,
+    ys_f32: &backend::Tensor<1>,
+    y: &backend::Tensor<1>,
+    ys: &backend::Tensor<1>,
     rows: usize,
     cols: usize,
-) -> Result<backend::Tensor<1>, String> {
-    let key = (layer, proj, expert);
-    if let Some(w) = cache.get(key) {
-        return Ok(w);
+) -> backend::Tensor<1> {
+    if kind == 0 {
+        launch_packed(0, w, x, ys_f32, rows, cols)
+    } else {
+        launch_packed(kind, w, y, ys, rows, cols)
     }
-    let w = upload_packed(device, bytes, kind, rows, cols)?;
-    cache.insert(key, w.clone());
-    Ok(w)
 }
 
 fn upload_packed(
@@ -611,7 +644,9 @@ fn dense(file: &GgufFile, name: &str, out_dim: usize, in_dim: usize) -> Result<V
         .tensor(name)
         .ok_or_else(|| format!("tensor {name} not found"))?;
     let bytes = file.read_tensor_bytes_at(info)?;
-    dequant_row(info.kind, &bytes, out_dim * in_dim)
+    let mut out = dequant_row(info.kind, &bytes, out_dim * in_dim)?;
+    crate::arch::scale::finish(file, name, &mut out, 0)?;
+    Ok(out)
 }
 
 #[cfg(test)]

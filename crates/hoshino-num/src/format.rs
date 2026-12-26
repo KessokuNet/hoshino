@@ -12,10 +12,10 @@
 
 use crate::blocks::{
     EQ1_BLOCK_BYTES, EQ2_BLOCK_BYTES, EQ3_BLOCK_BYTES, EQ4_BLOCK_BYTES, EQ6_BLOCK_BYTES,
-    EQ8_BLOCK_BYTES, P5_1_BLOCK_BYTES, PQ2_0_BLOCK_BYTES, PQ2_0M_BLOCK_BYTES, Q2_0_BLOCK_BYTES,
-    Q4_0_BLOCK_BYTES, Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES,
-    QK_EQ, QK_K, QK_P5_1, QK_PQ2_0, QK_PQ2_0M, QK_T3_2, QK_U27_1, QK_U81_1, QK2_0, QK4_0, QK8_0,
-    T3_2_BLOCK_BYTES, U27_1_BLOCK_BYTES, U81_1_BLOCK_BYTES, ggml,
+    EQ8_BLOCK_BYTES, IQ4_NL_BLOCK_BYTES, P5_1_BLOCK_BYTES, PQ2_0_BLOCK_BYTES, PQ2_0M_BLOCK_BYTES,
+    Q2_0_BLOCK_BYTES, Q4_0_BLOCK_BYTES, Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES,
+    Q8_0_BLOCK_BYTES, QK_EQ, QK_K, QK_P5_1, QK_PQ2_0, QK_PQ2_0M, QK_T3_2, QK_U27_1, QK_U81_1,
+    QK2_0, QK4_0, QK4_NL, QK8_0, T3_2_BLOCK_BYTES, U27_1_BLOCK_BYTES, U81_1_BLOCK_BYTES, ggml,
 };
 
 /// A packed weight format: `ggml_type` id, name, and its block geometry.
@@ -55,6 +55,8 @@ impl QuantFormat {
     pub const EQ4: Self = Self::new(ggml::EQ4, "EQ4", QK_EQ, EQ4_BLOCK_BYTES);
     pub const EQ6: Self = Self::new(ggml::EQ6, "EQ6", QK_EQ, EQ6_BLOCK_BYTES);
     pub const EQ8: Self = Self::new(ggml::EQ8, "EQ8", QK_EQ, EQ8_BLOCK_BYTES);
+    /// IQ4_NL. Host decode only: the n-gram table is read a row at a time.
+    pub const IQ4_NL: Self = Self::new(ggml::IQ4_NL, "IQ4_NL", QK4_NL, IQ4_NL_BLOCK_BYTES);
     /// KV-cache codec. Absent from [`Self::from_kind`]: a model weight of this
     /// type is not a matvec the kernels can run.
     pub const PQ2_0M: Self = Self::new(ggml::PQ2_0M, "PQ2_0M", QK_PQ2_0M, PQ2_0M_BLOCK_BYTES);
@@ -96,6 +98,7 @@ impl QuantFormat {
             ggml::EQ4 => Some(Self::EQ4),
             ggml::EQ6 => Some(Self::EQ6),
             ggml::EQ8 => Some(Self::EQ8),
+            ggml::IQ4_NL => Some(Self::IQ4_NL),
             _ => None,
         }
     }
@@ -171,6 +174,7 @@ mod tests {
             QuantFormat::EQ4,
             QuantFormat::EQ6,
             QuantFormat::EQ8,
+            QuantFormat::IQ4_NL,
         ] {
             assert_eq!(QuantFormat::from_kind(fmt.kind), Some(fmt));
         }
