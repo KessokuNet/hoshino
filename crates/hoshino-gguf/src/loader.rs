@@ -246,16 +246,20 @@ fn ngram_sibling(path: &Path) -> Option<PathBuf> {
     let name = path.file_name()?.to_str()?;
     let stem = name.split("-00001-of-").next()?;
     let dir = path.parent()?.parent()?.join("ngram");
-    std::fs::read_dir(&dir).ok()?.find_map(|entry| {
-        let entry = entry.ok()?;
+    let entries = std::fs::read_dir(&dir).ok()?;
+    let mut any = None;
+    for entry in entries.flatten() {
         let n = entry.file_name();
-        let n = n.to_str()?;
-        if n.starts_with(&format!("{stem}-ngram-")) && n.ends_with(".gguf") {
-            Some(entry.path())
-        } else {
-            None
+        let Some(n) = n.to_str() else { continue };
+        if !n.ends_with(".gguf") || !n.contains("-ngram-") {
+            continue;
         }
-    })
+        if n.starts_with(&format!("{stem}-ngram-")) {
+            return Some(entry.path());
+        }
+        any = Some(entry.path());
+    }
+    any
 }
 
 pub fn metadata_u64(metadata: &BTreeMap<String, Value>, key: &str) -> Option<u64> {

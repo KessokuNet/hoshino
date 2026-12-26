@@ -472,7 +472,9 @@ fn is_trellis(kind: u32) -> bool {
 }
 
 /// The uploaded weight and the kind the matvec should launch. A trellis expert
-/// is decoded here, scales included, and launched as f32.
+/// is decoded here, scales included, and launched as f32. The decoded f32 is
+/// not cached: a 512x2048 expert is 4 MB, and the packed cache was sized for the
+/// packed bytes, not that expansion.
 fn cached_weight(
     cache: &mut KeyCache<backend::Tensor<1>>,
     device: &burn::tensor::Device,
@@ -501,7 +503,9 @@ fn cached_weight(
             .ok_or_else(|| format!("expert {expert} is not in this group"))?;
         upload_packed(device, bytes, slice.kind, slice.rows, slice.cols)?
     };
-    cache.insert(key, w.clone());
+    if !is_trellis(slice.kind) {
+        cache.insert(key, w.clone());
+    }
     Ok((launch_kind, w))
 }
 
