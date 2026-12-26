@@ -7,6 +7,7 @@
 pub mod dory2;
 pub mod gemma4;
 mod hadamard;
+pub mod hc;
 pub mod lfm3;
 pub mod moe;
 mod plan;
