@@ -560,6 +560,13 @@ pub enum GGMLType {
     // 512.
     P5_1 = 64,
     T3_2 = 67,
+    // Magnitude Elastic trellis. The parse names them; the kernels decide.
+    EQ1 = 10101,
+    EQ2 = 10102,
+    EQ3 = 10103,
+    EQ4 = 10104,
+    EQ6 = 10106,
+    EQ8 = 10108,
 }
 
 impl Display for GGMLType {
@@ -611,6 +618,12 @@ impl Display for GGMLType {
             GGMLType::U81_1 => write!(f, "U81_1"),
             GGMLType::P5_1 => write!(f, "P5_1"),
             GGMLType::T3_2 => write!(f, "T3_2"),
+            GGMLType::EQ1 => write!(f, "EQ1"),
+            GGMLType::EQ2 => write!(f, "EQ2"),
+            GGMLType::EQ3 => write!(f, "EQ3"),
+            GGMLType::EQ4 => write!(f, "EQ4"),
+            GGMLType::EQ6 => write!(f, "EQ6"),
+            GGMLType::EQ8 => write!(f, "EQ8"),
             GGMLType::Count => write!(f, "Count"),
         }
     }
@@ -666,6 +679,12 @@ impl TryFrom<u32> for GGMLType {
             66 => GGMLType::U27_1,
             67 => GGMLType::T3_2,
             68 => GGMLType::U81_1,
+            10101 => GGMLType::EQ1,
+            10102 => GGMLType::EQ2,
+            10103 => GGMLType::EQ3,
+            10104 => GGMLType::EQ4,
+            10106 => GGMLType::EQ6,
+            10108 => GGMLType::EQ8,
             _ => return Err(anyhow!("invalid GGML type")),
         })
     }
@@ -728,6 +747,8 @@ impl GGUFModel {
                 // Fork formats: 128 weights per block, except T3_2's 512.
                 64 | 66 | 68 => 128,
                 67 => 512,
+                // Magnitude EQ: 256 weights per block.
+                10101..=10108 => 256,
                 _ if kind < 2 => 1,
                 _ if kind < 10 => 32,
                 _ => 256,
@@ -781,6 +802,12 @@ impl GGUFModel {
                 GGMLType::U27_1 => 80,
                 GGMLType::T3_2 => 108,
                 GGMLType::U81_1 => 108,
+                GGMLType::EQ1 => 35,
+                GGMLType::EQ2 => 68,
+                GGMLType::EQ3 => 101,
+                GGMLType::EQ4 => 134,
+                GGMLType::EQ6 => 197,
+                GGMLType::EQ8 => 263,
                 GGMLType::Count => unreachable!("GGMLType::Count is not a real data format"),
             };
 
