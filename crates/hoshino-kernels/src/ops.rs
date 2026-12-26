@@ -6,8 +6,8 @@ use cubecl_runtime::client::Client;
 use cubecl_runtime::server::Handle;
 
 use hoshino_num::{
-    QuantFormat, load_pq2_slice, load_q4_0_word, load_q4k_chunk, load_q5k_chunk, load_q6k_word,
-    load_q8_0_word, store_pq2_slice,
+    load_pq2_slice, load_q4_0_word, load_q4k_chunk, load_q5k_chunk, load_q6k_word, load_q8_0_word,
+    p5_slice_dot, store_pq2_slice, t3_slice_dot, u27_slice_dot, u81_slice_dot, QuantFormat,
 };
 
 /// Rows a single matvec workgroup computes: one 64-lane plane per row, four
@@ -1540,13 +1540,84 @@ pub fn zero_fill(buf: &mut [f32], n: usize) {
     }
 }
 
+/// P5_1, U27_1, T3_2 and U81_1. `kind` picks the slice dot; the block geometry
+/// is `elems` and `block_bytes`, the same split as the Q2 kernels.
+#[cube(launch)]
+pub fn matvec_ternary(
+    w: &[u32],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+    elems: usize,
+    block_bytes: usize,
+    kind: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+        * ROWS_PER_GROUP
+        + tid / 64usize)
+        * ROWS_PER_LANE;
+    if row < out_dim {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        let slices = elems / 32usize;
+        let nb = in_dim / elems;
+        let base0 = row * nb * block_bytes;
+        let base1 = row2 * nb * block_bytes;
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut wi = lane;
+        while wi < nb * slices {
+            let b = wi / slices;
+            let si = wi % slices;
+            let x = b * elems + si * 32usize;
+            let s = b * slices + si;
+            acc0 += ternary_slice(w, base0 + b * block_bytes, si, y, x, kind) * ys[s];
+            acc1 += ternary_slice(w, base1 + b * block_bytes, si, y, x, kind) * ys[s];
+            wi += 64usize;
+        }
+        let s0 = plane_sum(acc0);
+        let s1 = plane_sum(acc1);
+        if lane == 0usize {
+            out[row] = s0;
+            out[row2] = s1;
+        }
+    }
+}
+
+#[cube]
+fn ternary_slice(
+    w: &[u32],
+    base: usize,
+    si: usize,
+    y: &[Vector<i32, Const<4>>],
+    xbase: usize,
+    kind: u32,
+) -> f32 {
+    if kind == 64u32 {
+        p5_slice_dot(w, base, si, y, xbase)
+    } else if kind == 66u32 {
+        u27_slice_dot(w, base, si, y, xbase)
+    } else if kind == 67u32 {
+        t3_slice_dot(w, base, si, y, xbase)
+    } else {
+        u81_slice_dot(w, base, si, y, xbase)
+    }
+}
+
 // ---- launch wrappers ----
 
 /// Keep a row index inside the tensor so trailing rows redo the last one
 /// instead of reading past the weights.
 #[cube]
 fn clamp_row(row: usize, out_dim: usize) -> usize {
-    if row < out_dim { row } else { out_dim - 1usize }
+    if row < out_dim {
+        row
+    } else {
+        out_dim - 1usize
+    }
 }
 
 fn grid(n: usize) -> (CubeCount, CubeDim) {
@@ -1673,6 +1744,22 @@ fn launch_matvec(
                 out_dim,
                 in_dim,
             ),
+            QuantFormat::P5_1 | QuantFormat::U27_1 | QuantFormat::T3_2 | QuantFormat::U81_1 => {
+                matvec_ternary::launch(
+                    client,
+                    count,
+                    dim,
+                    arg(w, words),
+                    arg(y, in_dim),
+                    arg(ys, in_dim / 32),
+                    arg(out, out_dim),
+                    out_dim,
+                    in_dim,
+                    fmt.block_elems,
+                    fmt.block_bytes,
+                    fmt.kind,
+                )
+            }
             other => panic!("unsupported weight format {}", other.name),
         }
     }

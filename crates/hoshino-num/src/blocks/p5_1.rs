@@ -7,8 +7,12 @@
 //! `ggml-quants.c`; the byte stores `ceil(q * 128 / 125) << 1` and a fraction
 //! `f = 5 * byte & 0xFE; digit = f >> 8; f = f & 0xFF` recovers the digits.
 //!
-//! Only routed experts use this format; it has no device word here yet.
+//! The device dot is [`p5_slice_dot`]: one 32-weight chunk, codes in `-2..=2`,
+//! times the block's f16 scale.
 
+use cubecl::prelude::*;
+
+use crate::cube::{f16_word_at, word_at};
 use crate::floats::f16_at;
 
 /// Weights per P5_1 block.
@@ -42,8 +46,7 @@ pub fn p5_1_codes(qs: &[u8]) -> [i8; QK_P5_1] {
                 qc[12 + 4 * n + j] = ((t >> 8) - 2) as i8;
                 f = t & 0xFF;
             }
-            f = ((a & 1) | ((b & 1) << 1) | ((((h >> (12 * c + 3 * j)) & 7) as i32) << 2))
-                << 3;
+            f = ((a & 1) | ((b & 1) << 1) | ((((h >> (12 * c + 3 * j)) & 7) as i32) << 2)) << 3;
             for n in 0..2 {
                 let t = 5 * f;
                 qc[24 + 4 * n + j] = ((t >> 8) - 2) as i8;
@@ -52,6 +55,69 @@ pub fn p5_1_codes(qs: &[u8]) -> [i8; QK_P5_1] {
         }
     }
     q
+}
+
+/// Three bits of the 48-bit pair field at bit `bit`. The field can cross the
+/// two words.
+#[cube]
+fn p5_bits3(h0: u32, h1: u32, bit: u32) -> u32 {
+    if bit + 3u32 <= 32u32 {
+        (h0 >> bit) & 7u32
+    } else if bit >= 32u32 {
+        (h1 >> (bit - 32u32)) & 7u32
+    } else {
+        let used = 32u32 - bit;
+        ((h0 >> bit) | (h1 << used)) & 7u32
+    }
+}
+
+/// One 32-weight slice of a P5_1 block. The scale sits at byte 38.
+#[cube]
+pub fn p5_slice_dot(
+    w: &[u32],
+    base: usize,
+    si: usize,
+    y: &[Vector<i32, Const<4>>],
+    xbase: usize,
+) -> f32 {
+    let d = f16_word_at(w, base + 38usize);
+    let a_word = word_at(w, base + si * 8usize);
+    let b_word = word_at(w, base + si * 8usize + 4usize);
+    let h0 = word_at(w, base + 32usize);
+    let h1 = word_at(w, base + 36usize);
+    let mut acc = 0i32;
+    let vec0 = xbase / 4usize;
+    #[unroll]
+    for j in 0..4usize {
+        let a = (a_word >> u32::cast_from(j * 8usize)) & 0xFFu32;
+        let b = (b_word >> u32::cast_from(j * 8usize)) & 0xFFu32;
+        let mut f = a & 0xFEu32;
+        #[unroll]
+        for n in 0..3usize {
+            let t = 5u32 * f;
+            let code = i32::cast_from(t >> 8u32) - 2i32;
+            acc += code * y[vec0 + n].extract(j);
+            f = t & 0xFFu32;
+        }
+        f = b & 0xFEu32;
+        #[unroll]
+        for n in 0..3usize {
+            let t = 5u32 * f;
+            let code = i32::cast_from(t >> 8u32) - 2i32;
+            acc += code * y[vec0 + 3usize + n].extract(j);
+            f = t & 0xFFu32;
+        }
+        let h = p5_bits3(h0, h1, u32::cast_from(12usize * si + 3usize * j));
+        f = ((a & 1u32) | ((b & 1u32) << 1u32) | (h << 2u32)) << 3u32;
+        #[unroll]
+        for n in 0..2usize {
+            let t = 5u32 * f;
+            let code = i32::cast_from(t >> 8u32) - 2i32;
+            acc += code * y[vec0 + 6usize + n].extract(j);
+            f = t & 0xFFu32;
+        }
+    }
+    d * f32::cast_from(acc)
 }
 
 /// Dequantize one P5_1 block to 128 f32.
@@ -76,9 +142,8 @@ mod tests {
         for c in 0..4 {
             let qc = &q[32 * c..32 * c + 32];
             for j in 0..4 {
-                let ta = 25 * (qc[j] as i32 + 2)
-                    + 5 * (qc[4 + j] as i32 + 2)
-                    + (qc[8 + j] as i32 + 2);
+                let ta =
+                    25 * (qc[j] as i32 + 2) + 5 * (qc[4 + j] as i32 + 2) + (qc[8 + j] as i32 + 2);
                 let tb = 25 * (qc[12 + j] as i32 + 2)
                     + 5 * (qc[16 + j] as i32 + 2)
                     + (qc[20 + j] as i32 + 2);

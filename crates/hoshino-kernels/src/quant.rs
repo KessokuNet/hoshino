@@ -7,8 +7,8 @@
 // read the same block layouts (consts from `hoshino-num`).
 
 pub use hoshino_num::{
-    Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK_K, QK8_0,
     dequant_q4_k, dequant_q5_k, dequant_q6_k, dequant_q8_0, f16_at, f16_to_f32, scale_min_k4,
+    Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK8_0, QK_K,
 };
 
 pub fn dequant_row(kind: u32, bytes: &[u8], in_dim: usize) -> Vec<f32> {
@@ -435,6 +435,70 @@ mod tests {
                 assert!(
                     (g - w).abs() <= 1e-3,
                     "token {t} row {r}: matmul {g} vs matvec {w}"
+                );
+            }
+        }
+    }
+
+    /// Zero blocks and one marked byte per codec, against `dequant_row`.
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn cube_matvec_ternary_matches_num_oracle_on_vulkan() {
+        let client = crate::probe_client();
+        // Two rows, so a plane that writes only one row fails the second.
+        // in_dim is one block, which is 128 except T3_2's 512.
+        let cases: [(u32, usize, usize); 4] = [
+            (hoshino_num::ggml::U27_1, 80, 128),
+            (hoshino_num::ggml::U81_1, 108, 128),
+            (hoshino_num::ggml::P5_1, 40, 128),
+            (hoshino_num::ggml::T3_2, 108, 512),
+        ];
+        for (kind, block, elems) in cases {
+            let mut rows = Vec::new();
+            for mark in [0u8, 0xA5] {
+                let mut blk = vec![0u8; block];
+                if kind == hoshino_num::ggml::T3_2 {
+                    blk[0] = 200;
+                    blk[1] = 180;
+                    blk[2] = 160;
+                    blk[3] = 140;
+                } else if kind == hoshino_num::ggml::P5_1 {
+                    let scale = hoshino_num::f32_to_f16(0.5).to_le_bytes();
+                    blk[38..40].copy_from_slice(&scale);
+                } else {
+                    let scale = hoshino_num::f32_to_f16(1.0).to_le_bytes();
+                    blk[0..2].copy_from_slice(&scale);
+                }
+                if block > 4 {
+                    blk[4] = mark;
+                }
+                rows.extend_from_slice(&blk);
+            }
+            rows.extend_from_slice(&[0u8; 4]);
+            let x: Vec<f32> = (0..elems).map(|i| (i as f32) * 0.01 - 0.3).collect();
+            let xbytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let w = client.create_from_slice(&rows);
+            let xh = client.create_from_slice(&xbytes);
+            let y = client.empty(elems * 4);
+            let ys = client.empty(elems / 32 * 4);
+            let out = client.empty(2 * 4);
+            crate::ops::Ops::quantize_q8(&client, &xh, &y, &ys, elems);
+            let fmt = hoshino_num::QuantFormat::from_kind(kind).unwrap();
+            crate::ops::Ops::matvec(&client, fmt, &w, &y, &ys, &out, 2, elems);
+            let got: Vec<f32> = client
+                .read_one(out)
+                .expect("read out")
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            for (r, g) in got.iter().enumerate() {
+                let blk = &rows[r * block..(r + 1) * block];
+                let row = hoshino_num::dequant_row(kind, blk, elems).unwrap();
+                let abs: f32 = row.iter().zip(&x).map(|(w, v)| (w * v).abs()).sum();
+                let want: f32 = row.iter().zip(&x).map(|(w, v)| w * v).sum();
+                assert!(
+                    (g - want).abs() <= 2e-3 * abs.max(1.0),
+                    "kind {kind} row {r}: cube {g} vs oracle {want}"
                 );
             }
         }

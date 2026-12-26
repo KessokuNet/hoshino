@@ -11,9 +11,10 @@
 //! tile-quant schemes that library implements.
 
 use crate::blocks::{
-    PQ2_0_BLOCK_BYTES, PQ2_0M_BLOCK_BYTES, Q2_0_BLOCK_BYTES, Q4_0_BLOCK_BYTES, Q4_K_BLOCK_BYTES,
-    Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK_K, QK_PQ2_0, QK_PQ2_0M, QK2_0, QK4_0,
-    QK8_0, ggml,
+    ggml, P5_1_BLOCK_BYTES, PQ2_0M_BLOCK_BYTES, PQ2_0_BLOCK_BYTES, Q2_0_BLOCK_BYTES,
+    Q4_0_BLOCK_BYTES, Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES,
+    QK2_0, QK4_0, QK8_0, QK_K, QK_P5_1, QK_PQ2_0, QK_PQ2_0M, QK_T3_2, QK_U27_1, QK_U81_1,
+    T3_2_BLOCK_BYTES, U27_1_BLOCK_BYTES, U81_1_BLOCK_BYTES,
 };
 
 /// A packed weight format: `ggml_type` id, name, and its block geometry.
@@ -40,6 +41,11 @@ impl QuantFormat {
     pub const Q6_K: Self = Self::new(ggml::Q6_K, "Q6_K", QK_K, Q6_K_BLOCK_BYTES);
     pub const Q2_0: Self = Self::new(ggml::Q2_0, "Q2_0", QK2_0, Q2_0_BLOCK_BYTES);
     pub const PQ2_0: Self = Self::new(ggml::PQ2_0, "PQ2_0", QK_PQ2_0, PQ2_0_BLOCK_BYTES);
+    /// TernaryNet routed-expert codecs. The matvec dequantizes on the device.
+    pub const P5_1: Self = Self::new(ggml::P5_1, "P5_1", QK_P5_1, P5_1_BLOCK_BYTES);
+    pub const U27_1: Self = Self::new(ggml::U27_1, "U27_1", QK_U27_1, U27_1_BLOCK_BYTES);
+    pub const T3_2: Self = Self::new(ggml::T3_2, "T3_2", QK_T3_2, T3_2_BLOCK_BYTES);
+    pub const U81_1: Self = Self::new(ggml::U81_1, "U81_1", QK_U81_1, U81_1_BLOCK_BYTES);
     /// KV-cache codec. Absent from [`Self::from_kind`]: a model weight of this
     /// type is not a matvec the kernels can run.
     pub const PQ2_0M: Self = Self::new(ggml::PQ2_0M, "PQ2_0M", QK_PQ2_0M, PQ2_0M_BLOCK_BYTES);
@@ -71,6 +77,10 @@ impl QuantFormat {
             ggml::Q6_K => Some(Self::Q6_K),
             ggml::Q2_0 => Some(Self::Q2_0),
             ggml::PQ2_0 => Some(Self::PQ2_0),
+            ggml::P5_1 => Some(Self::P5_1),
+            ggml::U27_1 => Some(Self::U27_1),
+            ggml::T3_2 => Some(Self::T3_2),
+            ggml::U81_1 => Some(Self::U81_1),
             _ => None,
         }
     }
@@ -136,6 +146,10 @@ mod tests {
             QuantFormat::Q6_K,
             QuantFormat::Q2_0,
             QuantFormat::PQ2_0,
+            QuantFormat::P5_1,
+            QuantFormat::U27_1,
+            QuantFormat::T3_2,
+            QuantFormat::U81_1,
         ] {
             assert_eq!(QuantFormat::from_kind(fmt.kind), Some(fmt));
         }

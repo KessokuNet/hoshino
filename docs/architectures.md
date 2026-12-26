@@ -53,6 +53,6 @@ that architecture and its experts are what the streaming work is for:
   indexer. `Qwen4expArch` runs that trunk through `load_arch`. Routed experts
   stay mapped and are prefetched before the step reads the first of them. The
   engram table (`per_layer_token_embd`) stays in host RAM and is read by window.
-- Still missing on the device: matvecs for `P5_1`, `T3_2`, `U27_1` and `U81_1`.
-  Until those exist the step decodes on the CPU, and the report's
-  `vram_peak_mb` stays 0.
+- The device matvec knows `P5_1`, `T3_2`, `U27_1` and `U81_1`. The qwen4exp
+  graph itself still runs on the host, so a `Qwen4expArch` report keeps
+  `vram_peak_mb` at 0.

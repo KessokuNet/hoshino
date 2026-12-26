@@ -4,7 +4,8 @@
 //! infr's `arch::ALL`. A name here is recognized so a GGUF fails with what it
 //! is waiting on, instead of as an unknown architecture. `qwen35`, `lfm3` and
 //! `qwen4exp` are absent on purpose: those load and run. qwen4exp's step is
-//! the host trunk; it has no device matvec yet. `dory2` also runs, and it is
+//! still the host trunk. The ternary expert matvec is on the device; the rest
+//! of the graph is not. `dory2` also runs, and it is
 //! not in infr's set, so it is not a row here either.
 
 /// One GGUF architecture that does not run here yet.

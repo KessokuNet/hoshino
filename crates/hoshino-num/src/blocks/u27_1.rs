@@ -5,8 +5,12 @@
 //! part is packed as the fork's 28-byte ternary block (`qh` 4-trit bytes, `qs`
 //! 5-trit bytes) — the same digit rule as [`super::t3_2`]. Part `a` is `qha`
 //! then `qsa`, part `b` is `qsb` then `qhb`, part `c` is `qhc` then `qsc`.
-//! Routed experts use this format; it has no device word yet.
+//! The device dot is [`u27_slice_dot`]: one 32-weight chunk against one Q8
+//! block, the three parts combined as `9a + 3b + c`.
 
+use cubecl::prelude::*;
+
+use crate::cube::{f16_word_at, word_at};
 use crate::floats::f16_at;
 
 /// Weights per U27_1 block.
@@ -52,6 +56,115 @@ pub(crate) fn unpack_ternary128(qh: &[u8], qs: &[u8], out: &mut [i8]) {
         out[base + 30] = (trit_digit(qh_b, p) - 1) as i8;
         out[base + 31] = (trit_digit(qh_b, p + 1) - 1) as i8;
     }
+}
+
+/// Digit `n` (0..4) of a 3-packed trit byte, as a code in `-1..=1`.
+///
+/// The same rule as [`trit_digit`], minus one so a zero byte is code `-1`.
+#[cube]
+fn trit(byte: u32, n: u32) -> i32 {
+    let pow = if n == 0u32 {
+        1u32
+    } else if n == 1u32 {
+        3u32
+    } else if n == 2u32 {
+        9u32
+    } else if n == 3u32 {
+        27u32
+    } else {
+        81u32
+    };
+    let mixed = (byte * pow) & 0xFFu32;
+    i32::cast_from((mixed * 3u32) >> 8u32) - 1i32
+}
+
+/// Integer dot of one 32-trit chunk against the Q8 block at `xbase`.
+///
+/// `w_word` is `qs[4c..4c+4]`. `x0` and `x1` are the two tail bytes. `qh` is
+/// the shared byte and `pair` is 0 or 2, the half of it this chunk owns.
+#[cube]
+pub fn ternary_chunk_dot(
+    w_word: u32,
+    x0: u32,
+    x1: u32,
+    qh: u32,
+    pair: u32,
+    y: &[Vector<i32, Const<4>>],
+    xbase: usize,
+) -> i32 {
+    let vec0 = xbase / 4usize;
+    let mut acc = 0i32;
+    #[unroll]
+    for i in 0..5usize {
+        let v = y[vec0 + i];
+        #[unroll]
+        for l in 0..4usize {
+            let byte = (w_word >> u32::cast_from(l * 8usize)) & 0xFFu32;
+            acc += trit(byte, u32::cast_from(i)) * v.extract(l);
+        }
+    }
+    let v5 = y[vec0 + 5usize];
+    #[unroll]
+    for l in 0..4usize {
+        acc += trit(x0, u32::cast_from(l)) * v5.extract(l);
+    }
+    let v6 = y[vec0 + 6usize];
+    #[unroll]
+    for l in 0..4usize {
+        acc += trit(x1, u32::cast_from(l)) * v6.extract(l);
+    }
+    let v7 = y[vec0 + 7usize];
+    acc += trit(x0, 4u32) * v7.extract(0usize);
+    acc += trit(x1, 4u32) * v7.extract(1usize);
+    acc += trit(qh, pair) * v7.extract(2usize);
+    acc += trit(qh, pair + 1u32) * v7.extract(3usize);
+    acc
+}
+
+/// Chunk `si` of the part whose `qh` and `qs` sit at those byte offsets.
+#[cube]
+pub fn ternary_part_dot(
+    w: &[u32],
+    base: usize,
+    qh_off: usize,
+    qs_off: usize,
+    si: usize,
+    y: &[Vector<i32, Const<4>>],
+    xbase: usize,
+) -> i32 {
+    let qh_at = base + qh_off + si / 2usize;
+    let qh_word = word_at(w, qh_at - qh_at % 4usize);
+    let qh = (qh_word >> u32::cast_from((qh_at % 4usize) * 8usize)) & 0xFFu32;
+    let pair = u32::cast_from((si % 2usize) * 2usize);
+    let w_word = word_at(w, base + qs_off + si * 4usize);
+    let x_word = word_at(w, base + qs_off + 16usize + si * 2usize);
+    ternary_chunk_dot(
+        w_word,
+        x_word & 0xFFu32,
+        (x_word >> 8u32) & 0xFFu32,
+        qh,
+        pair,
+        y,
+        xbase,
+    )
+}
+
+/// One 32-weight slice of a U27_1 block: `d * (9a + 3b + c)` against Q8.
+///
+/// The activation scale is the caller's; this is only the weight side.
+#[cube]
+pub fn u27_slice_dot(
+    w: &[u32],
+    base: usize,
+    si: usize,
+    y: &[Vector<i32, Const<4>>],
+    xbase: usize,
+) -> f32 {
+    let d = f16_word_at(w, base);
+    let a = ternary_part_dot(w, base, 2usize, 4usize, si, y, xbase);
+    let b = ternary_part_dot(w, base, 52usize, 28usize, si, y, xbase);
+    let c = ternary_part_dot(w, base, 54usize, 56usize, si, y, xbase);
+    d * f32::cast_from(9i32 * a + 3i32 * b + c)
 }
 
 /// Dequantize one U27_1 block to 128 f32.

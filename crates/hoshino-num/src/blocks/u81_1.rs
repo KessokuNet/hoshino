@@ -4,10 +4,13 @@
 //! Four ternary parts share the scale. A weight is `27a + 9b + 3c + e`. Parts
 //! `a`, `b` and `c` occupy the first 80 bytes, laid out as a [`super::u27_1`]
 //! block (whose code is `9a + 3b + c`), and part `e` follows in `qse` then
-//! `qhe`. The last two bytes are padding and never read. Routed experts use
-//! this format; it has no device word yet.
+//! `qhe`. The last two bytes are padding and never read. The device dot is
+//! [`u81_slice_dot`]: the U27 three parts plus `e` as `27a + 9b + 3c + e`.
 
-use super::u27_1::unpack_ternary128;
+use cubecl::prelude::*;
+
+use super::u27_1::{ternary_part_dot, unpack_ternary128};
+use crate::cube::f16_word_at;
 use crate::floats::f16_at;
 
 /// Weights per U81_1 block.
@@ -23,6 +26,23 @@ const QHC: usize = 54;
 const QSC: usize = 56;
 const QSE: usize = 80;
 const QHE: usize = 104;
+
+/// One 32-weight slice of a U81_1 block. The two pad bytes are not read.
+#[cube]
+pub fn u81_slice_dot(
+    w: &[u32],
+    base: usize,
+    si: usize,
+    y: &[Vector<i32, Const<4>>],
+    xbase: usize,
+) -> f32 {
+    let d = f16_word_at(w, base);
+    let a = ternary_part_dot(w, base, 2usize, 4usize, si, y, xbase);
+    let b = ternary_part_dot(w, base, 52usize, 28usize, si, y, xbase);
+    let c = ternary_part_dot(w, base, 54usize, 56usize, si, y, xbase);
+    let e = ternary_part_dot(w, base, 104usize, 80usize, si, y, xbase);
+    d * f32::cast_from(27i32 * a + 9i32 * b + 3i32 * c + e)
+}
 
 /// Dequantize one U81_1 block to 128 f32.
 pub fn dequant_u81_1(block: &[u8], out: &mut [f32]) {

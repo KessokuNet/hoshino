@@ -9,7 +9,13 @@
 //! fork's literal table bit for bit (checked against `ggml-quants.c`), so the
 //! table is generated rather than copied.
 //!
-//! Only routed experts use this format; it has no device word here yet.
+//! The device dot is [`t3_slice_dot`]. A slice is one 32-weight chunk of one
+//! sub-block, scaled by that sub-block's grid entry.
+
+use cubecl::prelude::*;
+
+use super::u27_1::ternary_part_dot;
+use crate::cube::word_at;
 
 /// Weights per T3_2 block.
 pub const QK_T3_2: usize = 512;
@@ -56,6 +62,42 @@ fn unpack_chunk(block: &[u8], s: usize, c: usize, q: &mut [i8; 32]) {
     let p = 2 * (c & 1);
     q[30] = (trit_digit(qh, p) - 1) as i8;
     q[31] = (trit_digit(qh, p + 1) - 1) as i8;
+}
+
+/// `D[k] = 2^((k - 328) / 32)` for `k > 0`, and `D[0] = 0`.
+#[cube]
+fn t3_grid(k: u32) -> f32 {
+    if k == 0u32 {
+        0.0f32
+    } else {
+        f32::powf(2.0f32, (f32::cast_from(k) - 328.0f32) / 32.0f32)
+    }
+}
+
+/// One 32-weight slice of a T3_2 block. `si` counts chunks across the four
+/// sub-blocks, so 0..16 covers the 512 weights.
+#[cube]
+pub fn t3_slice_dot(
+    w: &[u32],
+    base: usize,
+    si: usize,
+    y: &[Vector<i32, Const<4>>],
+    xbase: usize,
+) -> f32 {
+    let sub = si / 4usize;
+    let code_at = base + sub;
+    let code_word = word_at(w, code_at - code_at % 4usize);
+    let k = (code_word >> u32::cast_from((code_at % 4usize) * 8usize)) & 0xFFu32;
+    let dot = ternary_part_dot(
+        w,
+        base,
+        4usize + 2usize * sub,
+        12usize + 24usize * sub,
+        si % 4usize,
+        y,
+        xbase,
+    );
+    t3_grid(k) * f32::cast_from(dot)
 }
 
 /// Dequantize one T3_2 block to 512 f32.
