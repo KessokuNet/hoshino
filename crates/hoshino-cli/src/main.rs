@@ -145,13 +145,24 @@ struct ServeArgs {
 }
 
 fn init_tracing() {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
+    use tracing_subscriber::layer::SubscriberExt;
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    let fmt = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
-        .init();
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE);
+
+    #[cfg(feature = "tracy")]
+    let layer = tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt)
+        .with(tracing_tracy::TracyLayer::default());
+    #[cfg(not(feature = "tracy"))]
+    let layer = tracing_subscriber::registry().with(filter).with(fmt);
+
+    layer.init();
 }
 
 fn main() {

@@ -423,6 +423,7 @@ impl Trunk {
 
     /// Run one token at position `pos`, updating `state` in place, and return
     /// the logits in vocabulary order.
+    #[tracing::instrument(skip_all, fields(pos))]
     pub fn step(
         &mut self,
         token: u32,
@@ -453,6 +454,7 @@ impl Trunk {
         Ok(argmax(&logits) as u32)
     }
 
+    #[tracing::instrument(skip_all, fields(layer, pos))]
     fn block(
         &mut self,
         layer: usize,
@@ -724,6 +726,7 @@ fn attention(
 /// rotates adjacent pairs at the tail, so [`rope_tail`] stays. The score kernel
 /// only has a window start, and the indexer keep-set is not a window, so the
 /// masked dots stay here too.
+#[tracing::instrument(skip_all, fields(pos))]
 fn attention_device(
     x: &[f32],
     w: &AttnWeights,

@@ -165,6 +165,7 @@ pub fn gdn_block(
 ///
 /// Query and key are padded out to the value width because the step kernel
 /// declares both buffers that long. The lanes past the key heads are never read.
+#[tracing::instrument(skip_all, fields(pos))]
 pub fn gdn_block_device(
     x: &[f32],
     w: &GdnWeights,
@@ -309,6 +310,7 @@ fn geometry(x: &[f32], w: &GdnWeights) -> Result<(usize, usize, usize), String> 
     Ok((channels, key_dim, value_dim))
 }
 
+#[tracing::instrument(skip_all, level = "debug", fields(out_dim, in_dim))]
 fn f32_matvec(
     device: &burn::tensor::Device,
     ys: &backend::Tensor<1>,

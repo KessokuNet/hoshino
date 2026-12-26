@@ -108,6 +108,7 @@ pub fn mix(res: &[f32], w: &HcMix) -> Result<MixOut, String> {
 /// The same mix on the device. The grouped norm and the mean over streams are
 /// a few thousand lanes, so they stay here; the three matvecs are the cost,
 /// and those run on the device.
+#[tracing::instrument(skip_all)]
 pub fn mix_device(res: &[f32], w: &HcMix) -> Result<MixOut, String> {
     let hcw = w.hc * w.ne;
     if res.len() != hcw {
@@ -155,6 +156,7 @@ pub fn mix_device(res: &[f32], w: &HcMix) -> Result<MixOut, String> {
     Ok(MixOut { dst, inject })
 }
 
+#[tracing::instrument(skip_all, level = "debug", fields(out_dim, in_dim))]
 fn f32_matvec(
     device: &burn::tensor::Device,
     ys: &backend::Tensor<1>,

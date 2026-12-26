@@ -405,6 +405,7 @@ pub fn moe_ffn(
 /// few hundred logits. The shared expert and every routed projection are
 /// matvecs, and those run on the device. A routed activation is Q8, which is
 /// what the codec kernels dot, so it is not bit-identical to [`moe_ffn`].
+#[tracing::instrument(skip_all, fields(layer))]
 pub fn moe_ffn_device(
     x: &[f32],
     w: &MoeWeights,
@@ -480,6 +481,7 @@ pub fn moe_ffn_device(
     Ok(out)
 }
 
+#[tracing::instrument(skip_all, level = "debug")]
 fn shared_expert_device(
     device: &burn::tensor::Device,
     x: &backend::Tensor<1>,
@@ -520,6 +522,7 @@ fn f32_matvec(
 }
 
 /// One Q8 activation. `n` is a multiple of 32, which every expert width here is.
+#[tracing::instrument(skip_all, level = "debug", fields(n))]
 fn q8(
     device: &burn::tensor::Device,
     x: &backend::Tensor<1>,
@@ -564,6 +567,7 @@ fn is_iq(kind: u32) -> bool {
 /// same cache as the other quantized experts. IQ codecs have no device word
 /// yet: their host decode is cached as f32 (byte-budgeted) and uploaded as
 /// kind 0.
+#[tracing::instrument(skip_all, level = "debug", fields(layer, proj, expert))]
 fn cached_weight(
     cache: &mut KeyCache<backend::Tensor<1>>,
     decoded: &mut DecodedCache,
@@ -604,6 +608,7 @@ fn cached_weight(
     Ok((slice.kind, w))
 }
 
+#[tracing::instrument(skip_all, level = "debug", fields(kind, rows, cols))]
 fn launch_expert(
     kind: u32,
     w: backend::Tensor<1>,
