@@ -7,17 +7,18 @@
 //! RoPE. The routed experts stay mapped and are hinted before the step reads
 //! the first of them.
 //!
-//! Two things this file stores are not read here, and the step says so rather
-//! than dropping them. The per-layer n-gram embedding (`per_layer_token_embd`,
-//! the `ple_*` tensors) is a hash over the token history with a dilated
-//! convolution, and the lightning indexer scores a top-k of keys before the
-//! attention reads them. Neither has a host reference yet, so a layer that
-//! needs one refuses to run instead of producing a token that looks fine.
+//! The per-layer n-gram embedding runs on the layers that carry one, before
+//! that layer's mix: a hash of the token window gathers rows of
+//! `per_layer_token_embd`, and the gated value plus a dilated depthwise conv
+//! are added onto the residual. The lightning indexer scores a top-k of keys
+//! before a full-attention layer reads them, and it has no host reference yet,
+//! so a file that names one refuses to load instead of attending every key.
 
 use crate::arch::delta::{gdn_block, GateAct, GdnState, GdnWeights};
 use crate::arch::hc::{combine, mix, HcMix};
 use crate::arch::head::Head;
 use crate::arch::moe::{moe_ffn, MoeBanks, MoeWeights};
+use crate::arch::ple::Ple;
 use crate::arch::qwen4exp::Hparams;
 use hoshino_gguf::loader::GgufFile;
 use hoshino_num::dequant_row;
@@ -29,6 +30,11 @@ pub struct TrunkState {
     /// `[tokens, n_kv * head_dim]`, one entry per trunk layer.
     k: Vec<Vec<f32>>,
     v: Vec<Vec<f32>>,
+    /// Tokens already stepped, oldest first. The PLE hash reads the tail.
+    tokens: Vec<u32>,
+    /// Conv history of each trunk layer's PLE, oldest step first. Empty where
+    /// the layer has none.
+    ple: Vec<Vec<f32>>,
 }
 
 impl TrunkState {
@@ -43,6 +49,17 @@ impl TrunkState {
                 .collect(),
             k: vec![Vec::new(); model.hp.trunk_layers()],
             v: vec![Vec::new(); model.hp.trunk_layers()],
+            tokens: Vec::new(),
+            ple: model
+                .ple
+                .iter()
+                .map(|layer| {
+                    layer
+                        .as_ref()
+                        .map(|ple| vec![0.0; ple.history_elems()])
+                        .unwrap_or_default()
+                })
+                .collect(),
         }
     }
 
@@ -83,23 +100,18 @@ pub struct Trunk {
     hc_ffn: Vec<HcMix>,
     moe: Vec<MoeWeights>,
     banks: Vec<MoeBanks>,
+    /// `Some` on the single layer that carries the per-layer embedding.
+    ple: Vec<Option<Ple>>,
     head_mix: HcMix,
     head: Head,
 }
 
 impl Trunk {
-    /// Load the trunk. Refuses a file whose header names a per-layer n-gram
-    /// embedding or a lightning indexer, because this step cannot run one yet
-    /// and a token produced without it would not be the model's.
+    /// Load the trunk. Refuses a file whose header names a lightning indexer,
+    /// because this step cannot score one yet and a token produced without it
+    /// would not be the model's.
     pub fn load(file: &GgufFile) -> Result<Self, String> {
         let hp = Hparams::from_gguf(file)?;
-        if !hp.ple_layers.is_empty() {
-            return Err(format!(
-                "qwen4exp per-layer n-gram embedding is present on layers {:?}, and this step \
-                 does not run it yet",
-                hp.ple_layers
-            ));
-        }
         if hp.indexer_heads > 0 {
             return Err(format!(
                 "qwen4exp lightning indexer has {} heads, and this step does not run it yet",
@@ -120,6 +132,7 @@ impl Trunk {
         let mut hc_ffn = Vec::with_capacity(layers);
         let mut moe = Vec::with_capacity(layers);
         let mut banks = Vec::with_capacity(layers);
+        let mut ple = Vec::with_capacity(layers);
         for layer in 0..layers {
             gdn.push(
                 hp.recurrent[layer]
@@ -158,6 +171,17 @@ impl Trunk {
                 hp.n_ff_shexp,
             )?);
             banks.push(MoeBanks::open(file, layer)?);
+            ple.push(if hp.ple_layers.contains(&layer) {
+                Some(Ple::load(file, layer, &hp)?)
+            } else {
+                None
+            });
+        }
+        if ple.iter().all(Option::is_none) && !hp.ple_layers.is_empty() {
+            return Err(format!(
+                "qwen4exp PLE is listed on layers {:?}, none of which are trunk layers",
+                hp.ple_layers
+            ));
         }
         Ok(Self {
             head_mix: HcMix::load_head(file, hp.hc, hp.n_embd, hp.hc_low_rank, hp.eps)?,
@@ -170,6 +194,7 @@ impl Trunk {
             hc_ffn,
             moe,
             banks,
+            ple,
         })
     }
 
@@ -199,9 +224,11 @@ impl Trunk {
     /// the logits in vocabulary order.
     pub fn step(&self, token: u32, pos: usize, state: &mut TrunkState) -> Result<Vec<f32>, String> {
         let mut res = self.embed(token)?;
+        let prev = state.tokens.clone();
         for layer in 0..self.hp.trunk_layers() {
-            self.block(layer, &mut res, pos, state)?;
+            self.block(layer, &mut res, token, &prev, pos, state)?;
         }
+        state.tokens.push(token);
         let mixed = mix(&res, &self.head_mix)?;
         if mixed.inject.is_some() {
             return Err("the output mixer has inject rows, so it is a block mixer".into());
@@ -219,9 +246,14 @@ impl Trunk {
         &self,
         layer: usize,
         res: &mut [f32],
+        token: u32,
+        prev: &[u32],
         pos: usize,
         state: &mut TrunkState,
     ) -> Result<(), String> {
+        if let Some(ple) = &self.ple[layer] {
+            ple.apply(res, token, prev, &mut state.ple[layer])?;
+        }
         let attn = mix(res, &self.hc_attn[layer])?;
         let sub = if self.hp.recurrent[layer] {
             let w = self.gdn[layer]

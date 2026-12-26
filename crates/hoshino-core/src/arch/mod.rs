@@ -14,6 +14,7 @@ pub mod head;
 pub mod lfm3;
 pub mod moe;
 mod plan;
+pub mod ple;
 pub mod qwen35;
 pub mod qwen4exp;
 
