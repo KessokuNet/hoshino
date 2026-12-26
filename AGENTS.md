@@ -18,11 +18,9 @@ speed. For trivial tasks, use judgment.
 
 ### 1. Think Before Coding
 
-- State assumptions explicitly. If uncertain, ask.
-- If multiple interpretations exist, present them — don't pick silently.
+- State assumptions explicitly.
 - If a simpler approach exists, say so. Push back when warranted.
 - Never speculate about code you have not opened: read the specific file.
-- Before any major change, confirm the plan.
 
 ### 2. Simplicity First
 
