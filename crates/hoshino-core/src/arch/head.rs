@@ -260,7 +260,11 @@ impl Head {
             None
         };
         let lo = half_matvec(&device, &self.lo, &x_t, q8.as_ref())?;
-        let hi = half_matvec(&device, &self.hi, &x_t, q8.as_ref())?;
+        let hi = if self.hi.rows == 0 {
+            Vec::new()
+        } else {
+            half_matvec(&device, &self.hi, &x_t, q8.as_ref())?
+        };
         let mut out = vec![0.0f32; self.n_vocab()];
         for (v, &src) in self.perm.iter().enumerate() {
             let src = src as usize;

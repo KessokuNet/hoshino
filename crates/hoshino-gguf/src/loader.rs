@@ -241,25 +241,37 @@ pub fn metadata_str<'a>(metadata: &'a BTreeMap<String, Value>, key: &str) -> Opt
     metadata.get(key).and_then(Value::as_str)
 }
 
-/// `../ngram/<stem>-ngram-*.gguf` next to a Magnitude weight shard.
+/// `ngram/<stem>-ngram-*.gguf` beside a Magnitude weight shard, either as a
+/// child of the snapshot directory or one level up (a weights subdirectory).
 fn ngram_sibling(path: &Path) -> Option<PathBuf> {
     let name = path.file_name()?.to_str()?;
     let stem = name.split("-00001-of-").next()?;
-    let dir = path.parent()?.parent()?.join("ngram");
-    let entries = std::fs::read_dir(&dir).ok()?;
-    let mut any = None;
-    for entry in entries.flatten() {
-        let n = entry.file_name();
-        let Some(n) = n.to_str() else { continue };
-        if !n.ends_with(".gguf") || !n.contains("-ngram-") {
-            continue;
-        }
-        if n.starts_with(&format!("{stem}-ngram-")) {
-            return Some(entry.path());
-        }
-        any = Some(entry.path());
+    let parent = path.parent()?;
+    let mut dirs = vec![parent.join("ngram")];
+    if let Some(up) = parent.parent() {
+        dirs.push(up.join("ngram"));
     }
-    any
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut any = None;
+        for entry in entries.flatten() {
+            let n = entry.file_name();
+            let Some(n) = n.to_str() else { continue };
+            if !n.ends_with(".gguf") || !n.contains("-ngram-") {
+                continue;
+            }
+            if n.starts_with(&format!("{stem}-ngram-")) {
+                return Some(entry.path());
+            }
+            any = Some(entry.path());
+        }
+        if any.is_some() {
+            return any;
+        }
+    }
+    None
 }
 
 pub fn metadata_u64(metadata: &BTreeMap<String, Value>, key: &str) -> Option<u64> {

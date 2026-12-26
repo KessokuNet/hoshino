@@ -555,12 +555,18 @@ fn is_trellis(kind: u32) -> bool {
     (10101..=10108).contains(&kind)
 }
 
+fn is_iq(kind: u32) -> bool {
+    matches!(kind, 16 | 17 | 18 | 19 | 21 | 22 | 23)
+}
+
 /// The uploaded weight and the kind the matvec should launch. The Elastic
 /// trellis codecs decode on the device now, so their packed bytes use the
-/// same cache as the other quantized experts.
+/// same cache as the other quantized experts. IQ codecs have no device word
+/// yet: their host decode is cached as f32 (byte-budgeted) and uploaded as
+/// kind 0.
 fn cached_weight(
     cache: &mut KeyCache<backend::Tensor<1>>,
-    _decoded: &mut DecodedCache,
+    decoded: &mut DecodedCache,
     device: &burn::tensor::Device,
     layer: usize,
     proj: usize,
@@ -571,8 +577,24 @@ fn cached_weight(
     let slice = group
         .slice(expert)
         .ok_or_else(|| format!("expert {expert} is not in this group"))?;
+    let iq = is_iq(slice.kind);
     if let Some(w) = cache.get(key) {
-        return Ok((slice.kind, w));
+        return Ok((if iq { 0 } else { slice.kind }, w));
+    }
+    if iq {
+        let bytes = group
+            .bytes(expert)
+            .ok_or_else(|| format!("expert {expert} is not in this group"))?;
+        let data = if let Some(d) = decoded.get(key) {
+            backend::upload_f32(device, d)
+        } else {
+            let d = dequant_row(slice.kind, bytes, slice.rows * slice.cols)?;
+            let w = backend::upload_f32(device, &d);
+            decoded.insert(key, d);
+            w
+        };
+        cache.insert(key, data.clone());
+        return Ok((0, data));
     }
     let bytes = group
         .bytes(expert)
