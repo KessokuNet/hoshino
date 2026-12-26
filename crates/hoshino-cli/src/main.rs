@@ -14,15 +14,11 @@ use tracing::info;
 #[derive(Parser, Debug)]
 #[command(
     name = "hoshino",
-    about = "Qwen3.5 and LFM3 inference on RADV/Vulkan",
-    args_conflicts_with_subcommands = true
+    about = "Qwen3.5 and LFM3 inference on RADV/Vulkan"
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Option<Command>,
-
-    #[command(flatten)]
-    run: RunArgs,
+    command: Command,
 }
 
 #[derive(Args, Debug)]
@@ -57,10 +53,37 @@ struct RunArgs {
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Generate text for a prompt
+    Generate(RunArgs),
+    /// Chat interactively from stdin
+    Chat(ChatArgs),
     /// Serve the model over HTTP (native + OpenAI-compatible endpoints)
     Serve(ServeArgs),
     /// Run the on-GPU matvec / matmul benchmark against the resolved model's weights
     Bench(BenchArgs),
+}
+
+#[derive(Args, Debug)]
+struct ChatArgs {
+    /// Explicit GGUF path inside HF_HUB_CACHE
+    #[arg(long)]
+    model: Option<PathBuf>,
+
+    /// Hugging Face repo id in the cache
+    #[arg(long)]
+    repo: Option<String>,
+
+    /// File name inside the repo
+    #[arg(long)]
+    file: Option<String>,
+
+    /// Maximum context length
+    #[arg(long, default_value_t = 2048)]
+    context: usize,
+
+    /// Maximum tokens to generate per turn (greedy, stops at EOS)
+    #[arg(long, default_value_t = 256)]
+    max_tokens: usize,
 }
 
 #[derive(Args, Debug)]
@@ -135,13 +158,23 @@ fn main() {
     init_tracing();
     let cli = Cli::parse();
     match cli.command {
-        Some(Command::Bench(args)) => {
+        Command::Generate(args) => run_once(args),
+        Command::Chat(args) => run_chat(RunArgs {
+            prompt: None,
+            model: args.model,
+            repo: args.repo,
+            file: args.file,
+            context: args.context,
+            max_tokens: args.max_tokens,
+            warmup: false,
+        }),
+        Command::Bench(args) => {
             if let Err(e) = run_bench(args) {
                 eprintln!("{e}");
                 std::process::exit(1);
             }
         }
-        Some(Command::Serve(args)) => {
+        Command::Serve(args) => {
             let cfg = serve::ServeConfig {
                 bind: args.bind,
                 model: args.model,
@@ -158,7 +191,6 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        None => run_once(cli.run),
     }
 }
 
@@ -269,39 +301,33 @@ fn run_bench(args: BenchArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn run_once(args: RunArgs) {
-    let Some(prompt) = args.prompt else {
-        eprintln!("a prompt is required (or use `hoshino serve`)");
-        std::process::exit(2);
-    };
-    let (path, model_id) = match resolve_model(
+fn load_runner(args: &RunArgs) -> Result<(hoshino_text::PromptTokenizer, Box<dyn ModelArch>), String> {
+    let (path, model_id) = resolve_model(
         args.model.as_deref(),
         args.repo.as_deref(),
         args.file.as_deref(),
-    ) {
+    )?;
+    info!(path = %path.display(), model = %model_id, "resolved model");
+    let gguf = hoshino_gguf::open_gguf(&path).map_err(|e| e.to_string())?;
+    let family = metadata_str(&gguf.metadata, "general.architecture").unwrap_or("");
+    let tok = hoshino_text::PromptTokenizer::from_gguf(&gguf).map_err(|e| e.to_string())?;
+    let model = load_arch(&gguf, family, args.context)?;
+    Ok((tok, model))
+}
+
+fn run_once(args: RunArgs) {
+    let Some(prompt) = args.prompt.as_deref() else {
+        eprintln!("a prompt is required (or use `hoshino chat`)");
+        std::process::exit(2);
+    };
+    let (tok, mut model) = match load_runner(&args) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);
         }
     };
-    info!(path = %path.display(), model = %model_id, "resolved model");
-    let gguf = match hoshino_gguf::open_gguf(&path) {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-    };
-    let family = metadata_str(&gguf.metadata, "general.architecture").unwrap_or("");
-    let tok = match hoshino_text::PromptTokenizer::from_gguf(&gguf) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-    };
-    let prompt_ids = match tok.encode(&prompt) {
+    let prompt_ids = match tok.encode(prompt) {
         Ok(ids) => ids,
         Err(e) => {
             eprintln!("{e}");
@@ -309,14 +335,6 @@ fn run_once(args: RunArgs) {
         }
     };
     info!(prompt_tokens = prompt_ids.len(), "prompt tokenized");
-
-    let mut model: Box<dyn ModelArch> = match load_arch(&gguf, family, args.context) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-    };
     if args.warmup {
         let warm = prompt_ids.len().min(16);
         if let Err(e) = model.generate(&prompt_ids[..warm], 2, true) {
@@ -346,6 +364,52 @@ fn run_once(args: RunArgs) {
         Err(e) => {
             eprintln!("{e}");
             std::process::exit(1);
+        }
+    }
+}
+
+fn run_chat(args: RunArgs) {
+    use std::io::{BufRead, Write};
+    let (tok, mut model) = match load_runner(&args) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+    };
+    let stdin = std::io::stdin();
+    let mut history = String::new();
+    loop {
+        eprint!("> ");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        if stdin.read_line(&mut line).unwrap_or(0) == 0 {
+            break;
+        }
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == "/exit" || line == "/quit" {
+            break;
+        }
+        history.push_str(line);
+        history.push('\n');
+        let ids = match tok.encode(&history) {
+            Ok(ids) => ids,
+            Err(e) => {
+                eprintln!("{e}");
+                continue;
+            }
+        };
+        match model.generate(&ids, args.max_tokens, false) {
+            Ok(report) => {
+                let text = tok.decode(&report.generated);
+                println!("{text}");
+                history.push_str(&text);
+                history.push('\n');
+            }
+            Err(e) => eprintln!("{e}"),
         }
     }
 }
