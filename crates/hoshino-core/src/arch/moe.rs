@@ -88,6 +88,85 @@ impl<T: Clone> KeyCache<T> {
         self.order.push_back(key);
         self.map.insert(key, value);
     }
+
+    /// Remove and return the least-recently-used entry.
+    pub fn pop_lru(&mut self) -> Option<(ExpertKey, T)> {
+        let key = self.order.pop_front()?;
+        let value = self.map.remove(&key)?;
+        Some((key, value))
+    }
+}
+
+/// Preallocated device slots for packed expert slices.
+///
+/// A miss writes the packed bytes into a slot of one long-lived buffer instead
+/// of allocating a new tensor and compiling a fresh upload pipeline per
+/// expert. The slots are reused in LRU order.
+pub struct ExpertArena {
+    buf: backend::Tensor<1>,
+    slot_bytes: usize,
+    slot_words: usize,
+    cap: usize,
+    next_slot: usize,
+    slots: KeyCache<usize>,
+}
+
+impl ExpertArena {
+    pub fn lookups(&self) -> u64 {
+        self.slots.lookups()
+    }
+
+    pub fn hits(&self) -> u64 {
+        self.slots.hits()
+    }
+
+    pub fn new(device: &burn::tensor::Device, slot_bytes: usize, cap: usize) -> Self {
+        let slot_words = slot_bytes.max(4).div_ceil(4);
+        let cap = cap.max(1);
+        let buf = backend::alloc_f32(device, slot_words * cap);
+        Self {
+            buf,
+            slot_bytes: slot_words * 4,
+            slot_words,
+            cap,
+            next_slot: 0,
+            slots: KeyCache::new(cap),
+        }
+    }
+
+    fn get(
+        &mut self,
+        key: ExpertKey,
+        kind: u32,
+        bytes: &[u8],
+    ) -> Result<(u32, backend::Tensor<1>), String> {
+        let slot = match self.slots.get(key) {
+            Some(s) => s,
+            None => {
+                let s = if self.slots.len() >= self.cap {
+                    self.slots.pop_lru().map(|(_, s)| s).unwrap_or(0)
+                } else {
+                    let s = self.next_slot;
+                    self.next_slot += 1;
+                    s
+                };
+                let mut padded = bytes.to_vec();
+                padded.extend(std::iter::repeat_n(0, (4 - padded.len() % 4) % 4));
+                if padded.len() > self.slot_bytes {
+                    return Err(format!(
+                        "expert slice is {} bytes, arena slot is {}",
+                        padded.len(),
+                        self.slot_bytes
+                    ));
+                }
+                backend::write_bytes_at(&self.buf, s * self.slot_bytes, &padded);
+                self.slots.insert(key, s);
+                s
+            }
+        };
+        let view = backend::view_words_at(&self.buf, slot * self.slot_words, self.slot_words);
+        Ok((kind, view))
+    }
 }
 
 /// Decoded trellis experts kept in host RAM, bounded by bytes.
@@ -434,7 +513,7 @@ pub fn moe_ffn_device(
     banks: &MoeBanks,
     n_used: usize,
     layer: usize,
-    cache: &mut KeyCache<backend::Tensor<1>>,
+    arena: &mut ExpertArena,
     bytes_cache: &mut KeyCache<Arc<Vec<u8>>>,
     dense: &mut DenseCache,
 ) -> Result<Vec<f32>, String> {
@@ -457,7 +536,7 @@ pub fn moe_ffn_device(
     let ys = backend::upload_f32(&device, &[0.0]);
     for (&expert, &weight) in r.experts.iter().zip(r.weights.iter()) {
         let (gate_group, gate_slice) = banks.gate.locate(expert)?;
-        let (gate_kind, gate_w) = cached_weight(cache, bytes_cache, &device, layer, 0, expert, gate_group)?;
+        let (gate_kind, gate_w) = cached_weight(arena, bytes_cache, layer, 0, expert, gate_group)?;
         let gate = launch_expert(
             gate_kind,
             gate_w,
@@ -469,7 +548,7 @@ pub fn moe_ffn_device(
             gate_slice.cols,
         );
         let (up_group, up_slice) = banks.up.locate(expert)?;
-        let (up_kind, up_w) = cached_weight(cache, bytes_cache, &device, layer, 1, expert, up_group)?;
+        let (up_kind, up_w) = cached_weight(arena, bytes_cache, layer, 1, expert, up_group)?;
         let up = launch_expert(
             up_kind,
             up_w,
@@ -483,7 +562,7 @@ pub fn moe_ffn_device(
         let act = backend::swiglu(gate, up);
         let (qa, qas) = q8(&device, &act, w.n_ff)?;
         let (down_group, down_slice) = banks.down.locate(expert)?;
-        let (down_kind, down_w) = cached_weight(cache, bytes_cache, &device, layer, 2, expert, down_group)?;
+        let (down_kind, down_w) = cached_weight(arena, bytes_cache, layer, 2, expert, down_group)?;
         let down = launch_expert(
             down_kind,
             down_w,
@@ -575,9 +654,8 @@ fn is_trellis(kind: u32) -> bool {
 /// to the device as they are read and stay there in the slice cache.
 #[tracing::instrument(skip_all, level = "debug", fields(layer, proj, expert))]
 fn cached_weight(
-    cache: &mut KeyCache<backend::Tensor<1>>,
+    arena: &mut ExpertArena,
     bytes_cache: &mut KeyCache<Arc<Vec<u8>>>,
-    device: &burn::tensor::Device,
     layer: usize,
     proj: usize,
     expert: usize,
@@ -587,9 +665,6 @@ fn cached_weight(
     let slice = group
         .slice(expert)
         .ok_or_else(|| format!("expert {expert} is not in this group"))?;
-    if let Some(w) = cache.get(key) {
-        return Ok((slice.kind, w));
-    }
     let bytes = if let Some(bytes) = bytes_cache.get(key) {
         bytes
     } else {
@@ -601,9 +676,7 @@ fn cached_weight(
         bytes_cache.insert(key, bytes.clone());
         bytes
     };
-    let w = upload_packed(device, &bytes, slice.kind, slice.rows, slice.cols)?;
-    cache.insert(key, w.clone());
-    Ok((slice.kind, w))
+    arena.get(key, slice.kind, &bytes)
 }
 
 #[tracing::instrument(skip_all, level = "debug", fields(kind, rows, cols))]

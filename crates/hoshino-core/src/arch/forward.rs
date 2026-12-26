@@ -21,7 +21,7 @@ use std::sync::Arc;
 use crate::arch::dense::{Dense, DenseCache};
 use crate::arch::hc::{HcMix, combine, mix_device};
 use crate::arch::head::{DeviceHead, Head};
-use crate::arch::moe::{KeyCache, MoeBanks, MoeWeights, moe_ffn_device};
+use crate::arch::moe::{ExpertArena, KeyCache, MoeBanks, MoeWeights, moe_ffn_device};
 use crate::arch::ple::Ple;
 use crate::arch::qwen4exp::Hparams;
 use hoshino_gguf::loader::GgufFile;
@@ -290,7 +290,7 @@ pub struct Trunk {
     dense: DenseCache,
     /// Packed expert slices already on the device. The budget is one route
     /// for every trunk layer: eight experts, three projections each.
-    experts: KeyCache<backend::Tensor<1>>,
+    experts: ExpertArena,
     /// Packed expert slices kept in host RAM, so a routed expert that left
     /// the VRAM cache is uploaded instead of read from a slow disk again.
     expert_bytes: KeyCache<Arc<Vec<u8>>>,
@@ -381,6 +381,17 @@ impl Trunk {
         // instead of one.
         let expert_slots = hp.n_expert_used * 3 * layers * 5;
         let expert_byte_slots = hp.n_expert_used * 3 * layers * 15;
+        let slot_bytes = banks
+            .iter()
+            .flat_map(|b| {
+                [
+                    b.gate.max_slice_bytes(),
+                    b.up.max_slice_bytes(),
+                    b.down.max_slice_bytes(),
+                ]
+            })
+            .max()
+            .unwrap_or(4);
         let head = Head::load(file, hp.n_embd)?;
         let head_dev = head.to_device(&backend::vulkan_device())?;
         Ok(Self {
@@ -398,7 +409,7 @@ impl Trunk {
             banks,
             ple,
             indexer,
-            experts: KeyCache::new(expert_slots),
+            experts: ExpertArena::new(&backend::vulkan_device(), slot_bytes, expert_slots),
             expert_bytes: KeyCache::new(expert_byte_slots),
         })
     }

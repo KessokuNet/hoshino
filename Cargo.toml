@@ -27,13 +27,12 @@ burn = { version = "=0.23.0-pre.4", default-features = false, features = [
     "flex",
     "simd",
     "template",
-    "fusion",
     "autotune",
     "cubecl",
     "remote",
     "remote-server",
 ] }
-burn-cubecl = { version = "=0.23.0-pre.4", default-features = false, features = ["std", "fusion"] }
+burn-cubecl = { version = "=0.23.0-pre.4", default-features = false, features = ["std"] }
 gguf-rs = { path = "third_party/gguf-rs", features = ["mmap"] }
 hf-hub = { version = "1", default-features = false, features = ["blocking", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }

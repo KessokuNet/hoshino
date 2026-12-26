@@ -278,6 +278,18 @@ impl ExpertBank {
         group.pin(expert)
     }
 
+    /// Packed bytes of the largest expert slice in this bank, including the
+    /// spare word the block loaders read past the tensor.
+    pub fn max_slice_bytes(&self) -> usize {
+        let mut max = 0;
+        for group in [Some(&self.lo), self.hi.as_ref()].into_iter().flatten() {
+            if let Some(slice) = group.slice(0) {
+                max = max.max(slice.bytes);
+            }
+        }
+        max + 4
+    }
+
     /// Fault every named expert, whichever half holds it.
     ///
     /// Called with the router's top-k before any of those rows are read, so

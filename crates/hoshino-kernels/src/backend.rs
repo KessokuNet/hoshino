@@ -16,7 +16,7 @@ fn format(kind: u32) -> QuantFormat {
 }
 
 #[allow(clippy::too_many_arguments)]
-#[backend_extension(Cube, Flex, Fusion, Remote)]
+#[backend_extension(Cube, Flex)]
 pub trait Backend: burn::backend::Backend {
     /// Output matches `gate`. Fusion defers this; the cube impl runs the kernel.
     #[fusion(dtype = gate, shape = gate)]
@@ -1186,6 +1186,44 @@ pub fn upload_bytes(device: &burn::tensor::Device, bytes: &[u8]) -> Tensor<1> {
         burn::tensor::TensorData::from_bytes_vec(padded, [n], DType::F32),
         device,
     )
+}
+
+/// Writes bytes into an existing f32 buffer at a byte offset.
+///
+/// The handle must already be allocated; only the copy is issued, so a slot
+/// that left the arena is refilled without a new buffer or pipeline.
+pub fn write_bytes_at(arena: &Tensor<1>, offset: usize, bytes: &[u8]) {
+    let cube: CubeTensor = arena
+        .clone()
+        .try_into_primitive::<burn_cubecl::Cube>()
+        .expect("arena is a cube tensor");
+    let total = arena.dims()[0] * 4;
+    let handle = cube
+        .handle
+        .clone()
+        .offset_start(offset as u64)
+        .offset_end(total.saturating_sub(offset + bytes.len()) as u64);
+    cube.client.write(
+        &handle,
+        burn::cubecl::bytes::Bytes::from_bytes_vec(bytes.to_vec()),
+    );
+}
+
+/// A view of `words` f32 words of an existing buffer at a word offset.
+///
+pub fn view_words_at(arena: &Tensor<1>, word_offset: usize, words: usize) -> Tensor<1> {
+    let mut cube: CubeTensor = arena
+        .clone()
+        .try_into_primitive::<burn_cubecl::Cube>()
+        .expect("arena is a cube tensor");
+    let start = (word_offset * 4) as u64;
+    let total = arena.dims()[0] * 4;
+    cube.handle = cube
+        .handle
+        .clone()
+        .offset_start(start)
+        .offset_end(total.saturating_sub(word_offset * 4 + words * 4) as u64);
+    Tensor::<1>::from_primitive::<burn_cubecl::Cube>(cube)
 }
 
 pub fn read_f32(buf: &Tensor<1>, n: usize) -> Result<Vec<f32>, String> {
