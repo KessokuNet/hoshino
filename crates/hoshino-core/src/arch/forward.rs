@@ -17,9 +17,11 @@
 //! tail; under the budget that is every cached token.
 
 use crate::arch::delta::{GateAct, GdnState, GdnWeights, gdn_block_device};
+use std::sync::Arc;
+use crate::arch::dense::{Dense, DenseCache};
 use crate::arch::hc::{HcMix, combine, mix_device};
-use crate::arch::head::Head;
-use crate::arch::moe::{DecodedCache, KeyCache, MoeBanks, MoeWeights, moe_ffn_device};
+use crate::arch::head::{DeviceHead, Head};
+use crate::arch::moe::{KeyCache, MoeBanks, MoeWeights, moe_ffn_device};
 use crate::arch::ple::Ple;
 use crate::arch::qwen4exp::Hparams;
 use hoshino_gguf::loader::GgufFile;
@@ -254,12 +256,12 @@ impl TrunkState {
 struct AttnWeights {
     /// `[2 * q_rows, n_embd]`: query and gate interleaved per head, the gate
     /// rows starting one `head_dim` in.
-    q_gate: Vec<f32>,
+    q_gate: Dense,
     /// `[kv_rows, n_embd]` each.
-    k: Vec<f32>,
-    v: Vec<f32>,
+    k: Dense,
+    v: Dense,
     /// `[n_embd, q_rows]`.
-    out: Vec<f32>,
+    out: Dense,
     /// `[head_dim]` each, the RMS gamma of the query and key norm.
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
@@ -284,11 +286,14 @@ pub struct Trunk {
     indexer: Vec<Option<IndexerWeights>>,
     head_mix: HcMix,
     head: Head,
+    head_dev: DeviceHead,
+    dense: DenseCache,
     /// Packed expert slices already on the device. The budget is one route
     /// for every trunk layer: eight experts, three projections each.
     experts: KeyCache<backend::Tensor<1>>,
-    /// Trellis experts decoded to f32 on the host, kept across steps.
-    decoded: DecodedCache,
+    /// Packed expert slices kept in host RAM, so a routed expert that left
+    /// the VRAM cache is uploaded instead of read from a slow disk again.
+    expert_bytes: KeyCache<Arc<Vec<u8>>>,
 }
 
 impl Trunk {
@@ -371,14 +376,18 @@ impl Trunk {
                 hp.ple_layers
             ));
         }
-        let expert_slots = hp.n_expert_used * 3 * layers;
-        let decoded_mb: usize = std::env::var("HOSHINO_DECODED_MB")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(1024);
+        // Packed dense weights leave most of the 8 GB card free for expert
+        // slices, so the cache can hold several routes' worth of hot experts
+        // instead of one.
+        let expert_slots = hp.n_expert_used * 3 * layers * 5;
+        let expert_byte_slots = hp.n_expert_used * 3 * layers * 15;
+        let head = Head::load(file, hp.n_embd)?;
+        let head_dev = head.to_device(&backend::vulkan_device())?;
         Ok(Self {
             head_mix: HcMix::load_head(file, hp.hc, hp.n_embd, hp.hc_low_rank, hp.eps)?,
-            head: Head::load(file, hp.n_embd)?,
+            head,
+            head_dev,
+            dense: DenseCache::new(),
             hp,
             emb,
             gdn,
@@ -390,7 +399,7 @@ impl Trunk {
             ple,
             indexer,
             experts: KeyCache::new(expert_slots),
-            decoded: DecodedCache::new(decoded_mb * 1024 * 1024),
+            expert_bytes: KeyCache::new(expert_byte_slots),
         })
     }
 
@@ -436,11 +445,11 @@ impl Trunk {
             self.block(layer, &mut res, token, &prev, pos, state)?;
         }
         state.tokens.push(token);
-        let mixed = mix_device(&res, &self.head_mix)?;
+        let mixed = mix_device(&res, &self.head_mix, &mut self.dense)?;
         if mixed.inject.is_some() {
             return Err("the output mixer has inject rows, so it is a block mixer".into());
         }
-        self.head.logits_device(&mixed.dst)
+        self.head.logits_device(&mixed.dst, &self.head_dev)
     }
 
     /// The greedy token: the vocabulary entry with the largest logit.
@@ -467,7 +476,7 @@ impl Trunk {
         if let Some(ple) = &self.ple[layer] {
             ple.apply(res, token, prev, &mut state.ple[layer])?;
         }
-        let attn = mix_device(res, &self.hc_attn[layer])?;
+        let attn = mix_device(res, &self.hc_attn[layer], &mut self.dense)?;
         let sub = if self.hp.recurrent[layer] {
             let w = self.gdn[layer]
                 .as_ref()
@@ -475,7 +484,7 @@ impl Trunk {
             let st = state.gdn[layer]
                 .as_mut()
                 .expect("a recurrent layer has its state");
-            gdn_block_device(&attn.dst, w, st, pos, GateAct::Sigmoid)?.y
+            gdn_block_device(&attn.dst, w, st, pos, GateAct::Sigmoid, &mut self.dense)?.y
         } else {
             let w = self.attn[layer]
                 .as_ref()
@@ -487,6 +496,7 @@ impl Trunk {
                     &mut state.idx_pos[layer],
                     pos,
                     &self.hp,
+                    &mut self.dense,
                 )?),
                 None => None,
             };
@@ -497,6 +507,7 @@ impl Trunk {
                 &self.hp,
                 pos,
                 keep.as_deref(),
+                &mut self.dense,
             )?
         };
         combine(
@@ -507,7 +518,7 @@ impl Trunk {
             self.hp.n_embd,
         )?;
 
-        let ffn = mix_device(res, &self.hc_ffn[layer])?;
+        let ffn = mix_device(res, &self.hc_ffn[layer], &mut self.dense)?;
         let n_used = self.hp.n_expert_used;
         let sub = moe_ffn_device(
             &ffn.dst,
@@ -516,7 +527,8 @@ impl Trunk {
             n_used,
             layer,
             &mut self.experts,
-            &mut self.decoded,
+            &mut self.expert_bytes,
+            &mut self.dense,
         )?;
         combine(
             res,
@@ -532,10 +544,15 @@ impl AttnWeights {
     fn load(file: &GgufFile, layer: usize, hp: &Hparams) -> Result<Self, String> {
         let p = |s: &str| format!("blk.{layer}.{s}");
         Ok(Self {
-            q_gate: dense(file, &p("attn_q.weight"), 2 * hp.q_rows(), hp.n_embd)?,
-            k: dense(file, &p("attn_k.weight"), hp.kv_rows(), hp.n_embd)?,
-            v: dense(file, &p("attn_v.weight"), hp.kv_rows(), hp.n_embd)?,
-            out: dense(file, &p("attn_output.weight"), hp.n_embd, hp.q_rows())?,
+            q_gate: crate::arch::dense::load(file, &p("attn_q.weight"), 2 * hp.q_rows(), hp.n_embd)?,
+            k: crate::arch::dense::load(file, &p("attn_k.weight"), hp.kv_rows(), hp.n_embd)?,
+            v: crate::arch::dense::load(file, &p("attn_v.weight"), hp.kv_rows(), hp.n_embd)?,
+            out: crate::arch::dense::load(
+                file,
+                &p("attn_output.weight"),
+                hp.n_embd,
+                hp.q_rows(),
+            )?,
             q_norm: dense(file, &p("attn_q_norm.weight"), hp.head_dim, 1)?,
             k_norm: dense(file, &p("attn_k_norm.weight"), hp.head_dim, 1)?,
         })
@@ -548,9 +565,9 @@ impl AttnWeights {
 /// rectified dots pick which key-pools the attention may read.
 struct IndexerWeights {
     /// `[heads * dim, n_embd]`.
-    q: Vec<f32>,
+    q: Dense,
     /// `[dim, n_embd]`. The raw key; the pool mean is what gets normalized.
-    k: Vec<f32>,
+    k: Dense,
     q_norm: Vec<f32>,
     k_norm: Vec<f32>,
     /// Cells in one pool. The header's compress ratio for this layer.
@@ -568,8 +585,8 @@ impl IndexerWeights {
         let p = |s: &str| format!("blk.{layer}.{s}");
         let q_rows = hp.indexer_heads * hp.indexer_dim;
         Ok(Self {
-            q: dense(file, &p("indexer.q_proj.weight"), q_rows, hp.n_embd)?,
-            k: dense(file, &p("indexer.k_proj.weight"), hp.indexer_dim, hp.n_embd)?,
+            q: crate::arch::dense::load(file, &p("indexer.q_proj.weight"), q_rows, hp.n_embd)?,
+            k: crate::arch::dense::load(file, &p("indexer.k_proj.weight"), hp.indexer_dim, hp.n_embd)?,
             q_norm: dense(file, &p("indexer.q_norm.weight"), hp.indexer_dim, 1)?,
             k_norm: dense(file, &p("indexer.k_norm.weight"), hp.indexer_dim, 1)?,
             kpool,
@@ -610,17 +627,18 @@ impl IndexerWeights {
         positions: &mut Vec<usize>,
         pos: usize,
         hp: &Hparams,
+        dense: &mut DenseCache,
     ) -> Result<Vec<usize>, String> {
         let dim = hp.indexer_dim;
         let heads = hp.indexer_heads;
         let device = backend::vulkan_device();
         let ys = backend::upload_f32(&device, &[0.0]);
         let x_t = backend::upload_f32(&device, x);
-        let q_t = f32_matvec(&device, &ys, &self.q, &x_t, heads * dim, hp.n_embd);
+        let q_t = f32_matvec(&device, dense, &ys, &self.q, &x_t, heads * dim, hp.n_embd);
         let q = backend::read_f32(&q_t, heads * dim)?;
         let qn = backend::rms_norm_heads(
             backend::upload_f32(&device, &q),
-            backend::upload_f32(&device, &self.q_norm),
+            dense.get(&device, &self.q_norm),
             backend::alloc_f32(&device, heads * dim),
             heads,
             dim,
@@ -629,7 +647,7 @@ impl IndexerWeights {
         );
         let mut q = backend::read_f32(&qn, heads * dim)?;
         rope_tail(&mut q, heads, dim, hp.rope_dim, pos, hp.rope_base);
-        let k_t = f32_matvec(&device, &ys, &self.k, &x_t, dim, hp.n_embd);
+        let k_t = f32_matvec(&device, dense, &ys, &self.k, &x_t, dim, hp.n_embd);
         let k = backend::read_f32(&k_t, dim)?;
         self.score(q, &k, raw, positions, pos, hp)
     }
@@ -734,21 +752,22 @@ fn attention_device(
     hp: &Hparams,
     pos: usize,
     keep: Option<&[usize]>,
+    dense: &mut DenseCache,
 ) -> Result<Vec<f32>, String> {
     let q_rows = hp.q_rows();
     let device = backend::vulkan_device();
     let ys = backend::upload_f32(&device, &[0.0]);
     let x_t = backend::upload_f32(&device, x);
-    let qg = f32_matvec(&device, &ys, &w.q_gate, &x_t, 2 * q_rows, hp.n_embd);
+    let qg = f32_matvec(&device, dense, &ys, &w.q_gate, &x_t, 2 * q_rows, hp.n_embd);
     let q_gate = backend::read_f32(&qg, 2 * q_rows)?;
     let (q, gate) = split_q_gate(&q_gate, hp);
-    let k_t = f32_matvec(&device, &ys, &w.k, &x_t, hp.kv_rows(), hp.n_embd);
-    let v_t = f32_matvec(&device, &ys, &w.v, &x_t, hp.kv_rows(), hp.n_embd);
+    let k_t = f32_matvec(&device, dense, &ys, &w.k, &x_t, hp.kv_rows(), hp.n_embd);
+    let v_t = f32_matvec(&device, dense, &ys, &w.v, &x_t, hp.kv_rows(), hp.n_embd);
     let k = backend::read_f32(&k_t, hp.kv_rows())?;
     let v = backend::read_f32(&v_t, hp.kv_rows())?;
     let qn = backend::rms_norm_heads(
         backend::upload_f32(&device, &q),
-        backend::upload_f32(&device, &w.q_norm),
+        dense.get(&device, &w.q_norm),
         backend::alloc_f32(&device, q_rows),
         hp.n_head,
         hp.head_dim,
@@ -757,7 +776,7 @@ fn attention_device(
     );
     let kn = backend::rms_norm_heads(
         backend::upload_f32(&device, &k),
-        backend::upload_f32(&device, &w.k_norm),
+        dense.get(&device, &w.k_norm),
         backend::alloc_f32(&device, hp.kv_rows()),
         hp.n_kv,
         hp.head_dim,
@@ -768,7 +787,7 @@ fn attention_device(
     let k = backend::read_f32(&kn, hp.kv_rows())?;
     let ctx = cached_context(q, k, &v, &gate, cache, hp, pos, keep)?;
     let ctx_t = backend::upload_f32(&device, &ctx);
-    let out = f32_matvec(&device, &ys, &w.out, &ctx_t, hp.n_embd, q_rows);
+    let out = f32_matvec(&device, dense, &ys, &w.out, &ctx_t, hp.n_embd, q_rows);
     backend::read_f32(&out, hp.n_embd)
 }
 
@@ -861,21 +880,14 @@ fn cached_context(
 
 fn f32_matvec(
     device: &burn::tensor::Device,
+    dense: &mut DenseCache,
     ys: &backend::Tensor<1>,
-    w: &[f32],
+    w: &Dense,
     x: &backend::Tensor<1>,
     out_dim: usize,
     in_dim: usize,
 ) -> backend::Tensor<1> {
-    backend::matvec(
-        0,
-        backend::upload_f32(device, w),
-        x.clone(),
-        ys.clone(),
-        backend::alloc_f32(device, out_dim),
-        out_dim,
-        in_dim,
-    )
+    dense.matvec(device, w, x, ys, out_dim, in_dim)
 }
 
 /// RMS-norm each head over its own `head_dim` lanes, scaled by the shared
@@ -1482,13 +1494,14 @@ mod tests {
     #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
     fn device_attention_matches_the_host() {
         let (hp, w, x) = attn_case();
+        let mut dense = DenseCache::new();
         for keep in [None, Some(vec![1usize])] {
             let mut host = KvCache::new(hp.kv_rows());
             let mut dev = KvCache::new(hp.kv_rows());
             for pos in 0..2 {
                 let mask = keep.as_deref().filter(|_| pos == 1);
                 let h = attention(&x, &w, &mut host, &hp, pos, mask).unwrap();
-                let d = attention_device(&x, &w, &mut dev, &hp, pos, mask).unwrap();
+                let d = attention_device(&x, &w, &mut dev, &hp, pos, mask, &mut dense).unwrap();
                 for (a, b) in h.iter().zip(&d) {
                     assert!(
                         (a - b).abs() < 1e-4,
@@ -1520,8 +1533,8 @@ mod tests {
             (0..len).map(|i| ((i % 5) as f32 - 2.0) * scale).collect()
         };
         let ix = IndexerWeights {
-            q: ramp(heads * dim * n, 0.04),
-            k: ramp(dim * n, 0.06),
+            q: ramp(heads * dim * n, 0.04).into(),
+            k: ramp(dim * n, 0.06).into(),
             q_norm: vec![1.0; dim],
             k_norm: vec![0.8; dim],
             kpool: 2,
@@ -1531,12 +1544,13 @@ mod tests {
         let mut host_pos = Vec::new();
         let mut dev_raw = Vec::new();
         let mut dev_pos = Vec::new();
+        let mut dense = DenseCache::new();
         for pos in 0..4 {
             let h = ix
                 .select(&x, &mut host_raw, &mut host_pos, pos, &hp)
                 .unwrap();
             let d = ix
-                .select_device(&x, &mut dev_raw, &mut dev_pos, pos, &hp)
+                .select_device(&x, &mut dev_raw, &mut dev_pos, pos, &hp, &mut dense)
                 .unwrap();
             assert_eq!(h, d, "pos {pos}");
         }
@@ -1585,10 +1599,10 @@ mod tests {
             (0..len).map(|i| ((i % 5) as f32 - 2.0) * scale).collect()
         };
         let w = AttnWeights {
-            q_gate: ramp(2 * q_rows * n, 0.05),
-            k: ramp(kv * n, 0.07),
-            v: ramp(kv * n, 0.03),
-            out: ramp(n * q_rows, 0.02),
+            q_gate: ramp(2 * q_rows * n, 0.05).into(),
+            k: ramp(kv * n, 0.07).into(),
+            v: ramp(kv * n, 0.03).into(),
+            out: ramp(n * q_rows, 0.02).into(),
             q_norm: vec![1.0; hp.head_dim],
             k_norm: vec![0.5; hp.head_dim],
         };

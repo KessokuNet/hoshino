@@ -12,6 +12,7 @@
 //! The head form has no inject rows: it collapses the widened residual to the
 //! single vector the output head reads.
 
+use crate::arch::dense::{Dense, DenseCache};
 use hoshino_kernels::backend;
 
 /// The mix weights of one sublayer.
@@ -19,11 +20,11 @@ pub struct HcMix {
     /// `[hc * ne]`, the per-stream RMS-norm gamma, laid out stream-major.
     pub norm: Vec<f32>,
     /// `[hc * ne, low_rank]`, row-major.
-    pub up: Vec<f32>,
+    pub up: Dense,
     /// `[low_rank + inject_rows, hc * ne]`, row-major: the low-rank rows first,
     /// then one inject row per stream. `inject_rows` is `hc` in a block and 0
     /// at the head.
-    pub down_inject: Vec<f32>,
+    pub down_inject: Dense,
     pub hc: usize,
     pub ne: usize,
     pub low_rank: usize,
@@ -109,7 +110,7 @@ pub fn mix(res: &[f32], w: &HcMix) -> Result<MixOut, String> {
 /// a few thousand lanes, so they stay here; the three matvecs are the cost,
 /// and those run on the device.
 #[tracing::instrument(skip_all)]
-pub fn mix_device(res: &[f32], w: &HcMix) -> Result<MixOut, String> {
+pub fn mix_device(res: &[f32], w: &HcMix, dense: &mut DenseCache) -> Result<MixOut, String> {
     let hcw = w.hc * w.ne;
     if res.len() != hcw {
         return Err(format!(
@@ -121,17 +122,16 @@ pub fn mix_device(res: &[f32], w: &HcMix) -> Result<MixOut, String> {
     let device = backend::vulkan_device();
     let ys = backend::upload_f32(&device, &[0.0]);
     let xn_t = backend::upload_f32(&device, &xn);
-    let lo_w = &w.down_inject[..w.low_rank * hcw];
-    let lo_t = f32_matvec(&device, &ys, lo_w, &xn_t, w.low_rank, hcw);
+    let lo_w = w.down_inject.rows_slice(0, w.low_rank);
+    let lo_t = f32_matvec(&device, dense, &ys, &lo_w, &xn_t, w.low_rank, hcw);
     let mut lo = backend::read_f32(&lo_t, w.low_rank)?;
     let scale = 1.0 / w.hc as f32;
     for v in lo.iter_mut() {
         *v = silu(*v * scale);
     }
     let inject = if w.inject_rows > 0 {
-        let start = w.low_rank * hcw;
-        let inj_w = &w.down_inject[start..start + w.inject_rows * hcw];
-        let inj_t = f32_matvec(&device, &ys, inj_w, &xn_t, w.inject_rows, hcw);
+        let inj_w = w.down_inject.rows_slice(w.low_rank, w.inject_rows);
+        let inj_t = f32_matvec(&device, dense, &ys, &inj_w, &xn_t, w.inject_rows, hcw);
         let mut inj = backend::read_f32(&inj_t, w.inject_rows)?;
         for v in inj.iter_mut() {
             *v *= scale;
@@ -141,7 +141,7 @@ pub fn mix_device(res: &[f32], w: &HcMix) -> Result<MixOut, String> {
         None
     };
     let lo_t = backend::upload_f32(&device, &lo);
-    let gate_t = f32_matvec(&device, &ys, &w.up, &lo_t, hcw, w.low_rank);
+    let gate_t = f32_matvec(&device, dense, &ys, &w.up, &lo_t, hcw, w.low_rank);
     let gate = backend::read_f32(&gate_t, hcw)?;
     let mut dst = vec![0.0f32; w.ne];
     for s in 0..w.hc {
@@ -159,21 +159,14 @@ pub fn mix_device(res: &[f32], w: &HcMix) -> Result<MixOut, String> {
 #[tracing::instrument(skip_all, level = "debug", fields(out_dim, in_dim))]
 fn f32_matvec(
     device: &burn::tensor::Device,
+    dense: &mut DenseCache,
     ys: &backend::Tensor<1>,
-    w: &[f32],
+    w: &Dense,
     x: &backend::Tensor<1>,
     out_dim: usize,
     in_dim: usize,
 ) -> backend::Tensor<1> {
-    backend::matvec(
-        0,
-        backend::upload_f32(device, w),
-        x.clone(),
-        ys.clone(),
-        backend::alloc_f32(device, out_dim),
-        out_dim,
-        in_dim,
-    )
+    dense.matvec(device, w, x, ys, out_dim, in_dim)
 }
 
 /// Scatter the sublayer output `sub` (`[ne]`) back across every stream of the
@@ -272,10 +265,11 @@ mod tests {
             // gamma 1 everywhere, so the normed stream 0 is [0.6, 0.8].
             norm: vec![1.0, 1.0, 1.0, 1.0],
             // up projects the scalar bottleneck to [1, 0, -1, 0].
-            up: vec![1.0, 0.0, -1.0, 0.0],
+            up: vec![1.0, 0.0, -1.0, 0.0].into(),
             // down row sums the normed residual; inject rows pick stream 0's
             // first lane and stream 1's first lane.
-            down_inject: vec![1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            down_inject: vec![1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+                .into(),
             hc,
             ne,
             low_rank,
@@ -359,7 +353,8 @@ mod tests {
     fn device_mix_matches_the_host() {
         let (w, res) = tiny();
         let host = mix(&res, &w).unwrap();
-        let device = mix_device(&res, &w).unwrap();
+        let mut dense = DenseCache::new();
+        let device = mix_device(&res, &w, &mut dense).unwrap();
         for (a, b) in host.dst.iter().zip(&device.dst) {
             assert!((a - b).abs() < 1e-4, "{:?} vs {:?}", host.dst, device.dst);
         }
@@ -373,7 +368,7 @@ mod tests {
         head.inject_rows = 0;
         head.down_inject.truncate(head.low_rank * head.hc * head.ne);
         let host = mix(&res, &head).unwrap();
-        let device = mix_device(&res, &head).unwrap();
+        let device = mix_device(&res, &head, &mut dense).unwrap();
         assert!(device.inject.is_none());
         for (a, b) in host.dst.iter().zip(&device.dst) {
             assert!((a - b).abs() < 1e-4, "{:?} vs {:?}", host.dst, device.dst);
@@ -439,11 +434,17 @@ impl HcMix {
         let hcw = hc * ne;
         Ok(HcMix {
             norm: dense(file, &p(&format!("hc_{sub}_norm.weight")), hcw)?,
-            up: dense(file, &p(&format!("hc_{sub}_up.weight")), low_rank * hcw)?,
-            down_inject: dense(
+            up: crate::arch::dense::load(
+                file,
+                &p(&format!("hc_{sub}_up.weight")),
+                low_rank,
+                hcw,
+            )?,
+            down_inject: crate::arch::dense::load(
                 file,
                 &p(&format!("hc_{sub}_down_inject.weight")),
-                (low_rank + hc) * hcw,
+                low_rank + hc,
+                hcw,
             )?,
             hc,
             ne,
@@ -466,8 +467,8 @@ impl HcMix {
         let hcw = hc * ne;
         Ok(HcMix {
             norm: dense(file, "output_hc_norm.weight", hcw)?,
-            up: dense(file, "output_hc_up.weight", low_rank * hcw)?,
-            down_inject: dense(file, "output_hc_down.weight", low_rank * hcw)?,
+            up: crate::arch::dense::load(file, "output_hc_up.weight", hcw, low_rank)?,
+            down_inject: crate::arch::dense::load(file, "output_hc_down.weight", low_rank, hcw)?,
             hc,
             ne,
             low_rank,

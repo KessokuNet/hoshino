@@ -1,0 +1,221 @@
+//! Device copies of the dense weights, uploaded once and kept for the run.
+//!
+//! The packed bytes go to the device as they are stored: a Qwen4 trunk's
+//! dense matrices are mostly ternary, so keeping them in f32 would spend
+//! several gigabytes of VRAM that the routed-expert cache needs. The host
+//! copy stays f32 for the reference path; only the device matvec reads the
+//! packed form.
+
+use hoshino_gguf::loader::GgufFile;
+use hoshino_kernels::backend;
+use hoshino_num::{dequant_row, row_bytes};
+use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
+
+/// A dense weight matrix: f32 for the host reference, plus the packed bytes
+/// when the device matvec can read them directly.
+pub struct Dense {
+    f32: Vec<f32>,
+    kind: u32,
+    packed: Option<Vec<u8>>,
+    rows: usize,
+    cols: usize,
+}
+
+impl Dense {
+    fn from_bytes(
+        file: &GgufFile,
+        name: &str,
+        kind: u32,
+        bytes: &[u8],
+        row_off: usize,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Self, String> {
+        let mut f32 = dequant_row(kind, bytes, rows * cols)?;
+        crate::arch::scale::finish(file, name, &mut f32, row_off)?;
+        // Companion scales are applied on the host decode and are not part of
+        // the packed codec, so a scaled matrix stays on the f32 device path.
+        let (tensor_scale, row_scale) = crate::arch::scale::companions(file, name)?;
+        let unscaled = tensor_scale.is_empty() && row_scale.is_empty();
+        let supported = kind != 0 && kind != 1 && cols % 32 == 0 && unscaled;
+        let packed = supported.then(|| bytes.to_vec());
+        Ok(Self {
+            f32,
+            kind: if supported { kind } else { 0 },
+            packed,
+            rows,
+            cols,
+        })
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    pub fn is_packed(&self) -> bool {
+        self.packed.is_some()
+    }
+
+    pub fn truncate(&mut self, len: usize) {
+        self.f32.truncate(len);
+    }
+
+    /// A row range of this matrix, packed the same way, for a weight that
+    /// stores two matrices stacked in one tensor.
+    pub fn rows_slice(&self, row_off: usize, rows: usize) -> Dense {
+        let cols = self.cols;
+        let f32 = self.f32[row_off * cols..(row_off + rows) * cols].to_vec();
+        let packed = self.packed.as_ref().map(|b| {
+            let rb = row_bytes(self.kind, cols).expect("a packed matrix has a row size");
+            b[row_off * rb..(row_off + rows) * rb].to_vec()
+        });
+        Dense {
+            f32,
+            kind: self.kind,
+            packed,
+            rows,
+            cols,
+        }
+    }
+}
+
+impl Deref for Dense {
+    type Target = [f32];
+
+    fn deref(&self) -> &[f32] {
+        &self.f32
+    }
+}
+
+impl DerefMut for Dense {
+    fn deref_mut(&mut self) -> &mut [f32] {
+        &mut self.f32
+    }
+}
+
+impl From<Vec<f32>> for Dense {
+    fn from(f32: Vec<f32>) -> Self {
+        Self {
+            f32,
+            kind: 0,
+            packed: None,
+            rows: 0,
+            cols: 0,
+        }
+    }
+}
+
+/// One dense matrix from the file, dequantized on the host and kept packed
+/// for the device when its codec has a device matvec.
+pub fn load(
+    file: &GgufFile,
+    name: &str,
+    out_dim: usize,
+    in_dim: usize,
+) -> Result<Dense, String> {
+    load_rows(file, name, 0, out_dim, in_dim)
+}
+
+/// `rows` rows of a packed tensor, starting at row `row_off`.
+pub fn load_rows(
+    file: &GgufFile,
+    name: &str,
+    row_off: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<Dense, String> {
+    let info = file
+        .tensor(name)
+        .ok_or_else(|| format!("tensor {name} not found"))?;
+    let rb = row_bytes(info.kind, cols)
+        .ok_or_else(|| format!("kind {} cannot pack a {cols}-wide row of {name}", info.kind))?;
+    let bytes = file.read_tensor_bytes_at(info)?;
+    let at = row_off * rb;
+    let want = rows * rb;
+    if bytes.len() < at + want {
+        return Err(format!(
+            "{name} has {} bytes, rows {row_off}..{} need {}",
+            bytes.len(),
+            row_off + rows,
+            at + want
+        ));
+    }
+    Dense::from_bytes(
+        file,
+        name,
+        info.kind,
+        &bytes[at..at + want],
+        row_off,
+        rows,
+        cols,
+    )
+}
+
+#[derive(Default)]
+pub struct DenseCache {
+    map: HashMap<(usize, usize, usize), backend::Tensor<1>>,
+}
+
+impl DenseCache {
+    pub fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+        }
+    }
+
+    pub fn get(&mut self, device: &burn::tensor::Device, w: &[f32]) -> backend::Tensor<1> {
+        if w.is_empty() {
+            return backend::upload_f32(device, w);
+        }
+        let key = (0, w.as_ptr() as usize, w.len());
+        if let Some(t) = self.map.get(&key) {
+            return t.clone();
+        }
+        let t = backend::upload_f32(device, w);
+        self.map.insert(key, t.clone());
+        t
+    }
+
+    fn weight(&mut self, device: &burn::tensor::Device, w: &Dense) -> backend::Tensor<1> {
+        let Some(bytes) = &w.packed else {
+            return self.get(device, &w.f32);
+        };
+        let key = (w.kind as usize, bytes.as_ptr() as usize, bytes.len());
+        if let Some(t) = self.map.get(&key) {
+            return t.clone();
+        }
+        let mut padded = bytes.clone();
+        padded.extend_from_slice(&[0, 0, 0, 0]);
+        let t = backend::upload_bytes(device, &padded);
+        self.map.insert(key, t.clone());
+        t
+    }
+
+    /// `out[r] = row r of w · x`, using the packed device codec when the
+    /// matrix has one and the resident f32 copy otherwise.
+    pub fn matvec(
+        &mut self,
+        device: &burn::tensor::Device,
+        w: &Dense,
+        x: &backend::Tensor<1>,
+        ys_f32: &backend::Tensor<1>,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> backend::Tensor<1> {
+        let weights = self.weight(device, w);
+        let out = backend::alloc_f32(device, out_dim);
+        if w.packed.is_some() {
+            let y = backend::alloc_f32(device, in_dim);
+            let ys = backend::alloc_f32(device, in_dim / 32);
+            let (y, ys) = backend::quantize_q8(x.clone(), y, ys, in_dim);
+            backend::matvec(w.kind, weights, y, ys, out, out_dim, in_dim)
+        } else {
+            backend::matvec(0, weights, x.clone(), ys_f32.clone(), out, out_dim, in_dim)
+        }
+    }
+}

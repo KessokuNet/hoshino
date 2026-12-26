@@ -16,6 +16,7 @@
 //!
 //! This is the host reference the device path is checked against, in plain f32.
 
+use crate::arch::dense::{Dense, DenseCache};
 use hoshino_gguf::loader::GgufFile;
 use hoshino_kernels::backend;
 use hoshino_num::{dequant_row, row_bytes};
@@ -46,12 +47,12 @@ impl GateAct {
 /// one place.
 pub struct GdnWeights {
     /// `[conv_channels, n_embd]`: the short-convolution input.
-    pub conv_rows: Vec<f32>,
+    pub conv_rows: Dense,
     /// `[value_dim, n_embd]`: the output gate.
-    pub gate_rows: Vec<f32>,
+    pub gate_rows: Dense,
     /// `[time_step_rank, n_embd]` each.
-    pub beta_rows: Vec<f32>,
-    pub alpha_rows: Vec<f32>,
+    pub beta_rows: Dense,
+    pub alpha_rows: Dense,
     /// `[conv_kernel, conv_channels]`, tap-major inside a channel.
     pub conv: Vec<f32>,
     pub a: Vec<f32>,
@@ -59,7 +60,7 @@ pub struct GdnWeights {
     /// `[gdn_dim]`, the RMS gamma of the output norm.
     pub norm: Vec<f32>,
     /// `[n_embd, value_dim]`.
-    pub ssm_out: Vec<f32>,
+    pub ssm_out: Dense,
     pub n_embd: usize,
     pub n_k_heads: usize,
     pub n_v_heads: usize,
@@ -172,6 +173,7 @@ pub fn gdn_block_device(
     st: &mut GdnState,
     pos: usize,
     act: GateAct,
+    dense: &mut DenseCache,
 ) -> Result<GdnOut, String> {
     let (channels, key_dim, value_dim) = geometry(x, w)?;
     if w.conv_kernel != 4 {
@@ -187,11 +189,20 @@ pub fn gdn_block_device(
     let device = backend::vulkan_device();
     let ys = backend::upload_f32(&device, &[0.0]);
     let x_t = backend::upload_f32(&device, x);
-    let conv_in = f32_matvec(&device, &ys, &w.conv_rows, &x_t, channels, w.n_embd);
-    let z = f32_matvec(&device, &ys, &w.gate_rows, &x_t, value_dim, w.n_embd);
-    let beta_in = f32_matvec(&device, &ys, &w.beta_rows, &x_t, w.time_step_rank, w.n_embd);
+    let conv_in = f32_matvec(&device, dense, &ys, &w.conv_rows, &x_t, channels, w.n_embd);
+    let z = f32_matvec(&device, dense, &ys, &w.gate_rows, &x_t, value_dim, w.n_embd);
+    let beta_in = f32_matvec(
+        &device,
+        dense,
+        &ys,
+        &w.beta_rows,
+        &x_t,
+        w.time_step_rank,
+        w.n_embd,
+    );
     let alpha_in = f32_matvec(
         &device,
+        dense,
         &ys,
         &w.alpha_rows,
         &x_t,
@@ -202,7 +213,7 @@ pub fn gdn_block_device(
     let (q, k, v, ring) = backend::conv1d_silu(
         conv_in,
         backend::upload_f32(&device, &st.ring),
-        backend::upload_f32(&device, &w.conv),
+        dense.get(&device, &w.conv),
         backend::alloc_f32(&device, key_dim),
         backend::alloc_f32(&device, key_dim),
         backend::alloc_f32(&device, value_dim),
@@ -233,8 +244,8 @@ pub fn gdn_block_device(
     let (decay, beta) = backend::gdn_gates(
         beta_in,
         alpha_in,
-        backend::upload_f32(&device, &w.dt_bias),
-        backend::upload_f32(&device, &w.a),
+        dense.get(&device, &w.dt_bias),
+        dense.get(&device, &w.a),
         backend::alloc_f32(&device, w.n_v_heads),
         backend::alloc_f32(&device, w.n_v_heads),
         w.n_v_heads,
@@ -258,7 +269,7 @@ pub fn gdn_block_device(
     let normed = backend::gdn_norm(
         y,
         backend::alloc_f32(&device, w.n_v_heads),
-        backend::upload_f32(&device, &w.norm),
+        dense.get(&device, &w.norm),
         z,
         backend::alloc_f32(&device, value_dim),
         w.n_v_heads,
@@ -266,7 +277,7 @@ pub fn gdn_block_device(
         w.eps,
         gate,
     );
-    let proj = f32_matvec(&device, &ys, &w.ssm_out, &normed, w.n_embd, value_dim);
+    let proj = f32_matvec(&device, dense, &ys, &w.ssm_out, &normed, w.n_embd, value_dim);
 
     st.ring = backend::read_f32(&ring, st.ring.len())?;
     st.s = backend::read_f32(&state, st.s.len())?;
@@ -313,21 +324,14 @@ fn geometry(x: &[f32], w: &GdnWeights) -> Result<(usize, usize, usize), String> 
 #[tracing::instrument(skip_all, level = "debug", fields(out_dim, in_dim))]
 fn f32_matvec(
     device: &burn::tensor::Device,
+    dense: &mut DenseCache,
     ys: &backend::Tensor<1>,
-    w: &[f32],
+    w: &Dense,
     x: &backend::Tensor<1>,
     out_dim: usize,
     in_dim: usize,
 ) -> backend::Tensor<1> {
-    backend::matvec(
-        0,
-        backend::upload_f32(device, w),
-        x.clone(),
-        ys.clone(),
-        backend::alloc_f32(device, out_dim),
-        out_dim,
-        in_dim,
-    )
+    dense.matvec(device, w, x, ys, out_dim, in_dim)
 }
 
 /// Copy a key-width vector into a value-width buffer. The step kernel's
@@ -499,15 +503,21 @@ impl GdnWeights {
         let conv_kernel = dim1(file, &p("ssm_conv1d.weight"), 0)?;
 
         Ok(Self {
-            conv_rows: dense_rows(file, &qkv, 0, conv_channels, n_embd)?,
-            gate_rows: dense_rows(file, &qkv, conv_channels, value_dim, n_embd)?,
-            beta_rows: dense_rows(file, &ba, 0, time_step_rank, n_embd)?,
-            alpha_rows: dense_rows(file, &ba, time_step_rank, time_step_rank, n_embd)?,
+            conv_rows: crate::arch::dense::load_rows(file, &qkv, 0, conv_channels, n_embd)?,
+            gate_rows: crate::arch::dense::load_rows(file, &qkv, conv_channels, value_dim, n_embd)?,
+            beta_rows: crate::arch::dense::load_rows(file, &ba, 0, time_step_rank, n_embd)?,
+            alpha_rows: crate::arch::dense::load_rows(file, &ba, time_step_rank, time_step_rank, n_embd)?,
             conv: dense_rows(file, &p("ssm_conv1d.weight"), 0, conv_channels, conv_kernel)?,
             a: dense(file, &p("ssm_a"))?,
             dt_bias: dense(file, &p("ssm_dt.bias"))?,
             norm: dense(file, &p("ssm_norm.weight"))?,
-            ssm_out: dense_rows(file, &p("ssm_out.weight"), 0, n_embd, value_dim)?,
+            ssm_out: crate::arch::dense::load_rows(
+                file,
+                &p("ssm_out.weight"),
+                0,
+                n_embd,
+                value_dim,
+            )?,
             n_embd,
             n_k_heads,
             n_v_heads,
@@ -633,15 +643,15 @@ mod tests {
             ssm_out[r * value_dim + r] = 1.0;
         }
         GdnWeights {
-            conv_rows,
-            gate_rows,
-            beta_rows,
-            alpha_rows,
+            conv_rows: conv_rows.into(),
+            gate_rows: gate_rows.into(),
+            beta_rows: beta_rows.into(),
+            alpha_rows: alpha_rows.into(),
             conv,
             a: vec![-0.5, -0.5],
             dt_bias: vec![0.0, 0.0],
             norm: vec![1.0, 1.0],
-            ssm_out,
+            ssm_out: ssm_out.into(),
             n_embd,
             n_k_heads: 1,
             n_v_heads: 2,
@@ -723,15 +733,15 @@ mod tests {
         w.time_step_rank = 4;
         w.a = vec![-0.5; 4];
         w.dt_bias = vec![0.0; 4];
-        w.conv_rows = vec![0.0; w.conv_channels() * w.n_embd];
+        w.conv_rows = vec![0.0; w.conv_channels() * w.n_embd].into();
         for c in 0..w.conv_channels() {
             w.conv_rows[c * w.n_embd + c % w.n_embd] = 1.0;
         }
-        w.gate_rows = vec![0.0; w.value_dim() * w.n_embd];
-        w.beta_rows = vec![0.0; 4 * w.n_embd];
-        w.alpha_rows = vec![0.0; 4 * w.n_embd];
+        w.gate_rows = vec![0.0; w.value_dim() * w.n_embd].into();
+        w.beta_rows = vec![0.0; 4 * w.n_embd].into();
+        w.alpha_rows = vec![0.0; 4 * w.n_embd].into();
         w.norm = vec![1.0, 1.0];
-        w.ssm_out = vec![0.0; w.n_embd * w.value_dim()];
+        w.ssm_out = vec![0.0; w.n_embd * w.value_dim()].into();
         w.conv = vec![1.0; 4 * w.conv_channels()];
         let mut st = GdnState::new(&w);
         let out = gdn_block(&[0.5f32, -0.25, 0.75], &w, &mut st, 0, GateAct::Sigmoid);
@@ -798,12 +808,13 @@ mod tests {
     fn device_block_matches_the_host_for_both_gates() {
         let w = tiny();
         let x = [0.5f32, -0.25, 0.75];
+        let mut dense = DenseCache::new();
         for act in [GateAct::Sigmoid, GateAct::Silu] {
             let mut host = GdnState::new(&w);
             let mut device = GdnState::new(&w);
             for pos in 0..2 {
                 let h = gdn_block(&x, &w, &mut host, pos, act).unwrap();
-                let d = gdn_block_device(&x, &w, &mut device, pos, act).unwrap();
+                let d = gdn_block_device(&x, &w, &mut device, pos, act, &mut dense).unwrap();
                 for (a, b) in h.y.iter().zip(&d.y) {
                     assert!(
                         (a - b).abs() < 1e-4,
@@ -835,15 +846,15 @@ mod tests {
         let dim = 8usize;
         let eps = 1e-6f32;
         let w = GdnWeights {
-            conv_rows: Vec::new(),
-            gate_rows: Vec::new(),
-            beta_rows: Vec::new(),
-            alpha_rows: Vec::new(),
+            conv_rows: Vec::new().into(),
+            gate_rows: Vec::new().into(),
+            beta_rows: Vec::new().into(),
+            alpha_rows: Vec::new().into(),
             conv: Vec::new(),
             a: Vec::new(),
             dt_bias: Vec::new(),
             norm: Vec::new(),
-            ssm_out: Vec::new(),
+            ssm_out: Vec::new().into(),
             n_embd: 1,
             n_k_heads: n_k,
             n_v_heads: n_v,

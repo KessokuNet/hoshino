@@ -233,13 +233,32 @@ impl Head {
         Ok(out)
     }
 
+    /// The head halves uploaded once, kept for the run.
+    pub fn to_device(&self, device: &burn::tensor::Device) -> Result<DeviceHead, String> {
+        let mut lo_bytes = self.lo.bytes.clone();
+        lo_bytes.extend_from_slice(&[0, 0, 0, 0]);
+        let lo = backend::upload_bytes(device, &lo_bytes);
+        let hi = if self.hi.rows == 0 {
+            backend::upload_bytes(device, &[0, 0, 0, 0])
+        } else {
+            let mut hi_bytes = self.hi.bytes.clone();
+            hi_bytes.extend_from_slice(&[0, 0, 0, 0]);
+            backend::upload_bytes(device, &hi_bytes)
+        };
+        Ok(DeviceHead { lo, hi })
+    }
+
     /// The same logits, with each half dotted on the device.
     ///
     /// A half is one packed matvec. The permutation only gathers the two
     /// result vectors into vocabulary order, which is a few hundred thousand
     /// indices and stays here. A packed activation is Q8, so the result is
     /// not bit-identical to [`Self::logits`].
-    pub fn logits_device(&self, x: &[f32]) -> Result<Vec<f32>, String> {
+    pub fn logits_device(
+        &self,
+        x: &[f32],
+        dev: &DeviceHead,
+    ) -> Result<Vec<f32>, String> {
         if x.len() != self.n_embd {
             return Err(format!(
                 "head reads {}-wide rows, the hidden state is {}",
@@ -259,11 +278,11 @@ impl Head {
         } else {
             None
         };
-        let lo = half_matvec(&device, &self.lo, &x_t, q8.as_ref())?;
+        let lo = half_matvec(&device, &self.lo, &dev.lo, &x_t, q8.as_ref())?;
         let hi = if self.hi.rows == 0 {
             Vec::new()
         } else {
-            half_matvec(&device, &self.hi, &x_t, q8.as_ref())?
+            half_matvec(&device, &self.hi, &dev.hi, &x_t, q8.as_ref())?
         };
         let mut out = vec![0.0f32; self.n_vocab()];
         for (v, &src) in self.perm.iter().enumerate() {
@@ -276,6 +295,12 @@ impl Head {
         }
         Ok(out)
     }
+}
+
+/// The two head halves resident on the device.
+pub struct DeviceHead {
+    lo: backend::Tensor<1>,
+    hi: backend::Tensor<1>,
 }
 
 fn is_trellis(kind: u32) -> bool {
@@ -301,21 +326,19 @@ fn quantize(
 fn half_matvec(
     device: &burn::tensor::Device,
     half: &HeadHalf,
+    weights: &backend::Tensor<1>,
     x: &backend::Tensor<1>,
     q8: Option<&(backend::Tensor<1>, backend::Tensor<1>)>,
 ) -> Result<Vec<f32>, String> {
-    let mut padded = half.bytes.clone();
-    padded.extend_from_slice(&[0, 0, 0, 0]);
-    let weights = backend::upload_bytes(device, &padded);
     let out = backend::alloc_f32(device, half.rows);
     let dotted = if half.kind == 0 {
         let ys = backend::upload_f32(device, &[0.0]);
-        backend::matvec(0, weights, x.clone(), ys, out, half.rows, half.n_embd)
+        backend::matvec(0, weights.clone(), x.clone(), ys, out, half.rows, half.n_embd)
     } else {
         let (y, ys) = q8.ok_or_else(|| format!("kind {} needs a Q8 activation", half.kind))?;
         backend::matvec(
             half.kind,
-            weights,
+            weights.clone(),
             y.clone(),
             ys.clone(),
             out,
@@ -391,7 +414,8 @@ mod tests {
         };
         let x: Vec<f32> = (0..n_embd).map(|i| i as f32 * 0.01 - 0.3).collect();
         let host = head.logits(&x).unwrap();
-        let device = head.logits_device(&x).unwrap();
+        let dev = head.to_device(&backend::vulkan_device()).unwrap();
+        let device = head.logits_device(&x, &dev).unwrap();
         for (v, (g, want)) in device.iter().zip(&host).enumerate() {
             let (half, row) = head.source(v).unwrap();
             let at = row * half.row_bytes;

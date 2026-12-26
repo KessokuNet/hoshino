@@ -5,6 +5,7 @@
 //! about it.
 
 pub mod delta;
+pub mod dense;
 pub mod dory2;
 pub mod forward;
 pub mod gemma4;

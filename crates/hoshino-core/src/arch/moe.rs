@@ -12,7 +12,9 @@
 //! against, and it is where the expert hit rate is measured.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
+use crate::arch::dense::{Dense, DenseCache};
 use crate::experts::ExpertBank;
 use hoshino_gguf::loader::GgufFile;
 use hoshino_kernels::backend;
@@ -236,13 +238,13 @@ pub fn route(logits: &[f32], n_used: usize) -> Result<Route, String> {
 /// shared expert are small and read whole.
 pub struct MoeWeights {
     /// `[n_expert, n_embd]`, row per expert.
-    pub router: Vec<f32>,
+    pub router: Dense,
     /// `[n_embd]`, the gate that scales the shared expert's output.
-    pub router_shexp: Vec<f32>,
+    pub router_shexp: Dense,
     /// Gate and up are `[n_ff_exp, n_embd]`, down is `[n_embd, n_ff_exp]`.
-    pub shexp_gate: Vec<f32>,
-    pub shexp_up: Vec<f32>,
-    pub shexp_down: Vec<f32>,
+    pub shexp_gate: Dense,
+    pub shexp_up: Dense,
+    pub shexp_down: Dense,
     pub n_embd: usize,
     pub n_ff: usize,
     pub n_expert: usize,
@@ -261,11 +263,31 @@ impl MoeWeights {
     ) -> Result<Self, String> {
         let p = |s: &str| format!("blk.{layer}.{s}");
         let built = Self {
-            router: dense(file, &p("ffn_gate_inp.weight"), n_expert, n_embd)?,
-            router_shexp: dense(file, &p("ffn_gate_inp_shexp.weight"), 1, n_embd)?,
-            shexp_gate: dense(file, &p("ffn_gate_shexp.weight"), n_ff_shexp, n_embd)?,
-            shexp_up: dense(file, &p("ffn_up_shexp.weight"), n_ff_shexp, n_embd)?,
-            shexp_down: dense(file, &p("ffn_down_shexp.weight"), n_embd, n_ff_shexp)?,
+            router: crate::arch::dense::load(file, &p("ffn_gate_inp.weight"), n_expert, n_embd)?,
+            router_shexp: crate::arch::dense::load(
+                file,
+                &p("ffn_gate_inp_shexp.weight"),
+                1,
+                n_embd,
+            )?,
+            shexp_gate: crate::arch::dense::load(
+                file,
+                &p("ffn_gate_shexp.weight"),
+                n_ff_shexp,
+                n_embd,
+            )?,
+            shexp_up: crate::arch::dense::load(
+                file,
+                &p("ffn_up_shexp.weight"),
+                n_ff_shexp,
+                n_embd,
+            )?,
+            shexp_down: crate::arch::dense::load(
+                file,
+                &p("ffn_down_shexp.weight"),
+                n_embd,
+                n_ff_shexp,
+            )?,
             n_embd,
             n_ff,
             n_expert,
@@ -413,7 +435,8 @@ pub fn moe_ffn_device(
     n_used: usize,
     layer: usize,
     cache: &mut KeyCache<backend::Tensor<1>>,
-    decoded: &mut DecodedCache,
+    bytes_cache: &mut KeyCache<Arc<Vec<u8>>>,
+    dense: &mut DenseCache,
 ) -> Result<Vec<f32>, String> {
     if x.len() != w.n_embd {
         return Err(format!(
@@ -428,13 +451,13 @@ pub fn moe_ffn_device(
 
     let device = backend::vulkan_device();
     let x_t = backend::upload_f32(&device, x);
-    let mut out = shared_expert_device(&device, &x_t, w)?;
+    let out = shared_expert_device(&device, &x_t, w, dense)?;
+    let mut out_t = backend::upload_f32(&device, &out);
     let (qx, qs) = q8(&device, &x_t, w.n_embd)?;
     let ys = backend::upload_f32(&device, &[0.0]);
     for (&expert, &weight) in r.experts.iter().zip(r.weights.iter()) {
         let (gate_group, gate_slice) = banks.gate.locate(expert)?;
-        let (gate_kind, gate_w) =
-            cached_weight(cache, decoded, &device, layer, 0, expert, gate_group)?;
+        let (gate_kind, gate_w) = cached_weight(cache, bytes_cache, &device, layer, 0, expert, gate_group)?;
         let gate = launch_expert(
             gate_kind,
             gate_w,
@@ -446,8 +469,7 @@ pub fn moe_ffn_device(
             gate_slice.cols,
         );
         let (up_group, up_slice) = banks.up.locate(expert)?;
-        let (up_kind, up_w) =
-            cached_weight(cache, decoded, &device, layer, 1, expert, up_group)?;
+        let (up_kind, up_w) = cached_weight(cache, bytes_cache, &device, layer, 1, expert, up_group)?;
         let up = launch_expert(
             up_kind,
             up_w,
@@ -461,8 +483,7 @@ pub fn moe_ffn_device(
         let act = backend::swiglu(gate, up);
         let (qa, qas) = q8(&device, &act, w.n_ff)?;
         let (down_group, down_slice) = banks.down.locate(expert)?;
-        let (down_kind, down_w) =
-            cached_weight(cache, decoded, &device, layer, 2, expert, down_group)?;
+        let (down_kind, down_w) = cached_weight(cache, bytes_cache, &device, layer, 2, expert, down_group)?;
         let down = launch_expert(
             down_kind,
             down_w,
@@ -473,12 +494,9 @@ pub fn moe_ffn_device(
             down_slice.rows,
             down_slice.cols,
         );
-        let down = backend::read_f32(&down, w.n_embd)?;
-        for i in 0..w.n_embd {
-            out[i] += weight * down[i];
-        }
+        out_t = out_t + down.mul_scalar(weight);
     }
-    Ok(out)
+    backend::read_f32(&out_t, w.n_embd)
 }
 
 #[tracing::instrument(skip_all, level = "debug")]
@@ -486,13 +504,14 @@ fn shared_expert_device(
     device: &burn::tensor::Device,
     x: &backend::Tensor<1>,
     w: &MoeWeights,
+    dense: &mut DenseCache,
 ) -> Result<Vec<f32>, String> {
     let ys = backend::upload_f32(device, &[0.0]);
-    let gate = f32_matvec(device, &ys, &w.shexp_gate, x, w.n_ff_shexp, w.n_embd);
-    let up = f32_matvec(device, &ys, &w.shexp_up, x, w.n_ff_shexp, w.n_embd);
+    let gate = f32_matvec(device, dense, &ys, &w.shexp_gate, x, w.n_ff_shexp, w.n_embd);
+    let up = f32_matvec(device, dense, &ys, &w.shexp_up, x, w.n_ff_shexp, w.n_embd);
     let act = backend::swiglu(gate, up);
-    let down = f32_matvec(device, &ys, &w.shexp_down, &act, w.n_embd, w.n_ff_shexp);
-    let glyph = f32_matvec(device, &ys, &w.router_shexp, x, 1, w.n_embd);
+    let down = f32_matvec(device, dense, &ys, &w.shexp_down, &act, w.n_embd, w.n_ff_shexp);
+    let glyph = f32_matvec(device, dense, &ys, &w.router_shexp, x, 1, w.n_embd);
     let g = backend::read_f32(&glyph, 1)?;
     let s = 1.0 / (1.0 + (-g[0]).exp());
     let mut out = backend::read_f32(&down, w.n_embd)?;
@@ -504,21 +523,14 @@ fn shared_expert_device(
 
 fn f32_matvec(
     device: &burn::tensor::Device,
+    dense: &mut DenseCache,
     ys: &backend::Tensor<1>,
-    w: &[f32],
+    w: &Dense,
     x: &backend::Tensor<1>,
     out_dim: usize,
     in_dim: usize,
 ) -> backend::Tensor<1> {
-    backend::matvec(
-        0,
-        backend::upload_f32(device, w),
-        x.clone(),
-        ys.clone(),
-        backend::alloc_f32(device, out_dim),
-        out_dim,
-        in_dim,
-    )
+    dense.matvec(device, w, x, ys, out_dim, in_dim)
 }
 
 /// One Q8 activation. `n` is a multiple of 32, which every expert width here is.
@@ -558,19 +570,13 @@ fn is_trellis(kind: u32) -> bool {
     (10101..=10108).contains(&kind)
 }
 
-fn is_iq(kind: u32) -> bool {
-    matches!(kind, 16 | 17 | 18 | 19 | 21 | 22 | 23)
-}
-
-/// The uploaded weight and the kind the matvec should launch. The Elastic
-/// trellis codecs decode on the device now, so their packed bytes use the
-/// same cache as the other quantized experts. IQ codecs have no device word
-/// yet: their host decode is cached as f32 (byte-budgeted) and uploaded as
-/// kind 0.
+/// The uploaded packed weight and the kind the matvec should launch. Every
+/// codec the expert banks use has a device word now, so the packed bytes go
+/// to the device as they are read and stay there in the slice cache.
 #[tracing::instrument(skip_all, level = "debug", fields(layer, proj, expert))]
 fn cached_weight(
     cache: &mut KeyCache<backend::Tensor<1>>,
-    decoded: &mut DecodedCache,
+    bytes_cache: &mut KeyCache<Arc<Vec<u8>>>,
     device: &burn::tensor::Device,
     layer: usize,
     proj: usize,
@@ -581,29 +587,21 @@ fn cached_weight(
     let slice = group
         .slice(expert)
         .ok_or_else(|| format!("expert {expert} is not in this group"))?;
-    let iq = is_iq(slice.kind);
     if let Some(w) = cache.get(key) {
-        return Ok((if iq { 0 } else { slice.kind }, w));
+        return Ok((slice.kind, w));
     }
-    if iq {
-        let bytes = group
+    let bytes = if let Some(bytes) = bytes_cache.get(key) {
+        bytes
+    } else {
+        let read = group
             .bytes(expert)
-            .ok_or_else(|| format!("expert {expert} is not in this group"))?;
-        let data = if let Some(d) = decoded.get(key) {
-            backend::upload_f32(device, d)
-        } else {
-            let d = dequant_row(slice.kind, bytes, slice.rows * slice.cols)?;
-            let w = backend::upload_f32(device, &d);
-            decoded.insert(key, d);
-            w
-        };
-        cache.insert(key, data.clone());
-        return Ok((0, data));
-    }
-    let bytes = group
-        .bytes(expert)
-        .ok_or_else(|| format!("expert {expert} is not in this group"))?;
-    let w = upload_packed(device, bytes, slice.kind, slice.rows, slice.cols)?;
+            .ok_or_else(|| format!("expert {expert} is not in this group"))?
+            .to_vec();
+        let bytes = Arc::new(read);
+        bytes_cache.insert(key, bytes.clone());
+        bytes
+    };
+    let w = upload_packed(device, &bytes, slice.kind, slice.rows, slice.cols)?;
     cache.insert(key, w.clone());
     Ok((slice.kind, w))
 }
@@ -875,11 +873,11 @@ mod tests {
         let n = 4usize;
         let ff = 4usize;
         let w = MoeWeights {
-            router: vec![0.0; n],
-            router_shexp: vec![0.25, -0.5, 0.125, 0.0],
-            shexp_gate: (0..ff * n).map(|i| i as f32 * 0.01).collect(),
-            shexp_up: (0..ff * n).map(|i| 0.02 * i as f32 - 0.1).collect(),
-            shexp_down: (0..n * ff).map(|i| 0.03 * ((i * 3) % 7) as f32).collect(),
+            router: vec![0.0; n].into(),
+            router_shexp: vec![0.25, -0.5, 0.125, 0.0].into(),
+            shexp_gate: (0..ff * n).map(|i| i as f32 * 0.01).collect::<Vec<_>>().into(),
+            shexp_up: (0..ff * n).map(|i| 0.02 * i as f32 - 0.1).collect::<Vec<_>>().into(),
+            shexp_down: (0..n * ff).map(|i| 0.03 * ((i * 3) % 7) as f32).collect::<Vec<_>>().into(),
             n_embd: n,
             n_ff: ff,
             n_expert: 1,
@@ -889,7 +887,8 @@ mod tests {
         let host = shared_expert(&x, &w);
         let device = backend::vulkan_device();
         let uploaded = backend::upload_f32(&device, &x);
-        let got = shared_expert_device(&device, &uploaded, &w).unwrap();
+        let mut dense = DenseCache::new();
+        let got = shared_expert_device(&device, &uploaded, &w, &mut dense).unwrap();
         for (a, b) in host.iter().zip(&got) {
             assert!((a - b).abs() < 1e-4, "{host:?} vs {got:?}");
         }
