@@ -534,8 +534,10 @@ impl Trunk {
 
         let ffn = mix_device(res, &self.hc_ffn[layer], &mut self.dense)?;
         let n_used = self.hp.n_expert_used;
+        let device = backend::vulkan_device();
+        let ffn_t = backend::upload_f32(&device, &ffn.dst);
         let sub = moe_ffn_device(
-            &ffn.dst,
+            &ffn_t,
             &self.moe[layer],
             &self.banks[layer],
             n_used,

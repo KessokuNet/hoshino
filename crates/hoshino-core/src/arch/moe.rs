@@ -502,13 +502,14 @@ pub fn moe_ffn(
     Ok(out)
 }
 
-/// The same FFN on the device. Routing stays on the host: it is a sort of a
-/// few hundred logits. The shared expert and every routed projection are
-/// matvecs, and those run on the device. A routed activation is Q8, which is
-/// what the codec kernels dot, so it is not bit-identical to [`moe_ffn`].
+/// The same FFN on the device, over a device-resident input. The router
+/// matvec runs on the device and only its `n_expert` logits come back for the
+/// sort. The shared expert and every routed projection are matvecs and run on
+/// the device. A routed activation is Q8, which is what the codec kernels dot,
+/// so it is not bit-identical to [`moe_ffn`].
 #[tracing::instrument(skip_all, fields(layer))]
 pub fn moe_ffn_device(
-    x: &[f32],
+    x_t: &backend::Tensor<1>,
     w: &MoeWeights,
     banks: &MoeBanks,
     n_used: usize,
@@ -517,22 +518,22 @@ pub fn moe_ffn_device(
     bytes_cache: &mut KeyCache<Arc<Vec<u8>>>,
     dense: &mut DenseCache,
 ) -> Result<backend::Tensor<1>, String> {
-    if x.len() != w.n_embd {
+    if x_t.dims()[0] != w.n_embd {
         return Err(format!(
             "FFN input is {} wide, the block reads {}",
-            x.len(),
+            x_t.dims()[0],
             w.n_embd
         ));
     }
-    let router = w.logits(x);
+    let device = backend::vulkan_device();
+    let ys = backend::upload_f32(&device, &[0.0]);
+    let router_t = f32_matvec(&device, dense, &ys, &w.router, x_t, w.n_expert, w.n_embd);
+    let router = backend::read_f32(&router_t, w.n_expert)?;
     let r = route(&router, n_used)?;
     banks.prefetch(&r.experts)?;
 
-    let device = backend::vulkan_device();
-    let x_t = backend::upload_f32(&device, x);
-    let ys = backend::upload_f32(&device, &[0.0]);
-    let (shared, glyph) = shared_expert_launch(&device, dense, &ys, &x_t, w);
-    let (qx, qs) = q8(&device, &x_t, w.n_embd)?;
+    let (shared, glyph) = shared_expert_launch(&device, dense, &ys, x_t, w);
+    let (qx, qs) = q8(&device, x_t, w.n_embd)?;
     let mut routed = backend::zero(backend::alloc_f32(&device, w.n_embd), w.n_embd);
     for (&expert, &weight) in r.experts.iter().zip(r.weights.iter()) {
         let (gate_group, gate_slice) = banks.gate.locate(expert)?;
@@ -540,7 +541,7 @@ pub fn moe_ffn_device(
         let gate = launch_expert(
             gate_kind,
             gate_w,
-            &x_t,
+            x_t,
             &ys,
             &qx,
             &qs,
@@ -552,7 +553,7 @@ pub fn moe_ffn_device(
         let up = launch_expert(
             up_kind,
             up_w,
-            &x_t,
+            x_t,
             &ys,
             &qx,
             &qs,
