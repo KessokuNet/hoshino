@@ -489,7 +489,7 @@ fn run_once(args: RunArgs) {
 
 fn run_chat(args: RunArgs) {
     use hoshino_chat::ChatMessage;
-    use std::io::{BufRead, Write};
+    use std::io::Write;
     let (tok, mut model, template) = match load_runner(&args) {
         Ok(v) => v,
         Err(e) => {

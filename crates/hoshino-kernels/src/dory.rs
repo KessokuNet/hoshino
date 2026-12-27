@@ -336,7 +336,7 @@ impl DoryKernels {
         m: usize,
     ) {
         let (count, block) = grid(n_v * sv);
-        unsafe {
+        
             gdp_step::launch(
                 client,
                 count,
@@ -356,7 +356,7 @@ impl DoryKernels {
                 sv,
                 m,
             );
-        }
+        
     }
 
     pub fn conv_silu(
@@ -370,7 +370,7 @@ impl DoryKernels {
         klen: usize,
     ) {
         let (count, block) = grid(channels);
-        unsafe {
+        
             conv_silu::launch(
                 client,
                 count,
@@ -383,7 +383,7 @@ impl DoryKernels {
                 channels,
                 klen,
             );
-        }
+        
     }
 
     pub fn pack_gdp(
@@ -398,7 +398,7 @@ impl DoryKernels {
     ) {
         let n = m * vd + (m + 1) * kd;
         let (count, block) = grid(n);
-        unsafe {
+        
             pack_gdp::launch(
                 client,
                 count,
@@ -411,7 +411,7 @@ impl DoryKernels {
                 kd,
                 m,
             );
-        }
+        
     }
 
     pub fn gdp_out(
@@ -426,7 +426,7 @@ impl DoryKernels {
     ) {
         let count = CubeCount::Static(n_groups as u32, 1, 1);
         let block = CubeDim::new_1d(64);
-        unsafe {
+        
             gdp_out::launch(
                 client,
                 count,
@@ -439,28 +439,28 @@ impl DoryKernels {
                 group,
                 eps,
             );
-        }
+        
     }
 
     pub fn add_bias(client: &Client, out: &Handle, bias: &Handle, n: usize) {
         let (count, block) = grid(n);
-        unsafe {
+        
             add_bias::launch(client, count, block, arg(out, n), arg(bias, n), n);
-        }
+        
     }
 
     pub fn silu(client: &Client, x: &Handle, out: &Handle, n: usize) {
         let (count, block) = grid(n);
-        unsafe {
+        
             silu::launch(client, count, block, arg(x, n), arg(out, n), n);
-        }
+        
     }
 
     pub fn relu2(client: &Client, x: &Handle, out: &Handle, n: usize) {
         let (count, block) = grid(n);
-        unsafe {
+        
             relu2::launch(client, count, block, arg(x, n), arg(out, n), n);
-        }
+        
     }
 
     pub fn film(
@@ -472,7 +472,7 @@ impl DoryKernels {
         n: usize,
     ) {
         let (count, block) = grid(n);
-        unsafe {
+        
             film::launch(
                 client,
                 count,
@@ -483,12 +483,12 @@ impl DoryKernels {
                 arg(out, n),
                 n,
             );
-        }
+        
     }
 
     pub fn mul_shift(client: &Client, x: &Handle, gate: &Handle, out: &Handle, n: usize, add: f32) {
         let (count, block) = grid(n);
-        unsafe {
+        
             mul_shift::launch(
                 client,
                 count,
@@ -499,14 +499,14 @@ impl DoryKernels {
                 n,
                 add,
             );
-        }
+        
     }
 
     pub fn mul(client: &Client, a: &Handle, b: &Handle, out: &Handle, n: usize) {
         let (count, block) = grid(n);
-        unsafe {
+        
             mul::launch(client, count, block, arg(a, n), arg(b, n), arg(out, n), n);
-        }
+        
     }
 
     pub fn state_mix(
@@ -519,7 +519,7 @@ impl DoryKernels {
         add: f32,
     ) {
         let (count, block) = grid(n);
-        unsafe {
+        
             state_mix::launch(
                 client,
                 count,
@@ -531,12 +531,12 @@ impl DoryKernels {
                 n,
                 add,
             );
-        }
+        
     }
 
     pub fn sigmoid_mul(client: &Client, x: &Handle, alpha: &Handle, out: &Handle, n: usize) {
         let (count, block) = grid(n);
-        unsafe {
+        
             sigmoid_mul::launch(
                 client,
                 count,
@@ -546,14 +546,14 @@ impl DoryKernels {
                 arg(out, n),
                 n,
             );
-        }
+        
     }
 
     pub fn softplus(client: &Client, x: &Handle, out: &Handle, n: usize) {
         let (count, block) = grid(n);
-        unsafe {
+        
             softplus_k::launch(client, count, block, arg(x, n), arg(out, n), n);
-        }
+        
     }
 }
 

@@ -2532,7 +2532,7 @@ fn launch_matvec(
     // `hoshino_num` word loaders), so the length is the byte length rounded up.
     let words = out_dim * fmt.row_words(in_dim);
     let vectors = out_dim * fmt.row_vectors(in_dim);
-    unsafe {
+    
         match fmt {
             QuantFormat::F32 => {
                 // One plane writes one row. The quantized kernels pack two,
@@ -2712,7 +2712,7 @@ fn launch_matvec(
             }
             other => panic!("unsupported weight format {}", other.name),
         }
-    }
+    
 }
 
 fn launch_matmul_q4k(
@@ -2731,7 +2731,7 @@ fn launch_matmul_q4k(
     let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, tiles);
     let dim = CubeDim::new_1d(64 * ROWS_PER_GROUP as u32);
     let vectors = out_dim * QuantFormat::Q4_K.row_vectors(in_dim);
-    unsafe {
+    
         matmul_q4k::launch(
             client,
             count,
@@ -2744,7 +2744,7 @@ fn launch_matmul_q4k(
             in_dim,
             m,
         );
-    }
+    
 }
 
 fn launch_matmul(
@@ -2765,7 +2765,7 @@ fn launch_matmul(
     let dim = CubeDim::new_1d(64 * ROWS_PER_GROUP as u32);
     let words = out_dim * fmt.row_words(in_dim);
     let vectors = out_dim * fmt.row_vectors(in_dim);
-    unsafe {
+    
         match fmt {
             QuantFormat::Q4_K => matmul_q4k::launch(
                 client,
@@ -2851,7 +2851,7 @@ fn launch_matmul(
                 panic!("batched matmul not implemented for this format");
             }
         };
-    }
+    
 }
 
 pub struct Ops;
@@ -2903,7 +2903,7 @@ impl Ops {
         } else {
             n_experts * in_dim
         };
-        unsafe {
+        
             matvec_iq_slots::launch(
                 client,
                 count,
@@ -2925,7 +2925,7 @@ impl Ops {
                 slot_bytes,
                 act_stride,
             );
-        }
+        
     }
 
     /// Batched quantized matmul (prefill GEMM shape): `out[t * out_dim + r] =
@@ -3017,7 +3017,7 @@ impl Ops {
     /// in i32 lanes) and `ys` (one f32 scale per 32-element block).
     pub fn quantize_q8(client: &Client, x: &Handle, y: &Handle, ys: &Handle, n: usize) {
         let (count, block) = grid(n / 32);
-        unsafe {
+        
             quantize_q8::launch(
                 client,
                 count,
@@ -3027,14 +3027,14 @@ impl Ops {
                 arg(ys, n / 32),
                 n,
             );
-        }
+        
     }
 
     /// Write the f32 values [`Self::quantize_q8`] rounded to. `n` is a multiple
     /// of 32, the same count that was quantized.
     pub fn dequant_q8(client: &Client, y: &Handle, ys: &Handle, out: &Handle, n: usize) {
         let (count, block) = grid(n);
-        unsafe {
+        
             dequant_q8::launch(
                 client,
                 count,
@@ -3044,7 +3044,7 @@ impl Ops {
                 arg(out, n),
                 n,
             );
-        }
+        
     }
 
     /// Q2_0 or PQ2_0 embedding row. `fmt` supplies the block geometry.
@@ -3063,7 +3063,7 @@ impl Ops {
         let groups = nslice.div_ceil(64).max(1);
         let gx = groups.min(65535);
         let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, 1);
-        unsafe {
+        
             embed_q2bits::launch(
                 client,
                 count,
@@ -3076,7 +3076,7 @@ impl Ops {
                 fmt.block_elems,
                 fmt.block_bytes,
             );
-        }
+        
     }
 
     pub fn embed_q6k(
@@ -3090,7 +3090,7 @@ impl Ops {
         dim: usize,
     ) {
         let (count, dim_block) = grid(dim / 8);
-        unsafe {
+        
             embed_q6k::launch(
                 client,
                 count,
@@ -3101,7 +3101,7 @@ impl Ops {
                 arg(out, dim),
                 dim,
             );
-        }
+        
     }
 
     pub fn rms_norm_heads(
@@ -3116,7 +3116,7 @@ impl Ops {
     ) {
         let count = CubeCount::Static(n_heads as u32, 1, 1);
         let block = CubeDim::new_1d(64);
-        unsafe {
+        
             rms_norm_heads::launch(
                 client,
                 count,
@@ -3129,7 +3129,7 @@ impl Ops {
                 in_stride,
                 eps,
             );
-        }
+        
     }
 
     pub fn l2norm_heads(
@@ -3143,7 +3143,7 @@ impl Ops {
     ) {
         let count = CubeCount::Static(n_heads as u32, 1, 1);
         let block = CubeDim::new_1d(64);
-        unsafe {
+        
             l2norm_heads::launch(
                 client,
                 count,
@@ -3155,7 +3155,7 @@ impl Ops {
                 eps,
                 scale,
             );
-        }
+        
     }
 
     pub fn hc_rms_norm(
@@ -3169,7 +3169,7 @@ impl Ops {
     ) {
         let count = CubeCount::Static(hc as u32, 1, 1);
         let block = CubeDim::new_1d(64);
-        unsafe {
+        
             hc_rms_norm::launch(
                 client,
                 count,
@@ -3181,7 +3181,7 @@ impl Ops {
                 ne,
                 eps,
             );
-        }
+        
     }
 
     pub fn hc_rms_norm_q8(
@@ -3197,7 +3197,7 @@ impl Ops {
     ) {
         let count = CubeCount::Static(hc as u32, 1, 1);
         let block = CubeDim::new_1d(64);
-        unsafe {
+        
             hc_rms_norm_q8::launch(
                 client,
                 count,
@@ -3211,14 +3211,14 @@ impl Ops {
                 ne,
                 eps,
             );
-        }
+        
     }
 
     pub fn hc_lo_act(client: &Client, buf: &Handle, scale: f32, n: usize) {
         let (count, block) = grid(n);
-        unsafe {
+        
             hc_lo_act::launch(client, count, block, arg(buf, n), scale, n);
-        }
+        
     }
 
     pub fn hc_gate_sum(
@@ -3231,7 +3231,7 @@ impl Ops {
         scale: f32,
     ) {
         let (count, block) = grid(ne);
-        unsafe {
+        
             hc_gate_sum::launch(
                 client,
                 count,
@@ -3243,7 +3243,7 @@ impl Ops {
                 ne,
                 scale,
             );
-        }
+        
     }
 
     pub fn hc_combine(
@@ -3256,7 +3256,7 @@ impl Ops {
         inv_hc: f32,
     ) {
         let (count, block) = grid(hc * ne);
-        unsafe {
+        
             hc_combine::launch(
                 client,
                 count,
@@ -3268,21 +3268,21 @@ impl Ops {
                 ne,
                 inv_hc,
             );
-        }
+        
     }
 
     pub fn add_inplace(client: &Client, buf: &Handle, delta: &Handle, n: usize) {
         let (count, block) = grid(n);
-        unsafe {
+        
             add_inplace::launch(client, count, block, arg(buf, n), arg(delta, n), n);
-        }
+        
     }
 
     pub fn axpy(client: &Client, acc: &Handle, src: &Handle, weight: f32, n: usize) {
         let (count, block) = grid(n);
-        unsafe {
+        
             axpy::launch(client, count, block, arg(acc, n), arg(src, n), weight, n);
-        }
+        
     }
 
     pub fn axpy_rows(
@@ -3294,7 +3294,7 @@ impl Ops {
         rows: usize,
     ) {
         let (count, block) = grid(rows);
-        unsafe {
+        
             axpy_rows::launch(
                 client,
                 count,
@@ -3305,12 +3305,12 @@ impl Ops {
                 n_exp,
                 rows,
             );
-        }
+        
     }
 
     pub fn gated_add(client: &Client, routed: &Handle, shared: &Handle, glyph: &Handle, n: usize) {
         let (count, block) = grid(n);
-        unsafe {
+        
             gated_add::launch(
                 client,
                 count,
@@ -3320,12 +3320,12 @@ impl Ops {
                 arg(glyph, 1),
                 n,
             );
-        }
+        
     }
 
     pub fn swiglu(client: &Client, gate: &Handle, up: &Handle, out: &Handle, n: usize) {
         let (count, block) = grid(n);
-        unsafe {
+        
             swiglu::launch(
                 client,
                 count,
@@ -3335,7 +3335,7 @@ impl Ops {
                 arg(out, n),
                 n,
             );
-        }
+        
     }
 
     pub fn routed_topk(
@@ -3347,7 +3347,7 @@ impl Ops {
         k: usize,
     ) {
         let (count, block) = grid(k.max(1));
-        unsafe {
+        
             routed_topk::launch(
                 client,
                 count,
@@ -3358,7 +3358,7 @@ impl Ops {
                 n,
                 k,
             );
-        }
+        
     }
 
     pub fn rope_apply(
@@ -3372,7 +3372,7 @@ impl Ops {
     ) {
         let total = n_heads * (rope_dim / 2);
         let (count, block) = grid(total);
-        unsafe {
+        
             rope_apply::launch(
                 client,
                 count,
@@ -3384,7 +3384,7 @@ impl Ops {
                 pos,
                 freq_base,
             );
-        }
+        
     }
 
     pub fn rope_tail_apply(
@@ -3398,7 +3398,7 @@ impl Ops {
     ) {
         let total = n_heads * (rope_dim / 2);
         let (count, block) = grid(total);
-        unsafe {
+        
             rope_tail_apply::launch(
                 client,
                 count,
@@ -3410,7 +3410,7 @@ impl Ops {
                 pos,
                 freq_base,
             );
-        }
+        
     }
 
     pub fn kv_store(
@@ -3426,7 +3426,7 @@ impl Ops {
     ) {
         let total = n_kv * head_dim;
         let (count, block) = grid(total);
-        unsafe {
+        
             kv_store::launch(
                 client,
                 count,
@@ -3439,7 +3439,7 @@ impl Ops {
                 n_kv,
                 head_dim,
             );
-        }
+        
     }
 
     pub fn attn_scores(
@@ -3457,7 +3457,7 @@ impl Ops {
     ) {
         let count = CubeCount::Static(seq_len as u32, n_heads as u32, 1);
         let block = CubeDim::new_1d(64);
-        unsafe {
+        
             attn_scores::launch(
                 client,
                 count,
@@ -3473,7 +3473,7 @@ impl Ops {
                 scale,
                 t0,
             );
-        }
+        
     }
 
     pub fn attn_softmax(
@@ -3485,7 +3485,7 @@ impl Ops {
         t0: usize,
     ) {
         let (count, block) = grid(n_heads);
-        unsafe {
+        
             attn_softmax::launch(
                 client,
                 count,
@@ -3496,7 +3496,7 @@ impl Ops {
                 ctx,
                 t0,
             );
-        }
+        
     }
 
     pub fn attn_output(
@@ -3513,7 +3513,7 @@ impl Ops {
     ) {
         let total = n_heads * head_dim;
         let (count, block) = grid(total);
-        unsafe {
+        
             attn_output::launch(
                 client,
                 count,
@@ -3528,7 +3528,7 @@ impl Ops {
                 ctx,
                 t0,
             );
-        }
+        
     }
 
     /// Paged attention scores: keys read through `table` (logical block ->
@@ -3550,7 +3550,7 @@ impl Ops {
     ) {
         let count = CubeCount::Static(seq_len as u32, n_heads as u32, 1);
         let block = CubeDim::new_1d(64);
-        unsafe {
+        
             attn_scores_paged::launch(
                 client,
                 count,
@@ -3568,7 +3568,7 @@ impl Ops {
                 t0,
                 block_tokens,
             );
-        }
+        
     }
 
     /// Paged attention output: `scores * vcache` through `table`.
@@ -3588,7 +3588,7 @@ impl Ops {
     ) {
         let total = n_heads * head_dim;
         let (count, block) = grid(total);
-        unsafe {
+        
             attn_output_paged::launch(
                 client,
                 count,
@@ -3605,7 +3605,7 @@ impl Ops {
                 t0,
                 block_tokens,
             );
-        }
+        
     }
 
     /// Gated short convolution for one token. See [`crate::lfm3`].
@@ -3788,7 +3788,7 @@ impl Ops {
     ) {
         let total = n_heads * head_dim;
         let (count, block) = grid(total);
-        unsafe {
+        
             attn_gate::launch(
                 client,
                 count,
@@ -3799,7 +3799,7 @@ impl Ops {
                 n_heads,
                 head_dim,
             );
-        }
+        
     }
 
     pub fn conv1d_silu(
@@ -3815,7 +3815,7 @@ impl Ops {
         key_dim: usize,
     ) {
         let (count, block) = grid(channels);
-        unsafe {
+        
             conv1d_silu::launch(
                 client,
                 count,
@@ -3830,7 +3830,7 @@ impl Ops {
                 channels,
                 key_dim,
             );
-        }
+        
     }
 
     pub fn gdn_gates(
@@ -3844,7 +3844,7 @@ impl Ops {
         n_heads: usize,
     ) {
         let (count, block) = grid(n_heads);
-        unsafe {
+        
             gdn_gates::launch(
                 client,
                 count,
@@ -3857,7 +3857,7 @@ impl Ops {
                 arg(beta, n_heads),
                 n_heads,
             );
-        }
+        
     }
 
     pub fn gdn_step(
@@ -3875,7 +3875,7 @@ impl Ops {
     ) {
         let total = n_v_heads * head_dim;
         let (count, block) = grid(total);
-        unsafe {
+        
             gdn_step::launch(
                 client,
                 count,
@@ -3891,7 +3891,7 @@ impl Ops {
                 n_k_heads,
                 head_dim,
             );
-        }
+        
     }
 
     pub fn gdn_norm(
@@ -3908,7 +3908,7 @@ impl Ops {
     ) {
         let count = CubeCount::Static(n_heads as u32, 1, 1);
         let block = CubeDim::new_1d(64);
-        unsafe {
+        
             gdn_norm_fused::launch(
                 client,
                 count,
@@ -3922,7 +3922,7 @@ impl Ops {
                 eps,
                 gate_sigmoid,
             );
-        }
+        
     }
 
     /// Whole-chunk Gated DeltaNet. The conv is still per token; the state
@@ -4036,7 +4036,7 @@ impl Ops {
         n_vocab: usize,
     ) {
         let (count, block) = grid(n_vocab);
-        unsafe {
+        
             head_gather_scale::launch(
                 client,
                 count,
@@ -4049,7 +4049,7 @@ impl Ops {
                 lo_rows,
                 n_vocab,
             );
-        }
+        
     }
 
     pub fn argmax(
@@ -4062,7 +4062,7 @@ impl Ops {
         chunks: usize,
     ) {
         let (count, block) = grid(chunks);
-        unsafe {
+        
             argmax1::launch(
                 client,
                 count,
@@ -4073,8 +4073,8 @@ impl Ops {
                 n,
                 chunks,
             );
-        }
-        unsafe {
+        
+        
             argmax2::launch(
                 client,
                 CubeCount::Static(1, 1, 1),
@@ -4084,11 +4084,11 @@ impl Ops {
                 arg(tok_out, 1),
                 chunks,
             );
-        }
+        
     }
 
     pub fn set_id(client: &Client, ids: &Handle, ids_len: usize, pos: usize, val: u32) {
-        unsafe {
+        
             set_id::launch(
                 client,
                 CubeCount::Static(1, 1, 1),
@@ -4097,7 +4097,7 @@ impl Ops {
                 pos,
                 val,
             );
-        }
+        
     }
 
     /// In-place block Hadamard. See [`crate::hadamard`].
@@ -4136,7 +4136,7 @@ impl Ops {
         n: usize,
     ) {
         let (count, block) = grid(n);
-        unsafe {
+        
             copy_f32::launch(
                 client,
                 count,
@@ -4147,13 +4147,13 @@ impl Ops {
                 dst_off,
                 n,
             );
-        }
+        
     }
 
     pub fn zero(client: &Client, buf: &Handle, n: usize) {
         let (count, block) = grid(n);
-        unsafe {
+        
             zero_fill::launch(client, count, block, arg(buf, n), n);
-        }
+        
     }
 }

@@ -426,7 +426,7 @@ pub fn route(logits: &[f32], n_used: usize) -> Result<Route, String> {
         .map(|e| (e, (logits[e] - top).exp()))
         .collect();
     let sum: f32 = words.iter().map(|(_, w)| *w).sum();
-    if !(sum > 0.0) {
+    if sum <= 0.0 {
         return Err(format!("router weights sum to {sum}"));
     }
     for (_, w) in words.iter_mut() {

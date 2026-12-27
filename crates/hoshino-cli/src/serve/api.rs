@@ -806,8 +806,8 @@ fn suffix_prefix(text: &str, needles: &[impl AsRef<str>]) -> usize {
 }
 
 fn suffix_delta(prev: &str, next: &str) -> String {
-    if next.starts_with(prev) {
-        next[prev.len()..].to_string()
+    if let Some(stripped) = next.strip_prefix(prev) {
+        stripped.to_string()
     } else {
         String::new()
     }
@@ -834,9 +834,7 @@ fn native_stream(
                 return None;
             }
             let ev = loop {
-                let Some(ev) = rx.recv().await else {
-                    return None;
-                };
+                let ev = rx.recv().await?;
                 if matches!(ev, TokenEvent::Token(_)) && closed {
                     continue;
                 }
@@ -950,7 +948,6 @@ fn chat_stream(
                     return None;
                 }
                 if finished {
-                    sentinel = true;
                     return Some((
                         Ok(Event::default().data("[DONE]")),
                         (
@@ -969,9 +966,7 @@ fn chat_stream(
                         ),
                     ));
                 }
-                let Some(ev) = rx.recv().await else {
-                    return None;
-                };
+                let ev = rx.recv().await?;
                 match ev {
                     TokenEvent::Token(t) if closed => {
                         let _ = t;
@@ -1013,7 +1008,6 @@ fn chat_stream(
                         finished = true;
                     }
                     TokenEvent::Failed(e) => {
-                        sentinel = true;
                         return Some((
                             Ok(Event::default().data(json!({"error": {"message": e}}).to_string())),
                             (

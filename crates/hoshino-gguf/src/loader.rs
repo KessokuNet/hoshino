@@ -52,7 +52,7 @@ pub fn open_gguf(path: &Path) -> Result<GgufFile, String> {
         .unwrap_or(1)
         .max(1);
     let number = metadata_u64(&first.metadata, "split.no").unwrap_or(0);
-    if count > 1 && first.metadata.get("split.no").is_none() {
+    if count > 1 && !first.metadata.contains_key("split.no") {
         return Err(format!(
             "{} declares split.count {count} but not split.no",
             path.display()
