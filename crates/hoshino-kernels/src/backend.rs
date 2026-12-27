@@ -1806,10 +1806,10 @@ pub fn view_words_at(arena: &Tensor<1>, word_offset: usize, words: usize) -> Ten
 }
 
 pub fn read_f32(buf: &Tensor<1>, n: usize) -> Result<Vec<f32>, String> {
-    let all = buf
-        .clone()
-        .into_data()
-        .try_to_vec::<f32>()
+    let data = tracing::debug_span!("read_f32.into_data")
+        .in_scope(|| buf.clone().into_data());
+    let all = tracing::debug_span!("read_f32.as_slice")
+        .in_scope(|| data.as_slice::<f32>().map(|s| s.to_vec()))
         .map_err(|e| e.to_string())?;
     if all.len() < n {
         return Err(format!(

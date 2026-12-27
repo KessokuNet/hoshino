@@ -604,10 +604,11 @@ impl Trunk {
         state: &mut TrunkState,
     ) -> Result<Vec<f32>, String> {
         let mixed = self.forward_trunk(token, pos, state)?;
-        let _head = tracing::info_span!("head").entered();
-        let mixed = backend::read_f32(&mixed, self.hp.n_embd)?;
-        let logits = self.head.logits_device(&mixed, &self.head_dev)?;
-        Ok(logits)
+        tracing::info_span!("head").in_scope(|| {
+            let mixed = backend::read_f32(&mixed, self.hp.n_embd)?;
+            let logits = self.head.logits_device(&mixed, &self.head_dev)?;
+            Ok(logits)
+        })
     }
 
     /// Greedy next token with the head gather and argmax on the device: only
@@ -620,8 +621,7 @@ impl Trunk {
         state: &mut TrunkState,
     ) -> Result<u32, String> {
         let mixed = self.forward_trunk(token, pos, state)?;
-        let _head = tracing::info_span!("head").entered();
-        self.head.greedy_device(&mixed, &self.head_dev)
+        tracing::info_span!("head").in_scope(|| self.head.greedy_device(&mixed, &self.head_dev))
     }
 
     /// The greedy token: the vocabulary entry with the largest logit.
@@ -647,12 +647,13 @@ impl Trunk {
     ) -> Result<backend::Tensor<1>, String> {
         let device = backend::vulkan_device();
         if let Some(ple) = &self.ple[layer] {
-            let _pl = tracing::debug_span!("ple").entered();
             // The n-gram embedding gathers rows on the host, so this one layer
             // crosses back for its block and returns to the device after.
-            let mut res = backend::read_f32(&res_t, self.hp.hc_width())?;
-            ple.apply(&mut res, token, prev, &mut state.ple[layer])?;
-            res_t = backend::upload_f32(&device, &res);
+            res_t = tracing::debug_span!("ple").in_scope(|| -> Result<_, String> {
+                let mut res = backend::read_f32(&res_t, self.hp.hc_width())?;
+                ple.apply(&mut res, token, prev, &mut state.ple[layer])?;
+                Ok(backend::upload_f32(&device, &res))
+            })?;
         }
         let (attn_dst, attn_inject) = mix_tensor(&res_t, &self.hc_attn[layer], &mut self.dense)?;
         let attn_inject = attn_inject.expect("a block mixer has inject rows");
@@ -669,18 +670,19 @@ impl Trunk {
                 .as_ref()
                 .expect("an attention layer has its weights");
             let keep = match &self.indexer[layer] {
-                Some(ix) => {
-                    let _ix = tracing::debug_span!("indexer").entered();
-                    Some(ix.select_tensor(
-                        &attn_dst,
-                        &mut state.idx_k[layer],
-                        &mut state.idx_k_dev[layer],
-                        &mut state.idx_pos[layer],
-                        pos,
-                        &self.hp,
-                        &mut self.dense,
-                    )?)
-                }
+                Some(ix) => Some(
+                    tracing::debug_span!("indexer").in_scope(|| {
+                        ix.select_tensor(
+                            &attn_dst,
+                            &mut state.idx_k[layer],
+                            &mut state.idx_k_dev[layer],
+                            &mut state.idx_pos[layer],
+                            pos,
+                            &self.hp,
+                            &mut self.dense,
+                        )
+                    })?,
+                ),
                 None => None,
             };
             attention_tensor(
@@ -693,10 +695,9 @@ impl Trunk {
                 &mut self.dense,
             )?
         };
-        res_t = {
-            let _c = tracing::debug_span!("combine").entered();
+        res_t = tracing::debug_span!("combine").in_scope(|| {
             combine_tensor(res_t, &sub, &attn_inject, self.hp.hc, self.hp.n_embd)
-        };
+        });
 
         let (ffn_dst, ffn_inject) = mix_tensor(&res_t, &self.hc_ffn[layer], &mut self.dense)?;
         let ffn_inject = ffn_inject.expect("a block mixer has inject rows");
@@ -718,10 +719,9 @@ impl Trunk {
                 &mut self.dense,
             )?
         };
-        let res_t = {
-            let _c = tracing::debug_span!("combine").entered();
+        let res_t = tracing::debug_span!("combine").in_scope(|| {
             combine_tensor(res_t, &sub, &ffn_inject, self.hp.hc, self.hp.n_embd)
-        };
+        });
         Ok(res_t)
     }
 }

@@ -669,9 +669,9 @@ pub fn moe_ffn_device(
     let q8x = (qx.clone(), qs.clone());
     // Skip the on-device top-k kernel: read the router logits back (one sync)
     // and select on the host. Cheaper than routed_topk + sync on this driver.
-    let _rt = tracing::debug_span!("moe_router_t").entered();
-    let router_t = f32_matvec_q(&device, dense, &ys, &w.router, x_t, Some(&q8x), w.n_expert, w.n_embd);
-    drop(_rt);
+    let router_t = tracing::debug_span!("moe_router_t").in_scope(|| {
+        f32_matvec_q(&device, dense, &ys, &w.router, x_t, Some(&q8x), w.n_expert, w.n_embd)
+    });
     // On-device top-k: the sort runs on the GPU and only the k selected ids
     // and renormalized weights come back (2k numbers, not n_expert logits).
     // Falls back to the host route() on any device-side irregularity (non-finite
@@ -679,15 +679,12 @@ pub fn moe_ffn_device(
     // One buffer, one sync: ids in [0..k), weights in [k..2k). Split after
     // the readback instead of syncing twice (GGML's argmax reads one tensor
     // back, not two).
-    let router_logits = {
-        let _s = tracing::debug_span!("moe_route_sync").entered();
-        backend::read_f32(&router_t, w.n_expert)?
-    };
+    let router_logits = tracing::debug_span!("moe_route_sync")
+        .in_scope(|| backend::read_f32(&router_t, w.n_expert))?;
     let r = route(&router_logits, n_used)?;
-    let (shared, glyph) = {
-        let _s = tracing::debug_span!("moe_shared").entered();
+    let (shared, glyph) = tracing::debug_span!("moe_shared").in_scope(|| {
         shared_expert_launch(&device, dense, &ys, x_t, w, Some(&q8x))
-    };
+    });
     // Resolve every expert weight (and thus every arena upload) before any
     // matvec is launched, so the uploads drain in one batch instead of
     // stalling the queue between kernels.
@@ -706,7 +703,6 @@ pub fn moe_ffn_device(
         down_cols: usize,
         weight: f32,
     }
-    let mut resolved: Vec<Resolved> = Vec::with_capacity(r.experts.len());
     // Only slices that will actually be fetched pay the readahead/mlock: the
     // arena holds ~86% of the route, and advising/mlocking those pages is a
     // syscall spent on data nobody will read from the map.
@@ -725,12 +721,11 @@ pub fn moe_ffn_device(
     // above (the dwell after `route()`), instead of stalling before them.
     // Magnitude orders it the same way: issue the transfer hint, then queue
     // independent compute while pages land.
-    let _pf = tracing::debug_span!("moe_prefetch").entered();
-    banks.prefetch(&missing)?;
-    drop(_pf);
-    let _rs = tracing::debug_span!("moe_resolve").entered();
-    let mut pending: Vec<(usize, &[u8])> = Vec::new();
-    for (&expert, &weight) in r.experts.iter().zip(r.weights.iter()) {
+    tracing::debug_span!("moe_prefetch").in_scope(|| banks.prefetch(&missing))?;
+    let (pending, resolved) = tracing::debug_span!("moe_resolve").in_scope(|| -> Result<_, String> {
+        let mut pending: Vec<(usize, &[u8])> = Vec::new();
+        let mut resolved: Vec<Resolved> = Vec::with_capacity(r.experts.len());
+        for (&expert, &weight) in r.experts.iter().zip(r.weights.iter()) {
         let (gate_group, gate_slice) = banks.gate.locate(expert)?;
         let (gate_kind, gate_slot, gate_bytes) =
             cached_weight_pending(arena, (layer, 0, expert), gate_group, expert)?;
@@ -764,14 +759,13 @@ pub fn moe_ffn_device(
             down_cols: down_slice.cols,
             weight,
         });
-    }
-    drop(_rs);
+        }
+        Ok((pending, resolved))
+    })?;
     let arena_cubes = arena.arena_cubes();
     let mut routed = backend::zero(backend::alloc_f32(&device, w.n_embd), w.n_embd);
     let _ls = tracing::debug_span!("moe_launch").entered();
-    let _flush = tracing::debug_span!("moe_flush").entered();
-    arena.flush_pending(&pending);
-    drop(_flush);
+    tracing::debug_span!("moe_flush").in_scope(|| arena.flush_pending(&pending));
     let n_exp = resolved.len();
     let iq_kind = |k: u32| matches!(k, 16 | 17 | 18 | 19 | 21 | 22 | 23);
     let batched = n_exp > 0
@@ -1021,8 +1015,7 @@ pub(crate) fn cached_weight(
     let bytes = group
         .bytes(expert)
         .ok_or_else(|| format!("expert {expert} is not in this group"))?;
-    let _s = tracing::debug_span!("cw_arena").entered();
-    arena.get(key, slice.kind, bytes)
+    tracing::debug_span!("cw_arena").in_scope(|| arena.get(key, slice.kind, bytes))
 }
 
 #[tracing::instrument(skip_all, level = "debug", fields(kind, rows, cols))]

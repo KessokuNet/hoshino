@@ -164,22 +164,19 @@ pub fn mix_tensor(
     let xn = backend::alloc_f32(&device, hcw);
     let qy = backend::alloc_f32(&device, hcw);
     let qys = backend::alloc_f32(&device, hcw / 32);
-    let (xn, qy, qys) = {
-        let _s = tracing::debug_span!("mix_norm").entered();
+    let (xn, qy, qys) = tracing::debug_span!("mix_norm").in_scope(|| {
         backend::hc_rms_norm_q8(res.clone(), norm, xn, qy, qys, w.hc, w.ne, w.eps)
-    };
+    });
     let scale = 1.0 / w.hc as f32;
     // `lo` and `inject` read the same normalized residual: one Q8 quantize.
     let q8x = (qy, qys);
-    let lo = {
-        let _s = tracing::debug_span!("mix_lo").entered();
+    let lo = tracing::debug_span!("mix_lo").in_scope(|| {
         dense.matvec_q(&device, &w.lo, &xn, Some(&q8x), &ys, w.low_rank, hcw)
-    };
+    });
     let lo = backend::hc_lo_act(lo, scale, w.low_rank);
-    let gate = {
-        let _s = tracing::debug_span!("mix_up").entered();
+    let gate = tracing::debug_span!("mix_up").in_scope(|| {
         dense.matvec(&device, &w.up, &lo, &ys, hcw, w.low_rank)
-    };
+    });
     let dst = backend::alloc_f32(&device, w.ne);
     let dst = backend::hc_gate_sum(xn.clone(), gate, dst, w.hc, w.ne, scale);
     let inject = w

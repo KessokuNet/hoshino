@@ -86,12 +86,32 @@ knows what a tensor is.
 - Time work with tracing spans, never hand-rolled `Instant` accumulators or
   profile structs threaded through the model. Put `#[tracing::instrument]` on
   the functions that do the work (step, block, MoE FFN, head); for a section
-  that is not a function, hold a `tracing::info_span!("name").entered()` guard.
+  that is not a function, run it inside `tracing::info_span!("name").in_scope(|| { ... })`
+  instead of holding an `.entered()` guard and dropping it by hand. `in_scope`
+  keeps the span's lifetime tied to the closure and avoids the enter/drop
+  dance.
 - Reports and benches read span aggregates from the tracing subscriber (the
   CLI's `SpanTimeLayer`) instead of adding timing fields to `GenReport` or
   other shared types. The same spans are then what the logs and Tracy show.
 - Scope a measurement to the phase under study with a parent span (e.g.
   `decode`), so prefill and warmup spans are excluded without ad-hoc counters.
+
+  Example:
+
+  ```rust
+  #[tracing::instrument(skip_all, fields(pos))]
+  pub fn step(&mut self, token: u32, pos: usize, state: &mut TrunkState) -> Result<u32, String> {
+      let mixed = self.forward_trunk(token, pos, state)?;
+      let tok = tracing::debug_span!("head").in_scope(|| self.head.greedy_device(&mixed, &self.head_dev))?;
+      Ok(tok)
+  }
+  ```
+
+  For a block of work that is not its own function:
+
+  ```rust
+  let out = tracing::info_span!("moe_route_sync").in_scope(|| backend::read_f32(&router_t, n))?;
+  ```
 
 ## Repository hygiene
 
