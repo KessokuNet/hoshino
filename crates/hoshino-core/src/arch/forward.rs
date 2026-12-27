@@ -241,6 +241,9 @@ pub struct TrunkState {
     /// Pooling, the norm and RoPE happen when the pool is scored, so the
     /// stored key has none of them. Empty where the layer does not pool.
     idx_k: Vec<Vec<f32>>,
+    /// Raw indexer keys kept on the device while every token is attended (no
+    /// per-layer readback); materialized into `idx_k` once scoring starts.
+    idx_k_dev: Vec<Option<backend::Tensor<1>>>,
     /// Position each raw indexer key was written at. A pool rotates at its
     /// first member's position.
     idx_pos: Vec<Vec<usize>>,
@@ -261,6 +264,7 @@ impl TrunkState {
                 .collect(),
             tokens: Vec::new(),
             idx_k: vec![Vec::new(); model.hp.trunk_layers()],
+            idx_k_dev: (0..model.hp.trunk_layers()).map(|_| None).collect(),
             idx_pos: vec![Vec::new(); model.hp.trunk_layers()],
             ple: model
                 .ple
@@ -283,6 +287,9 @@ impl TrunkState {
         }
         for cache in &mut self.idx_k {
             cache.clear();
+        }
+        for dev in &mut self.idx_k_dev {
+            *dev = None;
         }
         for pos in &mut self.idx_pos {
             pos.clear();
@@ -667,6 +674,7 @@ impl Trunk {
                     Some(ix.select_tensor(
                         &attn_dst,
                         &mut state.idx_k[layer],
+                        &mut state.idx_k_dev[layer],
                         &mut state.idx_pos[layer],
                         pos,
                         &self.hp,
@@ -809,6 +817,7 @@ impl IndexerWeights {
         &self,
         x_t: &backend::Tensor<1>,
         raw: &mut Vec<f32>,
+        raw_dev: &mut Option<backend::Tensor<1>>,
         positions: &mut Vec<usize>,
         pos: usize,
         hp: &Hparams,
@@ -819,14 +828,30 @@ impl IndexerWeights {
         let device = backend::vulkan_device();
         let ys = backend::upload_f32(&device, &[0.0]);
         let k_t = f32_matvec(&device, dense, &ys, &self.k, x_t, dim, hp.n_embd);
-        let k = backend::read_f32(&k_t, dim)?;
-        if self.keeps_every_token(positions.len() + 1, hp) {
-            // Every token is attended anyway: record the raw key for later
-            // tokens and skip the query projection and pool scoring.
-            raw.extend_from_slice(&k);
+        if self.keeps_every_token(positions.len() + 1, hp) && raw.is_empty() {
+            // Every token is attended anyway: keep the raw key on the device
+            // and skip the query projection, pool scoring and the readback.
+            let cap = (hp.indexer_top_k / self.kpool + 1) * self.kpool * dim;
+            let buf = match raw_dev {
+                Some(b) if b.dims()[0] >= cap => b.clone(),
+                _ => {
+                    let b = backend::alloc_f32(&device, cap);
+                    *raw_dev = Some(b.clone());
+                    b
+                }
+            };
+            let _ = backend::copy_f32(k_t, 0, buf, pos * dim, dim);
             positions.push(pos);
             return Ok((0..positions.len()).collect());
         }
+        if let Some(buf) = raw_dev.take() {
+            let n = positions.len();
+            if n > 0 {
+                let vals = backend::read_f32(&buf, n * dim)?;
+                raw.extend_from_slice(&vals);
+            }
+        }
+        let k = backend::read_f32(&k_t, dim)?;
         let q_t = f32_matvec(&device, dense, &ys, &self.q, x_t, heads * dim, hp.n_embd);
         let q = backend::read_f32(&q_t, heads * dim)?;
         let qn = backend::rms_norm_heads(
@@ -848,6 +873,7 @@ impl IndexerWeights {
         &self,
         x: &[f32],
         raw: &mut Vec<f32>,
+        raw_dev: &mut Option<backend::Tensor<1>>,
         positions: &mut Vec<usize>,
         pos: usize,
         hp: &Hparams,
@@ -855,7 +881,7 @@ impl IndexerWeights {
     ) -> Result<Vec<usize>, String> {
         let device = backend::vulkan_device();
         let x_t = backend::upload_f32(&device, x);
-        self.select_tensor(&x_t, raw, positions, pos, hp, dense)
+        self.select_tensor(&x_t, raw, raw_dev, positions, pos, hp, dense)
     }
 
     fn score(
@@ -1712,7 +1738,7 @@ fn store_boundary(arch: &mut Qwen4expArch, state: &TrunkState, ids: &[u32], n: u
         return;
     };
     let trunk = arch.trunk.as_ref().expect("arch not set up");
-    let capture = match capture_prefix(state, &trunk.gdn, n, token) {
+    let capture = match capture_prefix(state, &trunk.gdn, &trunk.hp, n, token) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(error = %e, "prefix capture failed");
@@ -1725,6 +1751,7 @@ fn store_boundary(arch: &mut Qwen4expArch, state: &TrunkState, ids: &[u32], n: u
 fn capture_prefix(
     state: &TrunkState,
     gdn_w: &[Option<GdnWeights>],
+    hp: &Hparams,
     n_tokens: usize,
     token: u32,
 ) -> Result<crate::prefix::Capture, String> {
@@ -1763,7 +1790,18 @@ fn capture_prefix(
                 u32::try_from(p).map_err(|_| format!("indexer position {p} does not fit u32"))?,
             );
         }
-        idx_k.push((layer, k.clone()));
+        let keys = if k.is_empty() {
+            match &state.idx_k_dev[layer] {
+                Some(buf) => {
+                    let n = state.idx_pos[layer].len();
+                    backend::read_f32(buf, n * hp.indexer_dim)?
+                }
+                None => Vec::new(),
+            }
+        } else {
+            k.clone()
+        };
+        idx_k.push((layer, keys));
         idx_pos.push((layer, pos));
     }
     let mut ple = Vec::new();
@@ -1828,6 +1866,7 @@ fn write_prefix(
                 return Err(format!("indexer layer {layer} length"));
             }
             state.idx_k[layer] = k;
+            state.idx_k_dev[layer] = None;
             state.idx_pos[layer] = pos.into_iter().map(|p| p as usize).collect();
         }
         if !state.ple[layer].is_empty() {
@@ -1893,9 +1932,10 @@ mod tests {
             tokens: vec![9, 10],
             ple: vec![vec![0.2, 0.3]],
             idx_k: vec![vec![0.5; 8]],
+            idx_k_dev: vec![None],
             idx_pos: vec![vec![0, 1]],
         };
-        let cap = capture_prefix(&state, &[], 2, 11).unwrap();
+        let cap = capture_prefix(&state, &[], &hp, 2, 11).unwrap();
         let snap = cap.snapshot(crate::prefix::KvDtype::F32).unwrap();
         let back = crate::prefix::decode(&crate::prefix::encode(&snap)).unwrap();
         let mut fresh = TrunkState {
@@ -1904,6 +1944,7 @@ mod tests {
             tokens: Vec::new(),
             ple: vec![vec![0.0; 2]],
             idx_k: vec![Vec::new()],
+            idx_k_dev: vec![None],
             idx_pos: vec![Vec::new()],
         };
         write_prefix(&mut fresh, &hp, &[], &back, &[9, 10]).unwrap();
@@ -2010,6 +2051,7 @@ mod tests {
         let mut host_raw = Vec::new();
         let mut host_pos = Vec::new();
         let mut dev_raw = Vec::new();
+        let mut dev_raw_dev = None;
         let mut dev_pos = Vec::new();
         let mut dense = DenseCache::new();
         for pos in 0..4 {
@@ -2017,7 +2059,15 @@ mod tests {
                 .select(&x, &mut host_raw, &mut host_pos, pos, &hp)
                 .unwrap();
             let d = ix
-                .select_device(&x, &mut dev_raw, &mut dev_pos, pos, &hp, &mut dense)
+                .select_device(
+                    &x,
+                    &mut dev_raw,
+                    &mut dev_raw_dev,
+                    &mut dev_pos,
+                    pos,
+                    &hp,
+                    &mut dense,
+                )
                 .unwrap();
             assert_eq!(h, d, "pos {pos}");
         }
