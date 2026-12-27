@@ -211,8 +211,9 @@ pub fn gdn_block(
 /// The convolution kernel is four taps, which is this file's kernel; a
 /// different width is refused rather than run on the host.
 ///
-/// Query and key are padded out to the value width because the step kernel
-/// declares both buffers that long. The lanes past the key heads are never read.
+/// Query and key stay key-width: the step kernel pairs value head `hv`
+/// with key head `hv % n_k_heads`, so it only reads the first `key_dim`
+/// elements of each.
 #[tracing::instrument(skip_all, fields(pos))]
 pub fn gdn_block_tensor(
     x_t: &backend::Tensor<1>,
@@ -286,9 +287,6 @@ pub fn gdn_block_tensor(
         w.eps,
         1.0,
     );
-    let q_pad = pad_key(&device, &qn, key_dim, value_dim)?;
-    let k_pad = pad_key(&device, &kn, key_dim, value_dim)?;
-
     let (decay, beta) = backend::gdn_gates(
         beta_in,
         alpha_in,
@@ -299,8 +297,8 @@ pub fn gdn_block_tensor(
         w.n_v_heads,
     );
     let (state, y) = backend::gdn_step(
-        q_pad,
-        k_pad,
+        qn,
+        kn,
         v,
         st.s.clone(),
         backend::alloc_f32(&device, value_dim),
@@ -403,19 +401,6 @@ fn f32_matvec(
     in_dim: usize,
 ) -> backend::Tensor<1> {
     dense.matvec(device, w, x, ys, out_dim, in_dim)
-}
-
-/// Copy a key-width vector into a value-width buffer. The step kernel's
-/// launch length is the value width.
-fn pad_key(
-    device: &burn::tensor::Device,
-    src: &backend::Tensor<1>,
-    key_dim: usize,
-    value_dim: usize,
-) -> Result<backend::Tensor<1>, String> {
-    let mut padded = vec![0.0f32; value_dim];
-    padded[..key_dim].copy_from_slice(&backend::read_f32(src, key_dim)?);
-    Ok(backend::upload_f32(device, &padded))
 }
 
 /// Four-tap causal depthwise convolution followed by SiLU, split into q, k and
@@ -904,9 +889,10 @@ mod tests {
         }
     }
 
-    /// Four key heads, not sixteen: a kernel that pairs with `hv % 16` reads
-    /// the padding and disagrees with [`delta_step`]. Both output gates are
-    /// checked, because a SiLU is not a sigmoid.
+    /// Four key heads, not sixteen: the step kernel pairs value head `hv`
+    /// with key head `hv % n_k_heads`, so the q/k padding is never read and
+    /// the device matches [`delta_step`]. Both output gates are checked,
+    /// because a SiLU is not a sigmoid.
     #[test]
     #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
     fn device_delta_step_matches_the_host_for_both_gates() {
