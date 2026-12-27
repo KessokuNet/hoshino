@@ -315,6 +315,13 @@ fn cpu_expert_layers() -> usize {
         .unwrap_or(DEFAULT_CPU_EXPERT_LAYERS)
 }
 
+fn arena_budget_bytes() -> usize {
+    std::env::var("HOSHINO_ARENA_BYTES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1 << 30)
+}
+
 impl Trunk {
     /// Load the trunk.
     pub fn load(file: &GgufFile) -> Result<Self, String> {
@@ -406,7 +413,7 @@ impl Trunk {
         // instead of one.
         // The arena is capped in bytes: a codec whose slice is 450 KB would
         // otherwise ask for 2.16 GB in one buffer and fail.
-        const ARENA_BUDGET_BYTES: usize = 1 << 30;
+        let arena_budget_bytes = arena_budget_bytes();
         let expert_byte_slots = hp.n_expert_used * 3 * layers * 32;
         let slot_bytes = banks
             .iter()
@@ -419,7 +426,7 @@ impl Trunk {
             })
             .max()
             .unwrap_or(4);
-        let expert_slots = (ARENA_BUDGET_BYTES / slot_bytes.max(4))
+        let expert_slots = (arena_budget_bytes / slot_bytes.max(4))
             .max(1)
             .min(hp.n_expert_used * 3 * layers * 5);
         let head = Head::load(file, hp.n_embd)?;
@@ -437,7 +444,7 @@ impl Trunk {
             })
             .sum::<usize>()
             * hp.n_expert;
-        if gpu_expert_bytes > 0 && gpu_expert_bytes <= ARENA_BUDGET_BYTES {
+        if gpu_expert_bytes > 0 && gpu_expert_bytes <= arena_budget_bytes {
             for layer in cpu_expert_layers..layers {
                 for expert in 0..hp.n_expert {
                     let (gg, _) = banks[layer].gate.locate(expert).unwrap();
