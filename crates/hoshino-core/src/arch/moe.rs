@@ -12,7 +12,6 @@
 //! against, and it is where the expert hit rate is measured.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
 
 use crate::arch::dense::{Dense, DenseCache};
 use crate::experts::ExpertBank;
@@ -274,7 +273,7 @@ impl ExpertArena {
     /// happens here where the Vec is already owned, so the queue write takes
     /// the allocation instead of copying it a second time. Writes are grouped
     /// per chunk so each chunk keeps one primitive for the whole batch.
-    fn flush_pending(&self, pending: &[(usize, Arc<Vec<u8>>)]) {
+    fn flush_pending(&self, pending: &[(usize, &[u8])]) {
         if pending.is_empty() {
             return;
         }
@@ -653,7 +652,6 @@ pub fn moe_ffn_device(
     n_used: usize,
     layer: usize,
     arena: &mut ExpertArena,
-    bytes_cache: &mut KeyCache<Arc<Vec<u8>>>,
     dense: &mut DenseCache,
 ) -> Result<backend::Tensor<1>, String> {
     if x_t.dims()[0] != w.n_embd {
@@ -744,25 +742,25 @@ pub fn moe_ffn_device(
     banks.prefetch(&missing)?;
     drop(_pf);
     let _rs = tracing::debug_span!("moe_resolve").entered();
-    let mut pending: Vec<(usize, Arc<Vec<u8>>)> = Vec::new();
+    let mut pending: Vec<(usize, &[u8])> = Vec::new();
     for (&expert, &weight) in r.experts.iter().zip(r.weights.iter()) {
         let (gate_group, gate_slice) = banks.gate.locate(expert)?;
         let (gate_kind, gate_slot, gate_bytes) =
-            cached_weight_pending(arena, bytes_cache, layer, 0, expert, gate_group)?;
+            cached_weight_pending(arena, (layer, 0, expert), gate_group, expert)?;
         let (up_group, up_slice) = banks.up.locate(expert)?;
         let (up_kind, up_slot, up_bytes) =
-            cached_weight_pending(arena, bytes_cache, layer, 1, expert, up_group)?;
+            cached_weight_pending(arena, (layer, 1, expert), up_group, expert)?;
         let (down_group, down_slice) = banks.down.locate(expert)?;
         let (down_kind, down_slot, down_bytes) =
-            cached_weight_pending(arena, bytes_cache, layer, 2, expert, down_group)?;
-        if !gate_bytes.is_empty() {
-            pending.push((gate_slot, gate_bytes));
+            cached_weight_pending(arena, (layer, 2, expert), down_group, expert)?;
+        if let Some(bytes) = gate_bytes {
+            pending.push((gate_slot, bytes));
         }
-        if !up_bytes.is_empty() {
-            pending.push((up_slot, up_bytes));
+        if let Some(bytes) = up_bytes {
+            pending.push((up_slot, bytes));
         }
-        if !down_bytes.is_empty() {
-            pending.push((down_slot, down_bytes));
+        if let Some(bytes) = down_bytes {
+            pending.push((down_slot, bytes));
         }
         resolved.push(Resolved {
             gate_kind,
@@ -997,36 +995,25 @@ fn is_trellis(kind: u32) -> bool {
 }
 
 /// Like [`cached_weight`] but without writing: returns the assigned slot and
-/// the bytes the caller must queue (empty on a hit) in the layer's batch.
-pub(crate) fn cached_weight_pending(
+/// the mmap slice the caller must queue in the layer's batch (`None` on a hit).
+/// The mapped file's page cache is the host-side cache: no heap copy is kept.
+pub(crate) fn cached_weight_pending<'a>(
     arena: &mut ExpertArena,
-    bytes_cache: &mut KeyCache<Arc<Vec<u8>>>,
-    layer: usize,
-    proj: usize,
+    key: (usize, usize, usize),
+    group: &'a crate::experts::ExpertGroup,
     expert: usize,
-    group: &crate::experts::ExpertGroup,
-) -> Result<(u32, usize, std::sync::Arc<Vec<u8>>), String> {
-    let key = (layer, proj, expert);
+) -> Result<(u32, usize, Option<&'a [u8]>), String> {
     let slice = group
         .slice(expert)
         .ok_or_else(|| format!("expert {expert} is not in this group"))?;
     if let Some(slot) = arena.peek_slot(key) {
-        return Ok((slice.kind, slot, Arc::new(Vec::new())));
+        return Ok((slice.kind, slot, None));
     }
-    let bytes = if let Some(bytes) = bytes_cache.get(key) {
-        bytes
-    } else {
-        let _s = tracing::debug_span!("cw_fetch").entered();
-        let read = group
-            .bytes(expert)
-            .ok_or_else(|| format!("expert {expert} is not in this group"))?
-            .to_vec();
-        let bytes = Arc::new(read);
-        bytes_cache.insert(key, bytes.clone());
-        bytes
-    };
-    let slot = arena.insert_pending(key, &bytes)?;
-    Ok((slice.kind, slot, bytes))
+    let bytes = group
+        .bytes(expert)
+        .ok_or_else(|| format!("expert {expert} is not in this group"))?;
+    let slot = arena.insert_pending(key, bytes)?;
+    Ok((slice.kind, slot, Some(bytes)))
 }
 
 /// The uploaded packed weight and the kind the matvec should launch. Every
@@ -1035,7 +1022,6 @@ pub(crate) fn cached_weight_pending(
 #[tracing::instrument(skip_all, level = "debug", fields(layer, proj, expert))]
 pub(crate) fn cached_weight(
     arena: &mut ExpertArena,
-    bytes_cache: &mut KeyCache<Arc<Vec<u8>>>,
     layer: usize,
     proj: usize,
     expert: usize,
@@ -1045,20 +1031,11 @@ pub(crate) fn cached_weight(
     let slice = group
         .slice(expert)
         .ok_or_else(|| format!("expert {expert} is not in this group"))?;
-    let bytes = if let Some(bytes) = bytes_cache.get(key) {
-        bytes
-    } else {
-        let _s = tracing::debug_span!("cw_fetch").entered();
-        let read = group
-            .bytes(expert)
-            .ok_or_else(|| format!("expert {expert} is not in this group"))?
-            .to_vec();
-        let bytes = Arc::new(read);
-        bytes_cache.insert(key, bytes.clone());
-        bytes
-    };
+    let bytes = group
+        .bytes(expert)
+        .ok_or_else(|| format!("expert {expert} is not in this group"))?;
     let _s = tracing::debug_span!("cw_arena").entered();
-    arena.get(key, slice.kind, &bytes)
+    arena.get(key, slice.kind, bytes)
 }
 
 #[tracing::instrument(skip_all, level = "debug", fields(kind, rows, cols))]

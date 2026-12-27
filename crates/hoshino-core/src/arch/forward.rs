@@ -17,11 +17,10 @@
 //! tail; under the budget that is every cached token.
 
 use crate::arch::delta::{GateAct, GdnDevState, GdnState, GdnWeights, gdn_block_tensor};
-use std::sync::Arc;
 use crate::arch::dense::{Dense, DenseCache};
 use crate::arch::hc::{HcMix, combine_tensor, mix_tensor};
 use crate::arch::head::{DeviceHead, Head};
-use crate::arch::moe::{ExpertArena, KeyCache, MoeBanks, MoeWeights, cached_weight, moe_ffn, moe_ffn_device};
+use crate::arch::moe::{ExpertArena, MoeBanks, MoeWeights, cached_weight, moe_ffn, moe_ffn_device};
 use crate::arch::ple::Ple;
 use crate::arch::qwen4exp::Hparams;
 use hoshino_gguf::loader::GgufFile;
@@ -369,11 +368,8 @@ pub struct Trunk {
     /// Packed expert slices already on the device. The budget is one route
     /// for every trunk layer: eight experts, three projections each.
     experts: ExpertArena,
-    /// Packed expert slices kept in host RAM, so a routed expert that left
-    /// the VRAM cache is uploaded instead of read from a slow disk again.
-    expert_bytes: KeyCache<Arc<Vec<u8>>>,
-    /// Layers below this count compute their routed experts on the host
-    /// from the mapped file pages; the rest stay on the device.
+    /// Packed expert slices kept in host RAM are the mapped file's pages
+    /// (page cache), not a heap copy.
     cpu_expert_layers: usize,
     /// Paged KV VRAM budget in bytes (see [`crate::kv`]).
     kv_vram_bytes: usize,
@@ -482,7 +478,6 @@ impl Trunk {
         // arena chunks its slots across 256 MiB buffers, so the budget is a
         // total, not one allocation.
         let arena_budget_bytes = arena_budget_bytes;
-        let expert_byte_slots = hp.n_expert_used * 3 * layers * 32;
         let slot_bytes = banks
             .iter()
             .flat_map(|b| {
@@ -498,7 +493,6 @@ impl Trunk {
         let head = Head::load(file, hp.n_embd)?;
         let head_dev = head.to_device(&backend::vulkan_device())?;
         let mut experts = ExpertArena::new(&backend::vulkan_device(), slot_bytes, expert_slots);
-        let mut expert_bytes = KeyCache::new(expert_byte_slots);
         // Magnitude-style static placement: for the layers that stay on the
         // device, upload every routed expert slice once at load so the token
         // path never pays a per-miss upload. Only when the GPU layers' expert
@@ -514,11 +508,11 @@ impl Trunk {
             for layer in cpu_expert_layers..layers {
                 for expert in 0..hp.n_expert {
                     let (gg, _) = banks[layer].gate.locate(expert).unwrap();
-                    let _ = cached_weight(&mut experts, &mut expert_bytes, layer, 0, expert, gg);
+                    let _ = cached_weight(&mut experts, layer, 0, expert, gg);
                     let (ug, _) = banks[layer].up.locate(expert).unwrap();
-                    let _ = cached_weight(&mut experts, &mut expert_bytes, layer, 1, expert, ug);
+                    let _ = cached_weight(&mut experts, layer, 1, expert, ug);
                     let (dg, _) = banks[layer].down.locate(expert).unwrap();
-                    let _ = cached_weight(&mut experts, &mut expert_bytes, layer, 2, expert, dg);
+                    let _ = cached_weight(&mut experts, layer, 2, expert, dg);
                 }
             }
             tracing::info!(gpu_expert_bytes, "statically uploaded all GPU-layer expert slices");
@@ -539,7 +533,6 @@ impl Trunk {
             ple,
             indexer,
             experts,
-            expert_bytes,
             cpu_expert_layers,
             kv_vram_bytes,
         })
@@ -707,7 +700,6 @@ impl Trunk {
                 n_used,
                 layer,
                 &mut self.experts,
-                &mut self.expert_bytes,
                 &mut self.dense,
             )?
         };
