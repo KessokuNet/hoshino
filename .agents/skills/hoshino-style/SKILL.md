@@ -89,20 +89,44 @@ knows what a tensor is.
   that is not a function, run it inside `tracing::info_span!("name").in_scope(|| { ... })`
   instead of holding an `.entered()` guard and dropping it by hand. `in_scope`
   keeps the span's lifetime tied to the closure and avoids the enter/drop
-  dance.
+  dance. Never hold an `Entered`/`EnteredSpan` guard across an `.await`.
 - Reports and benches read span aggregates from the tracing subscriber (the
   CLI's `SpanTimeLayer`) instead of adding timing fields to `GenReport` or
   other shared types. The same spans are then what the logs and Tracy show.
 - Scope a measurement to the phase under study with a parent span (e.g.
   `decode`), so prefill and warmup spans are excluded without ad-hoc counters.
+- Instrument attributes to use on hot functions:
+  - `skip_all` (or `skip(self, ...)`) to avoid Debug-printing tensors/buffers;
+    add back only cheap identifiers via `fields(...)`.
+  - `fields(pos, layer, ...)` and dotted fields (`hc.mix`, `http.uri`); use
+    `field::Empty` plus `span.record("name", &value)` / `record_all!` for
+    values computed mid-function (results, counts, bytes).
+  - `%x` / `?x` in both macros and `fields(...)` to pick Display vs Debug.
+  - `ret` / `ret(Display)` and `err` / `err(Debug)` on `Result`-returning
+    functions so outcomes are recorded automatically; `ret(level = ...)` /
+    `err(level = ...)` to tune verbosity.
+  - `parent = None` for a fresh root, `parent = &self.span` to nest under a
+    stored span, `follows_from = ...` for causal (non-parent) links.
+  - `name = "..."`, `target = "..."`, `level = "trace"|"debug"|...` to keep
+    the trace tree readable and filterable.
+- Async/threads: use `#[instrument]` on `async fn` or `.instrument(span)` on
+  futures; use `span.or_current()` when propagating to spawned tasks/threads so
+  a disabled child still inherits its parent.
+- Levels: `trace_span!`/`debug_span!` for per-layer detail, `info_span!` for
+  phases; rely on `RUST_LOG`/`EnvFilter` and the compile-time level filters,
+  not hand-rolled gates. Use `target:` to categorize (e.g. `"hoshino::moe"`).
+- Prefer `in_scope` for sync sections and `#[instrument]` for functions; use
+  `entered()` only when the guard must outlive the construction expression, and
+  never send an `EnteredSpan` across threads.
 
   Example:
 
   ```rust
-  #[tracing::instrument(skip_all, fields(pos))]
+  #[tracing::instrument(skip_all, fields(pos, tok))]
   pub fn step(&mut self, token: u32, pos: usize, state: &mut TrunkState) -> Result<u32, String> {
       let mixed = self.forward_trunk(token, pos, state)?;
       let tok = tracing::debug_span!("head").in_scope(|| self.head.greedy_device(&mixed, &self.head_dev))?;
+      tracing::Span::current().record("tok", tok);
       Ok(tok)
   }
   ```
@@ -111,6 +135,13 @@ knows what a tensor is.
 
   ```rust
   let out = tracing::info_span!("moe_route_sync").in_scope(|| backend::read_f32(&router_t, n))?;
+  ```
+
+  For a Result-returning leaf:
+
+  ```rust
+  #[tracing::instrument(skip_all, err, ret)]
+  fn read_f32(buf: &Tensor, n: usize) -> Result<Vec<f32>, String> { ... }
   ```
 
 ## Repository hygiene
