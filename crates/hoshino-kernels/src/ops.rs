@@ -1016,15 +1016,19 @@ pub fn hc_rms_norm_q8(
         }
         let sum = plane_sum(acc);
         let inv = 1.0f32 / f32::sqrt(sum / f32::cast_from(ne) + eps);
+        let mut i = lane;
+        while i < ne {
+            out[base + i] = x[base + i] * inv * norm[base + i];
+            i += 64usize;
+        }
+        sync_cube();
         let blocks = ne / 32usize;
         let mut blk = lane;
         while blk < blocks {
             let b0 = base + blk * 32usize;
             let mut amax = 0.0f32;
             for j in 0..32usize {
-                let v = x[b0 + j] * inv * norm[b0 + j];
-                out[b0 + j] = v;
-                let a = f32::abs(v);
+                let a = f32::abs(out[b0 + j]);
                 if a > amax {
                     amax = a;
                 }
