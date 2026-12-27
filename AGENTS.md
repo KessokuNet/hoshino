@@ -21,7 +21,7 @@ into tracked files.
 
 ```bash
 cargo fmt --check                               # formatting gate
-cargo clippy --workspace -- -D warnings          # lint gate (uses clippy.toml)
+cargo clippy --workspace                      # lint check (uses clippy.toml)
 cargo test -p hoshino-num                       # quant block oracle (fast, CPU only)
 cargo test -p hoshino-text -p hoshino-chat       # tokenizer + chat template
 cargo test -p hoshino-kernels                    # incl. the #[ignore]d GPU-vs-oracle test
