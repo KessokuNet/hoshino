@@ -22,10 +22,48 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Args, Debug, Clone, Copy)]
+struct RuntimeArgs {
+    /// First N trunk layers compute routed experts on the host from mapped pages (0 = all device)
+    #[arg(long, env = "HOSHINO_CPU_EXPERT_LAYERS", default_value_t = 0)]
+    cpu_expert_layers: usize,
+
+    /// Expert arena VRAM budget in bytes across <=256 MiB chunks, clamped to 4 GiB
+    #[arg(long, env = "HOSHINO_ARENA_BYTES", default_value_t = 2 * 1024 * 1024 * 1024)]
+    arena_bytes: usize,
+
+    /// Paged KV cache VRAM budget in bytes across attention layers
+    #[arg(long, env = "HOSHINO_KV_VRAM_BYTES", default_value_t = 64 * 1024 * 1024)]
+    kv_vram_bytes: usize,
+}
+
+impl Default for RuntimeArgs {
+    fn default() -> Self {
+        Self {
+            cpu_expert_layers: 0,
+            arena_bytes: 2 << 30,
+            kv_vram_bytes: 64 << 20,
+        }
+    }
+}
+
+impl RuntimeArgs {
+    fn trunk_config(&self) -> hoshino_core::TrunkConfig {
+        hoshino_core::TrunkConfig {
+            cpu_expert_layers: self.cpu_expert_layers,
+            arena_bytes: self.arena_bytes,
+            kv_vram_bytes: self.kv_vram_bytes,
+        }
+    }
+}
+
 #[derive(Args, Debug)]
 struct RunArgs {
     /// Prompt to encode
     prompt: Option<String>,
+
+    #[command(flatten)]
+    runtime: RuntimeArgs,
 
     /// Explicit GGUF path inside HF_HUB_CACHE
     #[arg(long)]
@@ -66,6 +104,9 @@ enum Command {
 
 #[derive(Args, Debug)]
 struct ChatArgs {
+    #[command(flatten)]
+    runtime: RuntimeArgs,
+
     /// Explicit GGUF path inside HF_HUB_CACHE
     #[arg(long)]
     model: Option<PathBuf>,
@@ -89,6 +130,9 @@ struct ChatArgs {
 
 #[derive(Args, Debug)]
 struct BenchArgs {
+    #[command(flatten)]
+    runtime: RuntimeArgs,
+
     /// Explicit GGUF path inside HF_HUB_CACHE
     #[arg(long)]
     model: Option<PathBuf>,
@@ -112,6 +156,9 @@ struct BenchArgs {
 
 #[derive(Args, Debug)]
 struct ServeArgs {
+    #[command(flatten)]
+    runtime: RuntimeArgs,
+
     /// Address to bind the HTTP listener on
     #[arg(long, env = "HOSHINO_BIND", default_value = "127.0.0.1:8080")]
     bind: std::net::SocketAddr,
@@ -177,6 +224,7 @@ fn main() {
         Command::Generate(args) => run_once(args),
         Command::Chat(args) => run_chat(RunArgs {
             prompt: None,
+            runtime: args.runtime,
             model: args.model,
             repo: args.repo,
             file: args.file,
@@ -200,6 +248,7 @@ fn main() {
                 queue: args.queue,
                 body_limit: args.body_limit,
                 request_timeout: Duration::from_secs(args.timeout_s),
+                runtime: args.runtime,
             };
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
             if let Err(e) = rt.block_on(serve::run(cfg)) {
@@ -327,7 +376,7 @@ fn load_runner(args: &RunArgs) -> Result<(hoshino_text::PromptTokenizer, Box<dyn
     let gguf = hoshino_gguf::open_gguf(&path).map_err(|e| e.to_string())?;
     let family = metadata_str(&gguf.metadata, "general.architecture").unwrap_or("");
     let tok = hoshino_text::PromptTokenizer::from_gguf(&gguf).map_err(|e| e.to_string())?;
-    let model = load_arch(&gguf, family, args.context)?;
+    let model = load_arch(&gguf, family, args.context, &args.runtime.trunk_config())?;
     Ok((tok, model))
 }
 
@@ -471,6 +520,7 @@ pub(crate) fn load_arch(
     gguf: &hoshino_gguf::GgufFile,
     family: &str,
     ctx: usize,
+    cfg: &hoshino_core::TrunkConfig,
 ) -> Result<Box<dyn ModelArch>, String> {
     match family {
         "qwen35" => {
@@ -501,7 +551,7 @@ pub(crate) fn load_arch(
                 .eos_id()
                 .ok_or("GGUF is missing tokenizer.ggml.eos_token_id")?;
             let mut arch = Qwen4expArch::new(eos_id);
-            arch.setup(gguf, ctx)?;
+            arch.setup(gguf, ctx, cfg)?;
             Ok(Box::new(arch))
         }
         other => match planned(other) {

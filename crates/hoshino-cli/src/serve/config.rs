@@ -15,6 +15,8 @@ pub struct ServeConfig {
     pub queue: usize,
     pub body_limit: usize,
     pub request_timeout: Duration,
+    /// Runtime sizing knobs shared with the generate/chat/bench subcommands.
+    pub runtime: crate::RuntimeArgs,
 }
 
 impl Default for ServeConfig {
@@ -28,6 +30,7 @@ impl Default for ServeConfig {
             queue: 2,
             body_limit: 1024 * 1024,
             request_timeout: Duration::from_secs(120),
+            runtime: crate::RuntimeArgs::default(),
         }
     }
 }

@@ -62,11 +62,18 @@ struct KvCache {
     live_hot: usize,
     tokens: usize,
     dev: Option<crate::kv::PagedKv>,
+    kv_vram_bytes: usize,
 }
 
 impl KvCache {
     fn new(row: usize) -> Self {
         Self::with_budget(row, PAGE_TOKENS, HOT_PAGES)
+    }
+
+    fn new_with_budget(row: usize, kv_vram_bytes: usize) -> Self {
+        let mut c = Self::with_budget(row, PAGE_TOKENS, HOT_PAGES);
+        c.kv_vram_bytes = kv_vram_bytes;
+        c
     }
 
     fn with_budget(row: usize, page_tokens: usize, hot_budget: usize) -> Self {
@@ -82,6 +89,7 @@ impl KvCache {
             live_hot: 0,
             tokens: 0,
             dev: None,
+            kv_vram_bytes: 64 << 20,
         }
     }
 
@@ -250,7 +258,7 @@ impl TrunkState {
                 .map(|w| w.as_ref().map(GdnDevState::new))
                 .collect(),
             kv: (0..model.hp.trunk_layers())
-                .map(|_| KvCache::new(model.hp.kv_rows()))
+                .map(|_| KvCache::new_with_budget(model.hp.kv_rows(), model.kv_vram_bytes))
                 .collect(),
             tokens: Vec::new(),
             idx_k: vec![Vec::new(); model.hp.trunk_layers()],
@@ -328,6 +336,8 @@ pub struct Trunk {
     /// Layers below this count compute their routed experts on the host
     /// from the mapped file pages; the rest stay on the device.
     cpu_expert_layers: usize,
+    /// Paged KV VRAM budget in bytes (see [`crate::kv`]).
+    kv_vram_bytes: usize,
 }
 
 /// First N trunk layers compute their routed experts on the host from the
@@ -336,41 +346,26 @@ pub struct Trunk {
 /// N=0 202 ms/tok with GPU busy ~55-58% in the decode window, against
 /// N=20 353 ms/tok with ~26-34% GPU: the earlier N=20 default was measured
 /// against the 1 GiB arena where N=0 only hit 64%.
-const DEFAULT_CPU_EXPERT_LAYERS: usize = 0;
-
-fn cpu_expert_layers() -> usize {
-    std::env::var("HOSHINO_CPU_EXPERT_LAYERS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_CPU_EXPERT_LAYERS)
-}
-
-/// Total arena budget across chunks. Default 2 GiB: the 1 GiB arena held
-/// ~2.3k slots and hit only ~62% on GSQ ctx128; 2 GiB gives ~4.7k slots and
-/// ~85%, and the chunked layout lets a 3 GiB setting work where the old
-/// single-buffer arena panicked. Clamped to 4 GiB so a bad env value cannot
+/// Total arena budget across chunks. 2 GiB hands out ~4.7k slots (~85% hits
+/// on GSQ ctx128) and the chunked layout lets a 3 GiB setting work where the
+/// old single-buffer arena panicked. Clamped to 4 GiB so a bad value cannot
 /// exhaust VRAM; chunks stop growing at that cap instead of failing.
-const DEFAULT_ARENA_BYTES: usize = 2 << 30;
 const MAX_ARENA_BYTES: usize = 4 << 30;
 
-fn arena_budget_bytes() -> usize {
-    std::env::var("HOSHINO_ARENA_BYTES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(DEFAULT_ARENA_BYTES)
-        .min(MAX_ARENA_BYTES)
-}
-
 impl Trunk {
-    /// Load the trunk.
-    pub fn load(file: &GgufFile) -> Result<Self, String> {
+    /// Load the trunk with the runtime sizing knobs from [`crate::TrunkConfig`].
+    pub fn load(file: &GgufFile, cfg: &crate::TrunkConfig) -> Result<Self, String> {
         let hp = Hparams::from_gguf(file)?;
         let layers = hp.trunk_layers();
-        let cpu_expert_layers = cpu_expert_layers().min(layers);
+        let cpu_expert_layers = cfg.cpu_expert_layers.min(layers);
+        let arena_budget_bytes = cfg.arena_bytes.min(MAX_ARENA_BYTES);
+        let kv_vram_bytes = cfg.kv_vram_bytes;
         tracing::info!(
             cpu_expert_layers,
             trunk_layers = layers,
-            "static expert placement: layers below the split compute on the host from mapped pages"
+            arena_budget_bytes,
+            kv_vram_bytes,
+            "trunk config: expert placement, arena budget, paged KV budget"
         );
 
         let emb_info = file
@@ -451,7 +446,7 @@ impl Trunk {
         // slices, so the cache holds as many routes as the budget buys. The
         // arena chunks its slots across 256 MiB buffers, so the budget is a
         // total, not one allocation.
-        let arena_budget_bytes = arena_budget_bytes();
+        let arena_budget_bytes = arena_budget_bytes;
         let expert_byte_slots = hp.n_expert_used * 3 * layers * 32;
         let slot_bytes = banks
             .iter()
@@ -511,6 +506,7 @@ impl Trunk {
             experts,
             expert_bytes,
             cpu_expert_layers,
+            kv_vram_bytes,
         })
     }
 
@@ -845,14 +841,8 @@ impl IndexerWeights {
 }
 
 /// Paged KV VRAM budget in bytes over all attention layers; the per-layer
-/// slot pool is `slots_per_layer(budget, layers, kv_rows)`.
-fn kv_vram_bytes() -> usize {
-    std::env::var("HOSHINO_KV_VRAM_BYTES")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(64 << 20)
-}
-
+/// slot pool is `slots_per_layer(budget, layers, kv_rows)`. The budget comes
+/// from `TrunkConfig` (CLI `--kv-vram-bytes`).
 fn attention(
     x: &[f32],
     w: &AttnWeights,
@@ -912,7 +902,7 @@ fn attention_tensor(
         // slots and attention reads through the block table; no host sync.
         if cache.dev.is_none() {
             let attn_layers = hp.recurrent.iter().filter(|r| !**r).count().max(1);
-            let slots = crate::kv::slots_per_layer(kv_vram_bytes(), attn_layers, kv_rows);
+            let slots = crate::kv::slots_per_layer(cache.kv_vram_bytes, attn_layers, kv_rows);
             let mut dev = crate::kv::PagedKv::new(&device, kv_rows, slots);
             if cache.tokens > 0 {
                 let (k, v) = cache.flat_host();
@@ -1357,8 +1347,13 @@ impl Qwen4expArch {
         }
     }
 
-    pub fn setup(&mut self, file: &GgufFile, ctx: usize) -> Result<(), String> {
-        let trunk = Trunk::load(file)?;
+    pub fn setup(
+        &mut self,
+        file: &GgufFile,
+        ctx: usize,
+        cfg: &crate::TrunkConfig,
+    ) -> Result<(), String> {
+        let trunk = Trunk::load(file, cfg)?;
         let hp = &trunk.hp;
         let arch = format!(
             "qwen4exp embd={} layers={} heads={} kv={} hd={} rope={} experts={} hc={}",
@@ -1987,7 +1982,7 @@ mod tests {
             return;
         }
         let file = hoshino_gguf::open_gguf(path).unwrap();
-        let mut trunk = Trunk::load(&file).unwrap();
+        let mut trunk = Trunk::load(&file, &crate::TrunkConfig::default()).unwrap();
         let mut state = TrunkState::new(&trunk);
         let logits = trunk.step(1, 0, &mut state).unwrap();
         assert_eq!(logits.len(), trunk.hp.n_vocab);

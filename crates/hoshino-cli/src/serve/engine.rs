@@ -67,7 +67,7 @@ pub struct Engine {
 impl Engine {
     /// Start the engine thread with no model loaded yet; the first job loads
     /// its own. `ctx` is the context window every model is loaded with.
-    pub fn spawn(queue: usize, ctx: usize) -> Self {
+    pub fn spawn(queue: usize, ctx: usize, cfg: hoshino_core::TrunkConfig) -> Self {
         let (tx, mut rx) = mpsc::channel::<GenerationJob>(queue.max(1));
         std::thread::Builder::new()
             .name("hoshino-engine".into())
@@ -79,7 +79,7 @@ impl Engine {
                         // Drop the previous model before opening the next one:
                         // the card has to hold one set of weights, not two.
                         active = None;
-                        match load(&job.model, ctx) {
+                        match load(&job.model, ctx, &cfg) {
                             Ok(arch) => active = Some((job.model.id.clone(), arch)),
                             Err(e) => {
                                 let _ = job.token_tx.send(TokenEvent::Failed(e));
@@ -118,11 +118,15 @@ impl Engine {
 }
 
 /// Open a GGUF and build its architecture on the engine thread.
-fn load(model: &ModelTarget, ctx: usize) -> Result<Box<dyn ModelArch>, String> {
+fn load(
+    model: &ModelTarget,
+    ctx: usize,
+    cfg: &hoshino_core::TrunkConfig,
+) -> Result<Box<dyn ModelArch>, String> {
     let started = std::time::Instant::now();
     let gguf = hoshino_gguf::open_gguf(&model.path)?;
     let family = hoshino_gguf::metadata_str(&gguf.metadata, "general.architecture").unwrap_or("");
-    let arch = crate::load_arch(&gguf, family, ctx)?;
+    let arch = crate::load_arch(&gguf, family, ctx, cfg)?;
     tracing::info!(
         model = %model.id,
         ms = started.elapsed().as_millis() as u64,
