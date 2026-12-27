@@ -19,7 +19,7 @@
 use crate::arch::delta::{GateAct, GdnDevState, GdnState, GdnWeights, gdn_block_tensor};
 use std::sync::Arc;
 use crate::arch::dense::{Dense, DenseCache};
-use crate::arch::hc::{HcMix, combine, mix_device};
+use crate::arch::hc::{HcMix, combine_tensor, mix_tensor};
 use crate::arch::head::{DeviceHead, Head};
 use crate::arch::moe::{ExpertArena, KeyCache, MoeBanks, MoeWeights, moe_ffn_device};
 use crate::arch::ple::Ple;
@@ -450,17 +450,19 @@ impl Trunk {
         pos: usize,
         state: &mut TrunkState,
     ) -> Result<Vec<f32>, String> {
-        let mut res = self.embed(token)?;
+        let device = backend::vulkan_device();
+        let mut res_t = backend::upload_f32(&device, &self.embed(token)?);
         let prev = state.tokens.clone();
         for layer in 0..self.hp.trunk_layers() {
-            self.block(layer, &mut res, token, &prev, pos, state)?;
+            res_t = self.block(layer, res_t, token, &prev, pos, state)?;
         }
         state.tokens.push(token);
-        let mixed = mix_device(&res, &self.head_mix, &mut self.dense)?;
-        if mixed.inject.is_some() {
+        let (mixed, inject) = mix_tensor(&res_t, &self.head_mix, &mut self.dense)?;
+        if inject.is_some() {
             return Err("the output mixer has inject rows, so it is a block mixer".into());
         }
-        self.head.logits_device(&mixed.dst, &self.head_dev)
+        let mixed = backend::read_f32(&mixed, self.hp.n_embd)?;
+        self.head.logits_device(&mixed, &self.head_dev)
     }
 
     /// The greedy token: the vocabulary entry with the largest logit.
@@ -478,16 +480,22 @@ impl Trunk {
     fn block(
         &mut self,
         layer: usize,
-        res: &mut [f32],
+        mut res_t: backend::Tensor<1>,
         token: u32,
         prev: &[u32],
         pos: usize,
         state: &mut TrunkState,
-    ) -> Result<(), String> {
+    ) -> Result<backend::Tensor<1>, String> {
+        let device = backend::vulkan_device();
         if let Some(ple) = &self.ple[layer] {
-            ple.apply(res, token, prev, &mut state.ple[layer])?;
+            // The n-gram embedding gathers rows on the host, so this one layer
+            // crosses back for its block and returns to the device after.
+            let mut res = backend::read_f32(&res_t, self.hp.hc_width())?;
+            ple.apply(&mut res, token, prev, &mut state.ple[layer])?;
+            res_t = backend::upload_f32(&device, &res);
         }
-        let attn = mix_device(res, &self.hc_attn[layer], &mut self.dense)?;
+        let (attn_dst, attn_inject) = mix_tensor(&res_t, &self.hc_attn[layer], &mut self.dense)?;
+        let attn_inject = attn_inject.expect("a block mixer has inject rows");
         let sub = if self.hp.recurrent[layer] {
             let w = self.gdn[layer]
                 .as_ref()
@@ -495,17 +503,14 @@ impl Trunk {
             let st = state.gdn[layer]
                 .as_mut()
                 .expect("a recurrent layer has its state");
-            let device = backend::vulkan_device();
-            let x_t = backend::upload_f32(&device, &attn.dst);
-            let proj = gdn_block_tensor(&x_t, w, st, pos, GateAct::Sigmoid, &mut self.dense)?;
-            backend::read_f32(&proj, self.hp.n_embd)?
+            gdn_block_tensor(&attn_dst, w, st, pos, GateAct::Sigmoid, &mut self.dense)?
         } else {
             let w = self.attn[layer]
                 .as_ref()
                 .expect("an attention layer has its weights");
             let keep = match &self.indexer[layer] {
-                Some(ix) => Some(ix.select_device(
-                    &attn.dst,
+                Some(ix) => Some(ix.select_tensor(
+                    &attn_dst,
                     &mut state.idx_k[layer],
                     &mut state.idx_pos[layer],
                     pos,
@@ -514,8 +519,8 @@ impl Trunk {
                 )?),
                 None => None,
             };
-            attention_device(
-                &attn.dst,
+            attention_tensor(
+                &attn_dst,
                 w,
                 &mut state.kv[layer],
                 &self.hp,
@@ -524,20 +529,13 @@ impl Trunk {
                 &mut self.dense,
             )?
         };
-        combine(
-            res,
-            &sub,
-            attn.inject.as_ref().expect("a block mixer has inject rows"),
-            self.hp.hc,
-            self.hp.n_embd,
-        )?;
+        res_t = combine_tensor(res_t, &sub, &attn_inject, self.hp.hc, self.hp.n_embd);
 
-        let ffn = mix_device(res, &self.hc_ffn[layer], &mut self.dense)?;
+        let (ffn_dst, ffn_inject) = mix_tensor(&res_t, &self.hc_ffn[layer], &mut self.dense)?;
+        let ffn_inject = ffn_inject.expect("a block mixer has inject rows");
         let n_used = self.hp.n_expert_used;
-        let device = backend::vulkan_device();
-        let ffn_t = backend::upload_f32(&device, &ffn.dst);
         let sub = moe_ffn_device(
-            &ffn_t,
+            &ffn_dst,
             &self.moe[layer],
             &self.banks[layer],
             n_used,
@@ -546,14 +544,13 @@ impl Trunk {
             &mut self.expert_bytes,
             &mut self.dense,
         )?;
-        let sub = backend::read_f32(&sub, self.hp.n_embd)?;
-        combine(
-            res,
+        Ok(combine_tensor(
+            res_t,
             &sub,
-            ffn.inject.as_ref().expect("a block mixer has inject rows"),
+            &ffn_inject,
             self.hp.hc,
             self.hp.n_embd,
-        )
+        ))
     }
 }
 
@@ -637,9 +634,9 @@ impl IndexerWeights {
     /// The same selection with the query and key projections, and the query
     /// norm, on the device. The raw key is stored before it is normalized, so
     /// the pool mean, its norm and its RoPE stay here.
-    fn select_device(
+    fn select_tensor(
         &self,
-        x: &[f32],
+        x_t: &backend::Tensor<1>,
         raw: &mut Vec<f32>,
         positions: &mut Vec<usize>,
         pos: usize,
@@ -650,8 +647,7 @@ impl IndexerWeights {
         let heads = hp.indexer_heads;
         let device = backend::vulkan_device();
         let ys = backend::upload_f32(&device, &[0.0]);
-        let x_t = backend::upload_f32(&device, x);
-        let q_t = f32_matvec(&device, dense, &ys, &self.q, &x_t, heads * dim, hp.n_embd);
+        let q_t = f32_matvec(&device, dense, &ys, &self.q, x_t, heads * dim, hp.n_embd);
         let q = backend::read_f32(&q_t, heads * dim)?;
         let qn = backend::rms_norm_heads(
             backend::upload_f32(&device, &q),
@@ -664,9 +660,24 @@ impl IndexerWeights {
         );
         let mut q = backend::read_f32(&qn, heads * dim)?;
         rope_tail(&mut q, heads, dim, hp.rope_dim, pos, hp.rope_base);
-        let k_t = f32_matvec(&device, dense, &ys, &self.k, &x_t, dim, hp.n_embd);
+        let k_t = f32_matvec(&device, dense, &ys, &self.k, x_t, dim, hp.n_embd);
         let k = backend::read_f32(&k_t, dim)?;
         self.score(q, &k, raw, positions, pos, hp)
+    }
+
+    /// Host-input wrapper around [`Self::select_tensor`].
+    fn select_device(
+        &self,
+        x: &[f32],
+        raw: &mut Vec<f32>,
+        positions: &mut Vec<usize>,
+        pos: usize,
+        hp: &Hparams,
+        dense: &mut DenseCache,
+    ) -> Result<Vec<usize>, String> {
+        let device = backend::vulkan_device();
+        let x_t = backend::upload_f32(&device, x);
+        self.select_tensor(&x_t, raw, positions, pos, hp, dense)
     }
 
     fn score(
@@ -762,24 +773,24 @@ fn attention(
 /// only has a window start, and the indexer keep-set is not a window, so the
 /// masked dots stay here too.
 #[tracing::instrument(skip_all, fields(pos))]
-fn attention_device(
-    x: &[f32],
+#[tracing::instrument(skip_all, fields(pos))]
+fn attention_tensor(
+    x_t: &backend::Tensor<1>,
     w: &AttnWeights,
     cache: &mut KvCache,
     hp: &Hparams,
     pos: usize,
     keep: Option<&[usize]>,
     dense: &mut DenseCache,
-) -> Result<Vec<f32>, String> {
+) -> Result<backend::Tensor<1>, String> {
     let q_rows = hp.q_rows();
     let device = backend::vulkan_device();
     let ys = backend::upload_f32(&device, &[0.0]);
-    let x_t = backend::upload_f32(&device, x);
-    let qg = f32_matvec(&device, dense, &ys, &w.q_gate, &x_t, 2 * q_rows, hp.n_embd);
+    let qg = f32_matvec(&device, dense, &ys, &w.q_gate, x_t, 2 * q_rows, hp.n_embd);
     let q_gate = backend::read_f32(&qg, 2 * q_rows)?;
     let (q, gate) = split_q_gate(&q_gate, hp);
-    let k_t = f32_matvec(&device, dense, &ys, &w.k, &x_t, hp.kv_rows(), hp.n_embd);
-    let v_t = f32_matvec(&device, dense, &ys, &w.v, &x_t, hp.kv_rows(), hp.n_embd);
+    let k_t = f32_matvec(&device, dense, &ys, &w.k, x_t, hp.kv_rows(), hp.n_embd);
+    let v_t = f32_matvec(&device, dense, &ys, &w.v, x_t, hp.kv_rows(), hp.n_embd);
     let k = backend::read_f32(&k_t, hp.kv_rows())?;
     let v = backend::read_f32(&v_t, hp.kv_rows())?;
     let qn = backend::rms_norm_heads(
@@ -804,7 +815,22 @@ fn attention_device(
     let k = backend::read_f32(&kn, hp.kv_rows())?;
     let ctx = cached_context(q, k, &v, &gate, cache, hp, pos, keep)?;
     let ctx_t = backend::upload_f32(&device, &ctx);
-    let out = f32_matvec(&device, dense, &ys, &w.out, &ctx_t, hp.n_embd, q_rows);
+    Ok(f32_matvec(&device, dense, &ys, &w.out, &ctx_t, hp.n_embd, q_rows))
+}
+
+/// Host-input wrapper around [`attention_tensor`].
+fn attention_device(
+    x: &[f32],
+    w: &AttnWeights,
+    cache: &mut KvCache,
+    hp: &Hparams,
+    pos: usize,
+    keep: Option<&[usize]>,
+    dense: &mut DenseCache,
+) -> Result<Vec<f32>, String> {
+    let device = backend::vulkan_device();
+    let x_t = backend::upload_f32(&device, x);
+    let out = attention_tensor(&x_t, w, cache, hp, pos, keep, dense)?;
     backend::read_f32(&out, hp.n_embd)
 }
 
