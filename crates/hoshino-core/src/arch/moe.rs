@@ -644,7 +644,7 @@ pub fn moe_ffn(
 /// sort. The shared expert and every routed projection are matvecs and run on
 /// the device. A routed activation is Q8, which is what the codec kernels dot,
 /// so it is not bit-identical to [`moe_ffn`].
-#[tracing::instrument(skip_all, fields(layer))]
+#[tracing::instrument(skip_all, fields(layer), err)]
 pub fn moe_ffn_device(
     x_t: &backend::Tensor<1>,
     w: &MoeWeights,
@@ -1000,7 +1000,7 @@ pub(crate) fn cached_weight_pending<'a>(
 /// The uploaded packed weight and the kind the matvec should launch. Every
 /// codec the expert banks use has a device word now, so the packed bytes go
 /// to the device as they are read and stay there in the slice cache.
-#[tracing::instrument(skip_all, level = "debug", fields(layer, proj, expert))]
+#[tracing::instrument(skip_all, level = "debug", fields(layer, proj, expert), err)]
 pub(crate) fn cached_weight(
     arena: &mut ExpertArena,
     layer: usize,

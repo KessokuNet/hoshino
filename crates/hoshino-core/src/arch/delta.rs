@@ -214,7 +214,7 @@ pub fn gdn_block(
 /// Query and key stay key-width: the step kernel pairs value head `hv`
 /// with key head `hv % n_k_heads`, so it only reads the first `key_dim`
 /// elements of each.
-#[tracing::instrument(skip_all, fields(pos))]
+#[tracing::instrument(skip_all, fields(pos), err)]
 pub fn gdn_block_tensor(
     x_t: &backend::Tensor<1>,
     w: &GdnWeights,
@@ -335,7 +335,7 @@ pub fn gdn_block_tensor(
 
 /// The host-state wrapper around [`gdn_block_tensor`]: upload the input, run
 /// the block, then read the state back so a host caller sees it updated.
-#[tracing::instrument(skip_all, fields(pos))]
+#[tracing::instrument(skip_all, fields(pos), err)]
 pub fn gdn_block_device(
     x: &[f32],
     w: &GdnWeights,

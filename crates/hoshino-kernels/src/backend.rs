@@ -707,33 +707,34 @@ pub trait Backend: burn::backend::Backend {
 
 impl Backend for CubeBackend {
     fn swiglu(gate: FloatTensor<Self>, up: FloatTensor<Self>) -> FloatTensor<Self> {
-        let _span = tracing::trace_span!("swiglu_kernel").entered();
-        // A narrower dtype would read past the f32 words this kernel indexes.
-        assert_eq!(gate.dtype, DType::F32, "swiglu kernel reads f32 words");
-        assert_eq!(up.dtype, DType::F32, "swiglu kernel reads f32 words");
-        gate.assert_is_on_same_device(&up);
+        tracing::trace_span!("swiglu_kernel").in_scope(|| {
+            // A narrower dtype would read past the f32 words this kernel indexes.
+            assert_eq!(gate.dtype, DType::F32, "swiglu kernel reads f32 words");
+            assert_eq!(up.dtype, DType::F32, "swiglu kernel reads f32 words");
+            gate.assert_is_on_same_device(&up);
 
-        let gate = into_contiguous(gate);
-        let up = into_contiguous(up);
-        let shape = gate.shape();
-        let n = shape.num_elements();
-        assert_eq!(
-            n,
-            up.shape().num_elements(),
-            "swiglu inputs must have the same number of elements"
-        );
+            let gate = into_contiguous(gate);
+            let up = into_contiguous(up);
+            let shape = gate.shape();
+            let n = shape.num_elements();
+            assert_eq!(
+                n,
+                up.shape().num_elements(),
+                "swiglu inputs must have the same number of elements"
+            );
 
-        let handle = gate.client.empty(n * gate.dtype.size());
-        let out = CubeTensor::new_contiguous(
-            gate.client.clone(),
-            gate.device.clone(),
-            shape,
-            handle,
-            gate.dtype,
-        );
-        // Slice kernel: the launch takes handles, not Burn's `TensorArg`.
-        Ops::swiglu(&gate.client, &gate.handle, &up.handle, &out.handle, n);
-        out
+            let handle = gate.client.empty(n * gate.dtype.size());
+            let out = CubeTensor::new_contiguous(
+                gate.client.clone(),
+                gate.device.clone(),
+                shape,
+                handle,
+                gate.dtype,
+            );
+            // Slice kernel: the launch takes handles, not Burn's `TensorArg`.
+            Ops::swiglu(&gate.client, &gate.handle, &up.handle, &out.handle, n);
+            out
+        })
     }
 
     fn swiglu_into(
@@ -1615,9 +1616,10 @@ impl Backend for Flex {}
 
 /// Host entry. [`Dispatch`] picks the device the tensors are on.
 pub fn swiglu(gate: Tensor<1>, up: Tensor<1>) -> Tensor<1> {
-    let _span = tracing::trace_span!("swiglu").entered();
-    let out = Dispatch::swiglu(gate.into_dispatch(), up.into_dispatch());
-    Tensor::from_dispatch(out)
+    tracing::trace_span!("swiglu").in_scope(|| {
+        let out = Dispatch::swiglu(gate.into_dispatch(), up.into_dispatch());
+        Tensor::from_dispatch(out)
+    })
 }
 
 /// First `n` elements, written into the caller's buffer.

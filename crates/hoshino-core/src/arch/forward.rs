@@ -596,7 +596,7 @@ impl Trunk {
 
     /// Run one token at position `pos`, updating `state` in place, and return
     /// the logits in vocabulary order.
-    #[tracing::instrument(skip_all, fields(pos))]
+    #[tracing::instrument(skip_all, fields(pos), err)]
     pub fn step(
         &mut self,
         token: u32,
@@ -613,7 +613,7 @@ impl Trunk {
 
     /// Greedy next token with the head gather and argmax on the device: only
     /// the token id crosses back, not the vocabulary-sized logits.
-    #[tracing::instrument(name = "step", skip_all, fields(pos))]
+    #[tracing::instrument(name = "step", skip_all, fields(pos), err, ret)]
     pub fn greedy_step(
         &mut self,
         token: u32,
@@ -635,7 +635,7 @@ impl Trunk {
         Ok(argmax(&logits) as u32)
     }
 
-    #[tracing::instrument(skip_all, fields(layer, pos))]
+    #[tracing::instrument(skip_all, fields(layer, pos), err)]
     fn block(
         &mut self,
         layer: usize,
@@ -979,7 +979,7 @@ fn attention(
 /// rotates adjacent pairs at the tail, so [`rope_tail`] stays. The score kernel
 /// only has a window start, and the indexer keep-set is not a window, so the
 /// masked dots stay here too.
-#[tracing::instrument(skip_all, fields(pos))]
+#[tracing::instrument(skip_all, fields(pos), err)]
 fn attention_tensor(
     x_t: &backend::Tensor<1>,
     w: &AttnWeights,

@@ -101,7 +101,7 @@ pub fn mix(res: &[f32], w: &HcMix) -> Result<MixOut, String> {
 /// The same mix on the device. The grouped norm and the mean over streams are
 /// a few thousand lanes, so they stay here; the three matvecs are the cost,
 /// and those run on the device.
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(skip_all, err)]
 pub fn mix_device(res: &[f32], w: &HcMix, dense: &mut DenseCache) -> Result<MixOut, String> {
     let hcw = w.hc * w.ne;
     if res.len() != hcw {
@@ -151,7 +151,7 @@ pub fn mix_device(res: &[f32], w: &HcMix, dense: &mut DenseCache) -> Result<MixO
 /// the grouped norm, both matvecs, the bottleneck activation and the gated
 /// mean over streams. Returns the collapsed vector and the raw inject logits,
 /// which [`combine_tensor`] scales and gates.
-#[tracing::instrument(skip_all)]
+#[tracing::instrument(skip_all, err)]
 pub fn mix_tensor(
     res: &backend::Tensor<1>,
     w: &HcMix,
