@@ -974,7 +974,6 @@ impl Inference {
             prefix_cached: 0,
             vram_peak_mb,
             stop_reason: stop,
-            step: Default::default(),
         })
     }
 

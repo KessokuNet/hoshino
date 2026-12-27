@@ -81,6 +81,18 @@ knows what a tensor is.
 - Prefer the smallest change that moves the measured number; report what is
   still on the table instead of guessing further.
 
+## Profiling
+
+- Time work with tracing spans, never hand-rolled `Instant` accumulators or
+  profile structs threaded through the model. Put `#[tracing::instrument]` on
+  the functions that do the work (step, block, MoE FFN, head); for a section
+  that is not a function, hold a `tracing::info_span!("name").entered()` guard.
+- Reports and benches read span aggregates from the tracing subscriber (the
+  CLI's `SpanTimeLayer`) instead of adding timing fields to `GenReport` or
+  other shared types. The same spans are then what the logs and Tracy show.
+- Scope a measurement to the phase under study with a parent span (e.g.
+  `decode`), so prefill and warmup spans are excluded without ad-hoc counters.
+
 ## Repository hygiene
 
 - Machine-specific facts (model paths, caches, GPU, ops rules, oracle server)

@@ -16,7 +16,6 @@
 //! scores its indexer key-pools and attends the top pools plus the incomplete
 //! tail; under the budget that is every cached token.
 
-use crate::arch::StepProfile;
 use crate::arch::delta::{GateAct, GdnDevState, GdnState, GdnWeights, gdn_block_tensor};
 use std::sync::Arc;
 use crate::arch::dense::{Dense, DenseCache};
@@ -295,8 +294,6 @@ pub struct Trunk {
     /// Packed expert slices kept in host RAM, so a routed expert that left
     /// the VRAM cache is uploaded instead of read from a slow disk again.
     expert_bytes: KeyCache<Arc<Vec<u8>>>,
-    /// Span sums of the last `step`, for the CLI report.
-    prof: StepProfile,
 }
 
 impl Trunk {
@@ -414,7 +411,6 @@ impl Trunk {
             indexer,
             experts: ExpertArena::new(&backend::vulkan_device(), slot_bytes, expert_slots),
             expert_bytes: KeyCache::new(expert_byte_slots),
-            prof: StepProfile::default(),
         })
     }
 
@@ -454,26 +450,20 @@ impl Trunk {
         pos: usize,
         state: &mut TrunkState,
     ) -> Result<Vec<f32>, String> {
-        let t_step = std::time::Instant::now();
-        self.prof = StepProfile::default();
         let device = backend::vulkan_device();
         let mut res_t = backend::upload_f32(&device, &self.embed(token)?);
         let prev = state.tokens.clone();
         for layer in 0..self.hp.trunk_layers() {
-            let t = std::time::Instant::now();
             res_t = self.block(layer, res_t, token, &prev, pos, state)?;
-            self.prof.block_ms += t.elapsed().as_secs_f64() * 1000.0;
         }
         state.tokens.push(token);
-        let t_head = std::time::Instant::now();
+        let _head = tracing::info_span!("head").entered();
         let (mixed, inject) = mix_tensor(&res_t, &self.head_mix, &mut self.dense)?;
         if inject.is_some() {
             return Err("the output mixer has inject rows, so it is a block mixer".into());
         }
         let mixed = backend::read_f32(&mixed, self.hp.n_embd)?;
         let logits = self.head.logits_device(&mixed, &self.head_dev)?;
-        self.prof.head_ms = t_head.elapsed().as_secs_f64() * 1000.0;
-        self.prof.step_ms = t_step.elapsed().as_secs_f64() * 1000.0;
         Ok(logits)
     }
 
@@ -546,7 +536,6 @@ impl Trunk {
         let (ffn_dst, ffn_inject) = mix_tensor(&res_t, &self.hc_ffn[layer], &mut self.dense)?;
         let ffn_inject = ffn_inject.expect("a block mixer has inject rows");
         let n_used = self.hp.n_expert_used;
-        let t_moe = std::time::Instant::now();
         let sub = moe_ffn_device(
             &ffn_dst,
             &self.moe[layer],
@@ -557,7 +546,6 @@ impl Trunk {
             &mut self.expert_bytes,
             &mut self.dense,
         )?;
-        self.prof.moe_ms += t_moe.elapsed().as_secs_f64() * 1000.0;
         Ok(combine_tensor(
             res_t,
             &sub,
@@ -1192,7 +1180,8 @@ impl super::ModelArch for Qwen4expArch {
         let mut stop = super::StopReason::MaxTokens;
         let mut decode_total_ms = 0.0f64;
         let mut steps_timed = 0usize;
-        let mut prof_sum = StepProfile::default();
+        // Span scope the CLI report sums step/block/moe/head timings under.
+        let _decode = tracing::info_span!("decode").entered();
 
         for step in 0..options.max_tokens {
             let tok = if let Some(forced) = crate::sample::reasoning_force(
@@ -1233,12 +1222,6 @@ impl super::ModelArch for Qwen4expArch {
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             decode_total_ms += ms;
             steps_timed += 1;
-            if let Some(t) = self.trunk.as_ref() {
-                prof_sum.step_ms += t.prof.step_ms;
-                prof_sum.block_ms += t.prof.block_ms;
-                prof_sum.moe_ms += t.prof.moe_ms;
-                prof_sum.head_ms += t.prof.head_ms;
-            }
             if !quiet {
                 println!(
                     "step {} token={tok} decode_ms={ms:.2} tok_s={:.2}",
@@ -1268,13 +1251,6 @@ impl super::ModelArch for Qwen4expArch {
                 )
             })
             .unwrap_or((0, 0));
-        let n = steps_timed.max(1) as f64;
-        let step = StepProfile {
-            step_ms: prof_sum.step_ms / n,
-            block_ms: prof_sum.block_ms / n,
-            moe_ms: prof_sum.moe_ms / n,
-            head_ms: prof_sum.head_ms / n,
-        };
         if !quiet {
             let rate = if expert_lookups > 0 {
                 100.0 * expert_hits as f64 / expert_lookups as f64
@@ -1284,13 +1260,6 @@ impl super::ModelArch for Qwen4expArch {
             println!(
                 "experts lookups={expert_lookups} hits={expert_hits} hit_pct={rate:.1} vram_mb={:.0}",
                 vram_used_mb()
-            );
-            tracing::info!(
-                step_ms = step.step_ms,
-                block_ms = step.block_ms,
-                moe_ms = step.moe_ms,
-                head_ms = step.head_ms,
-                "decode step spans"
             );
         }
         Ok(super::GenReport {
@@ -1308,7 +1277,6 @@ impl super::ModelArch for Qwen4expArch {
             prefix_cached: resume,
             vram_peak_mb: vram_used_mb(),
             stop_reason: stop,
-            step,
         })
     }
 }

@@ -1,4 +1,5 @@
 mod serve;
+mod span_time;
 
 use clap::{Args, Parser, Subcommand};
 use hoshino_core::ModelArch;
@@ -158,9 +159,13 @@ fn init_tracing() {
     let layer = tracing_subscriber::registry()
         .with(filter)
         .with(fmt)
+        .with(span_time::layer())
         .with(tracing_tracy::TracyLayer::default());
     #[cfg(not(feature = "tracy"))]
-    let layer = tracing_subscriber::registry().with(filter).with(fmt);
+    let layer = tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt)
+        .with(span_time::layer());
 
     layer.init();
 }
@@ -331,32 +336,39 @@ fn run_once(args: RunArgs) {
         eprintln!("a prompt is required (or use `hoshino chat`)");
         std::process::exit(2);
     };
-    let t_load = std::time::Instant::now();
-    let (tok, mut model) = match load_runner(&args) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
+    let times = span_time::times();
+    let (tok, mut model, prompt_ids, load_ms) = {
+        let _load = tracing::info_span!("load").entered();
+        let (tok, model) = match load_runner(&args) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        };
+        let prompt_ids = match tok.encode(prompt) {
+            Ok(ids) => ids,
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        };
+        drop(_load);
+        (tok, model, prompt_ids, times.get("load").busy_ms)
     };
-    let prompt_ids = match tok.encode(prompt) {
-        Ok(ids) => ids,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-    };
-    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     info!(prompt_tokens = prompt_ids.len(), "prompt tokenized");
     let mut warmup_ms = 0.0f64;
     if args.warmup {
         let warm = prompt_ids.len().min(16);
-        let t_warm = std::time::Instant::now();
-        if let Err(e) = model.generate(&prompt_ids[..warm], 2, true) {
-            eprintln!("{e}");
-            std::process::exit(1);
+        {
+            let _warm = tracing::info_span!("warmup").entered();
+            if let Err(e) = model.generate(&prompt_ids[..warm], 2, true) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
         }
-        warmup_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
+        warmup_ms = times.get("warmup").busy_ms;
+        times.reset();
     }
     info!(
         load_ms = load_ms,
@@ -365,6 +377,20 @@ fn run_once(args: RunArgs) {
     );
     match model.generate(&prompt_ids, args.max_tokens, false) {
         Ok(report) => {
+            let step = times.get("step");
+            let n = step.count.max(1) as f64;
+            let block_ms = times.get("block").busy_ms / n;
+            let moe_ms = times.get("moe_ffn_device").busy_ms / n;
+            let head_ms = times.get("head").busy_ms / n;
+            let step_ms = step.busy_ms / n;
+            info!(
+                step_ms,
+                block_ms,
+                moe_ms,
+                head_ms,
+                steps = step.count,
+                "decode step spans"
+            );
             println!("output: {}", tok.decode(&report.generated));
             println!(
                 "{}",
@@ -378,10 +404,10 @@ fn run_once(args: RunArgs) {
                     "prefix_cached": report.prefix_cached,
                     "decode_ms_per_tok": report.decode_ms_per_tok,
                     "decode_tok_s": report.decode_tok_s,
-                    "step_ms_per_tok": report.step.step_ms,
-                    "block_ms_per_tok": report.step.block_ms,
-                    "moe_ms_per_tok": report.step.moe_ms,
-                    "head_ms_per_tok": report.step.head_ms,
+                    "step_ms_per_tok": step_ms,
+                    "block_ms_per_tok": block_ms,
+                    "moe_ms_per_tok": moe_ms,
+                    "head_ms_per_tok": head_ms,
                     "expert_lookups": report.expert_lookups,
                     "expert_hits": report.expert_hits,
                     "vram_peak_mb": report.vram_peak_mb,
