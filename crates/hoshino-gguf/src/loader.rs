@@ -4,6 +4,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
 
 pub const TOKENIZER_ARRAY_BOUND: u64 = 1_000_000;
@@ -34,6 +35,7 @@ struct Shard {
     data_len: u64,
     section_start: u64,
     map: Arc<memmap2::Mmap>,
+    file: Arc<std::os::unix::io::OwnedFd>,
 }
 
 pub struct GgufFile {
@@ -96,12 +98,14 @@ pub fn open_gguf(path: &Path) -> Result<GgufFile, String> {
                 size: t.size,
             });
         }
+        let shard_map = map_file(shard_path)?;
         shards.push(Shard {
             path: shard_path.clone(),
             data_offset: container.data_offset,
             data_len,
             section_start,
-            map: map_file(shard_path)?,
+            map: shard_map.map,
+            file: shard_map.file,
         });
         section_start += data_len;
         if model.is_none() {
@@ -456,6 +460,7 @@ impl GgufFile {
         }
         Ok(Mapped {
             map: shard.map.clone(),
+            file: shard.file.clone(),
             start,
             len: len as usize,
         })
@@ -468,12 +473,20 @@ impl GgufFile {
 }
 
 /// The whole file, mapped once and shared by every window taken out of it.
-fn map_file(path: &Path) -> Result<Arc<memmap2::Mmap>, String> {
+struct ShardMap {
+    map: Arc<memmap2::Mmap>,
+    file: std::sync::Arc<std::os::unix::io::OwnedFd>,
+}
+
+fn map_file(path: &Path) -> Result<ShardMap, String> {
     let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     // The file is opened read-only, so the map cannot be written through.
     let map =
         unsafe { memmap2::Mmap::map(&file) }.map_err(|e| format!("map {}: {e}", path.display()))?;
-    Ok(Arc::new(map))
+    Ok(ShardMap {
+        map: Arc::new(map),
+        file: Arc::new(file.into()),
+    })
 }
 
 fn copy_mapped(shard: &Shard, offset: u64, out: &mut [u8]) -> Result<(), String> {
@@ -494,6 +507,7 @@ fn copy_mapped(shard: &Shard, offset: u64, out: &mut [u8]) -> Result<(), String>
 /// outlives the [`GgufFile`] it was taken from.
 pub struct Mapped {
     map: Arc<memmap2::Mmap>,
+    file: Arc<std::os::unix::io::OwnedFd>,
     start: usize,
     len: usize,
 }
@@ -510,6 +524,41 @@ impl Mapped {
     /// router already named lets that I/O overlap the upload of the expert
     /// read first. The range is the window's own bytes: advising past it would
     /// pull in the neighbouring tensor.
+    /// Fault in `[offset, offset + len)` now, blocking until the pages are
+    /// resident. WILLNEED only starts readahead; the first touch of a cold
+    /// expert still faults synchronously inside `to_vec()`. `readahead(2)`
+    /// waits for the I/O to land, so the copy that follows reads RAM.
+    pub fn readahead(&self, offset: usize, len: usize) -> std::io::Result<()> {
+        if offset.checked_add(len).is_none_or(|end| end > self.len) {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let file = self.file.as_raw_fd();
+            let start = (self.start + offset) as libc::off_t;
+            let count = len as libc::off_t;
+            while count > 0 {
+                let n = unsafe { libc::readahead(file, start, count as usize) };
+                if n == 0 {
+                    break;
+                }
+                if n < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                break;
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.willneed(offset, len)
+        }
+    }
+
     pub fn willneed(&self, offset: usize, len: usize) -> std::io::Result<()> {
         if offset.checked_add(len).is_none_or(|end| end > self.len) {
             return Err(std::io::ErrorKind::InvalidInput.into());
@@ -645,6 +694,7 @@ mod tests {
         let map = unsafe { memmap2::Mmap::map(&file).unwrap() };
         let window = Mapped {
             map: Arc::new(map),
+            file: Arc::new(file.try_clone().unwrap().into()),
             start: 100,
             len: 4000,
         };
@@ -673,6 +723,7 @@ mod tests {
         let map = unsafe { memmap2::Mmap::map(&file).unwrap() };
         let window = Mapped {
             map: Arc::new(map),
+            file: Arc::new(file.try_clone().unwrap().into()),
             start: 0,
             len: 4096,
         };

@@ -178,7 +178,7 @@ impl ExpertGroup {
                 continue;
             };
             self.map
-                .willneed(slice.offset, slice.bytes)
+                .readahead(slice.offset, slice.bytes)
                 .map_err(|e| format!("prefetch of expert {expert} failed: {e}"))?;
         }
         Ok(())

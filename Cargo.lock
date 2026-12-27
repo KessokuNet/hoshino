@@ -4124,6 +4124,7 @@ version = "0.1.0"
 dependencies = [
  "gguf-rs",
  "hoshino-num",
+ "libc",
  "memmap2",
  "serde_json",
 ]

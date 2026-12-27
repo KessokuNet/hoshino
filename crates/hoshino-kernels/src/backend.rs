@@ -1428,6 +1428,31 @@ pub fn write_bytes_at_many(arena: &Tensor<1>, items: &[(usize, &[u8])]) {
 
 /// A view of `words` f32 words of an existing buffer at a word offset.
 ///
+/// Slot view without the per-call cube-tensor conversion. `arena` is the
+/// already-converted primitive; callers that mint many views of one arena
+/// (one per expert launch) convert once and reuse, the same reason
+/// `write_bytes_at_many` exists.
+pub type ArenaCube = CubeTensor;
+
+/// Convert an arena tensor to its cube primitive once, for many views.
+pub fn arena_cube(arena: &Tensor<1>) -> CubeTensor {
+    arena
+        .clone()
+        .try_into_primitive::<burn_cubecl::Cube>()
+        .expect("arena is a cube tensor")
+}
+
+pub fn view_words_at_cube(arena: &CubeTensor, word_offset: usize, words: usize, total_bytes: u64) -> Tensor<1> {
+    let start = (word_offset * 4) as u64;
+    let mut cube = arena.clone();
+    cube.handle = cube
+        .handle
+        .clone()
+        .offset_start(start)
+        .offset_end(total_bytes.saturating_sub((word_offset * 4 + words * 4) as u64));
+    Tensor::<1>::from_primitive::<burn_cubecl::Cube>(cube)
+}
+
 pub fn view_words_at(arena: &Tensor<1>, word_offset: usize, words: usize) -> Tensor<1> {
     let mut cube: CubeTensor = arena
         .clone()

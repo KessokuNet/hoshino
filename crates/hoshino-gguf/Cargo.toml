@@ -8,3 +8,4 @@ gguf-rs = { workspace = true }
 hoshino-num = { path = "../hoshino-num" }
 serde_json = { workspace = true }
 memmap2 = "0.9.12"
+libc = "0.2"

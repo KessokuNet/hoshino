@@ -193,6 +193,16 @@ impl ExpertArena {
         self.view_at(slot)
     }
 
+    /// View like [`ExpertArena::view_of_slot`] but straight off an already-
+    /// converted arena primitive, so a layer's 24 launches convert once.
+    pub fn view_of_slot_cube(&self, cube: &backend::ArenaCube, slot: usize) -> backend::Tensor<1> {
+        backend::view_words_at_cube(cube, slot * self.slot_words, self.slot_words, self.slot_words as u64 * 4 * self.cap as u64)
+    }
+
+    pub fn arena_cube(&self) -> backend::ArenaCube {
+        backend::arena_cube(&self.buf)
+    }
+
     fn view_at(&self, slot: usize) -> backend::Tensor<1> {
         backend::view_words_at(&self.buf, slot * self.slot_words, self.slot_words)
     }
@@ -573,7 +583,9 @@ pub fn moe_ffn_device(
     }
     let device = backend::vulkan_device();
     let ys = backend::upload_f32(&device, &[0.0]);
+    let _rt = tracing::debug_span!("moe_router_t").entered();
     let router_t = f32_matvec(&device, dense, &ys, &w.router, x_t, w.n_expert, w.n_embd);
+    drop(_rt);
     // On-device top-k: the sort runs on the GPU and only the k selected ids
     // and renormalized weights come back (2k numbers, not n_expert logits).
     // Falls back to the host route() on any device-side irregularity (non-finite
@@ -597,8 +609,6 @@ pub fn moe_ffn_device(
         let router = backend::read_f32(&f32_matvec(&device, dense, &ys, &w.router, x_t, w.n_expert, w.n_embd), w.n_expert)?;
         route(&router, n_used)?
     };
-    banks.prefetch(&r.experts)?;
-
     let (shared, glyph) = {
         let _s = tracing::debug_span!("moe_shared").entered();
         shared_expert_launch(&device, dense, &ys, x_t, w)
@@ -623,6 +633,13 @@ pub fn moe_ffn_device(
         weight: f32,
     }
     let mut resolved: Vec<Resolved> = Vec::with_capacity(r.experts.len());
+    // Prefetch overlaps the fault-in with the shared-expert launches queued
+    // above (the dwell after `route()`), instead of stalling before them.
+    // Magnitude orders it the same way: issue the transfer hint, then queue
+    // independent compute while pages land.
+    let _pf = tracing::debug_span!("moe_prefetch").entered();
+    banks.prefetch(&r.experts)?;
+    drop(_pf);
     let _rs = tracing::debug_span!("moe_resolve").entered();
     let mut pending: Vec<(usize, Arc<Vec<u8>>)> = Vec::new();
     for (&expert, &weight) in r.experts.iter().zip(r.weights.iter()) {
@@ -661,6 +678,10 @@ pub fn moe_ffn_device(
         });
     }
     drop(_rs);
+    let arena_cube = arena.arena_cube();
+    let mut routed = backend::zero(backend::alloc_f32(&device, w.n_embd), w.n_embd);
+    let _ls = tracing::debug_span!("moe_launch").entered();
+    let _flush = tracing::debug_span!("moe_flush").entered();
     if !pending.is_empty() {
         let refs: Vec<(usize, &[u8])> = pending
             .iter()
@@ -668,12 +689,11 @@ pub fn moe_ffn_device(
             .collect();
         arena.flush_pending(&refs);
     }
-    let mut routed = backend::zero(backend::alloc_f32(&device, w.n_embd), w.n_embd);
-    let _ls = tracing::debug_span!("moe_launch").entered();
+    drop(_flush);
     for res in &resolved {
         let gate = launch_expert(
             res.gate_kind,
-            arena.view_of_slot(res.gate_slot),
+            arena.view_of_slot_cube(&arena_cube, res.gate_slot),
             x_t,
             &ys,
             &qx,
@@ -683,7 +703,7 @@ pub fn moe_ffn_device(
         );
         let up = launch_expert(
             res.up_kind,
-            arena.view_of_slot(res.up_slot),
+            arena.view_of_slot_cube(&arena_cube, res.up_slot),
             x_t,
             &ys,
             &qx,
@@ -695,7 +715,7 @@ pub fn moe_ffn_device(
         let (qa, qas) = q8(&device, &act, w.n_ff)?;
         let down = launch_expert(
             res.down_kind,
-            arena.view_of_slot(res.down_slot),
+            arena.view_of_slot_cube(&arena_cube, res.down_slot),
             &act,
             &ys,
             &qa,
