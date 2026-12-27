@@ -1426,6 +1426,37 @@ pub fn write_bytes_at_many(arena: &Tensor<1>, items: &[(usize, &[u8])]) {
     }
 }
 
+/// Owned form of [`write_bytes_at_many`]: the caller hands over each slice's
+/// allocation, so `from_bytes_vec` takes it without a second copy. Padding to
+/// a word multiple is the caller's job (the arena flush does it while it
+/// already owns the Vec).
+pub fn write_owned_at_many(arena: &Tensor<1>, items: Vec<(usize, Vec<u8>)>) {
+    if items.is_empty() {
+        return;
+    }
+    if items.len() == 1 {
+        let (offset, bytes) = &items[0];
+        write_bytes_at(arena, *offset, bytes);
+        return;
+    }
+    let cube: CubeTensor = arena
+        .clone()
+        .try_into_primitive::<burn_cubecl::Cube>()
+        .expect("arena is a cube tensor");
+    let total = arena.dims()[0] * 4;
+    for (offset, bytes) in items {
+        let handle = cube
+            .handle
+            .clone()
+            .offset_start(offset as u64)
+            .offset_end(total.saturating_sub(offset + bytes.len()) as u64);
+        cube.client.write(
+            &handle,
+            burn::cubecl::bytes::Bytes::from_bytes_vec(bytes),
+        );
+    }
+}
+
 /// A view of `words` f32 words of an existing buffer at a word offset.
 ///
 /// Slot view without the per-call cube-tensor conversion. `arena` is the

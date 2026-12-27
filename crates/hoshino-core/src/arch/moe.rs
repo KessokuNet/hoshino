@@ -209,7 +209,9 @@ impl ExpertArena {
 
     /// Write every pending slice of one layer in one queued pass, the way
     /// Magnitude batches a transfer run: one conversion, then one write per
-    /// region, in order, before any matvec of the layer reads them.
+    /// region, in order, before any matvec of the layer reads them. Padding
+    /// happens here where the Vec is already owned, so the queue write takes
+    /// the allocation instead of copying it a second time.
     fn flush_pending(&self, pending: &[(usize, &[u8])]) {
         let owned: Vec<(usize, Vec<u8>)> = pending
             .iter()
@@ -219,9 +221,7 @@ impl ExpertArena {
                 (*offset, padded)
             })
             .collect();
-        let refs: Vec<(usize, &[u8])> =
-            owned.iter().map(|(o, b)| (*o, b.as_slice())).collect();
-        backend::write_bytes_at_many(&self.buf, &refs);
+        backend::write_owned_at_many(&self.buf, owned);
     }
 }
 

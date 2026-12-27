@@ -15,3 +15,4 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 blake3 = { workspace = true }
 cubecl-common = { workspace = true }
+rayon = { workspace = true }

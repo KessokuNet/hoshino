@@ -173,15 +173,19 @@ impl ExpertGroup {
     /// the kernel's to ignore, but a range outside the mapping is a bug in
     /// the slice math and comes back as an error.
     pub fn prefetch(&self, experts: &[usize]) -> Result<(), String> {
-        for &expert in experts {
+        use rayon::prelude::*;
+        // Faults are disk waits; eight experts in series pay eight latencies.
+        // Independent windows readahead in parallel, the faults overlap the
+        // shared-expert launches already queued ahead of this call.
+        experts.par_iter().try_for_each(|&expert| -> Result<(), String> {
             let Some(slice) = self.slice(expert) else {
-                continue;
+                return Ok(());
             };
             self.map
                 .readahead(slice.offset, slice.bytes)
                 .map_err(|e| format!("prefetch of expert {expert} failed: {e}"))?;
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Pin one expert's pages so a later fault stays resident.

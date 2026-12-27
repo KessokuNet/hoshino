@@ -4114,6 +4114,7 @@ dependencies = [
  "hoshino-kernels",
  "hoshino-num",
  "hoshino-text",
+ "rayon",
  "serde_json",
  "tracing",
 ]
