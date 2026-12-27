@@ -2028,6 +2028,22 @@ fn bytes_words(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+/// The 2 KiB SignSwap base table, uploaded once per client. Re-uploading it
+/// on every EQ expert matvec added a small transfer to each launch in the
+/// busiest loop.
+fn eq_tab(client: &Client) -> Handle {
+    static CACHE: OnceLock<Mutex<HashMap<ServiceId, Handle>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = client.service_id();
+    if let Some(h) = cache.lock().unwrap().get(&key) {
+        return h.clone();
+    }
+    let base_bytes: Vec<u8> = hoshino_num::EQ_BASE.iter().map(|&v| v as u8).collect();
+    let h = client.create_from_slice(&base_bytes);
+    cache.lock().unwrap().insert(key, h.clone());
+    h
+}
+
 fn iq_tables(client: &Client, kind: u32) -> IqTableSet {
     static CACHE: OnceLock<Mutex<HashMap<(ServiceId, u32), IqTableSet>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -2215,11 +2231,7 @@ fn launch_matvec(
             }
             QuantFormat::EQ1 | QuantFormat::EQ2 | QuantFormat::EQ3 | QuantFormat::EQ4
             | QuantFormat::EQ6 | QuantFormat::EQ8 => {
-                let base_bytes: Vec<u8> = hoshino_num::EQ_BASE
-                    .iter()
-                    .map(|&v| v as u8)
-                    .collect();
-                let tab = client.create_from_slice(&base_bytes);
+                let tab = eq_tab(client);
                 matvec_eq::launch(
                     client,
                     count,
