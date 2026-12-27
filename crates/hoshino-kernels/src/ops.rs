@@ -1999,7 +1999,7 @@ fn iq_chunk_dot(
     grid64: &[u32],
     grid32: &[u32],
     signs: &[u32],
-    vals: &[f32],
+    vals: &Shared<[f32]>,
 ) -> f32 {
     if kind == 16u32 {
         iq2_xxs_chunk(w, base, chunk, y, ys, xbase, grid64, signs)
@@ -2034,6 +2034,11 @@ pub fn matvec_iq(
     block_bytes: usize,
 ) {
     let tid = UNIT_POS_X as usize;
+    let mut svals = Shared::<[f32]>::new_slice(16usize);
+    if tid < 16usize {
+        svals[tid] = vals[tid];
+    }
+    sync_cube();
     let lane = tid % 64usize;
     let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
         * ROWS_PER_GROUP
@@ -2052,8 +2057,8 @@ pub fn matvec_iq(
             let off0 = base0 + b * block_bytes;
             let off1 = base1 + b * block_bytes;
             let x = b * 256usize + chunk * 32usize;
-            acc0 += iq_chunk_dot(w, off0, chunk, y, ys, x, kind, grid64, grid32, signs, vals);
-            acc1 += iq_chunk_dot(w, off1, chunk, y, ys, x, kind, grid64, grid32, signs, vals);
+            acc0 += iq_chunk_dot(w, off0, chunk, y, ys, x, kind, grid64, grid32, signs, &svals);
+            acc1 += iq_chunk_dot(w, off1, chunk, y, ys, x, kind, grid64, grid32, signs, &svals);
             b += 8usize;
         }
         let s0 = plane_sum(acc0);
@@ -2090,6 +2095,11 @@ pub fn matvec_iq_slots(
     act_stride: usize,
 ) {
     let tid = UNIT_POS_X as usize;
+    let mut svals = Shared::<[f32]>::new_slice(16usize);
+    if tid < 16usize {
+        svals[tid] = vals[tid];
+    }
+    sync_cube();
     let lane = tid % 64usize;
     let row_all = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
         * ROWS_PER_GROUP
@@ -2115,8 +2125,8 @@ pub fn matvec_iq_slots(
         let mut b = lane / 8usize;
         while b < nb {
             let x = act + b * 256usize + chunk * 32usize;
-            acc0 += iq_chunk_dot(w, base0 + b * block_bytes, chunk, y, ys, x, kind, grid64, grid32, signs, vals);
-            acc1 += iq_chunk_dot(w, base1 + b * block_bytes, chunk, y, ys, x, kind, grid64, grid32, signs, vals);
+            acc0 += iq_chunk_dot(w, base0 + b * block_bytes, chunk, y, ys, x, kind, grid64, grid32, signs, &svals);
+            acc1 += iq_chunk_dot(w, base1 + b * block_bytes, chunk, y, ys, x, kind, grid64, grid32, signs, &svals);
             b += 8usize;
         }
         let s0 = plane_sum(acc0);

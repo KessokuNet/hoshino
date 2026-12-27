@@ -340,7 +340,7 @@ pub fn iq4_xs_chunk(
     y: &[Vector<i32, Const<4>>],
     ys: &[f32],
     xbase: usize,
-    vals: &[f32],
+    vals: &Shared<[f32]>,
 ) -> f32 {
     let d = f16_word_at(w, base);
     let sc_h = iq_u16(w, base + 2usize);
