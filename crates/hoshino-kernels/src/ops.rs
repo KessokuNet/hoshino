@@ -1334,6 +1334,83 @@ pub fn attn_output(
     }
 }
 
+/// Paged attention scores: like [`attn_scores`], but the key row for position
+/// `t` comes through the block table (`table[t / block_tokens]` is the
+/// physical slot; slot `s` holds tokens `[s*B, (s+1)*B)`). PagedAttention,
+/// Kwon et al., arXiv:2309.06180.
+#[cube(launch)]
+pub fn attn_scores_paged(
+    q: &[f32],
+    kcache: &[f32],
+    scores: &mut [f32],
+    table: &[u32],
+    n_heads: usize,
+    n_kv: usize,
+    head_dim: usize,
+    seq_len: usize,
+    ctx: usize,
+    scale: f32,
+    t0: usize,
+    block_tokens: usize,
+) {
+    let t = CUBE_POS_X as usize;
+    let h = CUBE_POS_Y as usize;
+    let lane = UNIT_POS_X as usize;
+    if h < n_heads && t < seq_len {
+        if t >= t0 {
+            let kh = h / (n_heads / n_kv);
+            let slot = table[t / block_tokens] as usize;
+            let off = t % block_tokens;
+            let kbase = (slot * block_tokens + off) * n_kv * head_dim + kh * head_dim;
+            let mut acc = 0.0f32;
+            let mut d = lane;
+            while d < head_dim {
+                acc += q[h * head_dim + d] * kcache[kbase + d];
+                d += 64usize;
+            }
+            let s = plane_sum(acc);
+            if lane == 0usize {
+                scores[h * ctx + t] = s * scale;
+            }
+        }
+    }
+}
+
+/// Paged attention output: `scores * vcache` addressed through the block
+/// table, matching [`attn_scores_paged`].
+#[cube(launch)]
+pub fn attn_output_paged(
+    scores: &[f32],
+    vcache: &[f32],
+    out: &mut [f32],
+    table: &[u32],
+    n_heads: usize,
+    n_kv: usize,
+    head_dim: usize,
+    seq_len: usize,
+    ctx: usize,
+    t0: usize,
+    block_tokens: usize,
+) {
+    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let total = n_heads * head_dim;
+    if i < total {
+        let h = i / head_dim;
+        let d = i % head_dim;
+        let kh = h / (n_heads / n_kv);
+        let mut acc = 0.0f32;
+        let mut t = t0;
+        while t < seq_len {
+            let slot = table[t / block_tokens] as usize;
+            let off = t % block_tokens;
+            let vbase = (slot * block_tokens + off) * n_kv * head_dim + kh * head_dim + d;
+            acc += scores[h * ctx + t] * vcache[vbase];
+            t += 1usize;
+        }
+        out[i] = acc;
+    }
+}
+
 #[cube(launch)]
 pub fn attn_gate(attn: &[f32], qfull: &[f32], out: &mut [f32], n_heads: usize, head_dim: usize) {
     let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
@@ -3130,6 +3207,83 @@ impl Ops {
                 seq_len,
                 ctx,
                 t0,
+            );
+        }
+    }
+
+    /// Paged attention scores: keys read through `table` (logical block ->
+    /// physical slot). `ctx` is the capacity in tokens (`slots * block_tokens`).
+    pub fn attn_scores_paged(
+        client: &Client,
+        q: &Handle,
+        kcache: &Handle,
+        scores: &Handle,
+        table: &Handle,
+        n_heads: usize,
+        n_kv: usize,
+        head_dim: usize,
+        seq_len: usize,
+        ctx: usize,
+        scale: f32,
+        t0: usize,
+        block_tokens: usize,
+    ) {
+        let count = CubeCount::Static(seq_len as u32, n_heads as u32, 1);
+        let block = CubeDim::new_1d(64);
+        unsafe {
+            attn_scores_paged::launch(
+                client,
+                count,
+                block,
+                arg(q, n_heads * head_dim),
+                arg(kcache, ctx * n_kv * head_dim),
+                arg(scores, n_heads * ctx),
+                arg(table, 0),
+                n_heads,
+                n_kv,
+                head_dim,
+                seq_len,
+                ctx,
+                scale,
+                t0,
+                block_tokens,
+            );
+        }
+    }
+
+    /// Paged attention output: `scores * vcache` through `table`.
+    pub fn attn_output_paged(
+        client: &Client,
+        scores: &Handle,
+        vcache: &Handle,
+        out: &Handle,
+        table: &Handle,
+        n_heads: usize,
+        n_kv: usize,
+        head_dim: usize,
+        seq_len: usize,
+        ctx: usize,
+        t0: usize,
+        block_tokens: usize,
+    ) {
+        let total = n_heads * head_dim;
+        let (count, block) = grid(total);
+        unsafe {
+            attn_output_paged::launch(
+                client,
+                count,
+                block,
+                arg(scores, n_heads * ctx),
+                arg(vcache, ctx * n_kv * head_dim),
+                arg(out, total),
+                arg(table, 0),
+                n_heads,
+                n_kv,
+                head_dim,
+                seq_len,
+                ctx,
+                t0,
+                block_tokens,
             );
         }
     }

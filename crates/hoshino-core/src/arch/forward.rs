@@ -45,10 +45,11 @@ enum PageLoc {
 
 /// One attention layer's keys and values.
 ///
-/// The block table maps each logical page to a hot page or a spilled page.
-/// Opening a page past [`HOT_PAGES`] moves the oldest hot page into the spill
-/// list. Both lists are host memory today: the score loop has no device
-/// kernel, so a spilled page is still attended, just not in the hot list.
+/// Host pages are the fallback path (indexer keep-sets and the parity test)
+/// and the snapshot mirror; the device path stores the same sequence in
+/// [`crate::kv::PagedKv`] blocks addressed by a block table (arXiv:2309.06180).
+/// `dev` is created on first device-path use; `tokens` is the sequence
+/// length on whichever path is active.
 struct KvCache {
     row: usize,
     page_tokens: usize,
@@ -60,6 +61,7 @@ struct KvCache {
     table: Vec<PageLoc>,
     live_hot: usize,
     tokens: usize,
+    dev: Option<crate::kv::PagedKv>,
 }
 
 impl KvCache {
@@ -79,6 +81,7 @@ impl KvCache {
             table: Vec::new(),
             live_hot: 0,
             tokens: 0,
+            dev: None,
         }
     }
 
@@ -102,6 +105,9 @@ impl KvCache {
         self.table.clear();
         self.live_hot = 0;
         self.tokens = 0;
+        if let Some(dev) = &mut self.dev {
+            dev.clear();
+        }
     }
 
     fn push(&mut self, k: &[f32], v: &[f32]) {
@@ -160,9 +166,8 @@ impl KvCache {
         }
     }
 
-    /// Token-major rows, spilled pages included. The prefix snapshot stores
-    /// this, not the block table.
-    fn flat(&self) -> (Vec<f32>, Vec<f32>) {
+    /// Host pages flattened to token-major rows (the fallback path's view).
+    fn flat_host(&self) -> (Vec<f32>, Vec<f32>) {
         let mut k = Vec::with_capacity(self.tokens * self.row);
         let mut v = Vec::with_capacity(self.tokens * self.row);
         for t in 0..self.tokens {
@@ -174,7 +179,33 @@ impl KvCache {
         (k, v)
     }
 
+    /// Token-major rows, spilled pages included. The prefix snapshot stores
+    /// this, not the block table. When the device store is the active path,
+    /// read it back in logical order through its block table.
+    fn flat(&self) -> (Vec<f32>, Vec<f32>) {
+        if let Some(dev) = &self.dev {
+            if dev.tokens() > 0 {
+                if let Ok((k, v)) = dev.flatten() {
+                    return (k, v);
+                }
+            }
+        }
+        self.flat_host()
+    }
+
     fn load_flat(&mut self, k: &[f32], v: &[f32]) {
+        if let Some(dev) = &mut self.dev {
+            if dev.load_flat(k, v).is_ok() {
+                self.hot_k.clear();
+                self.hot_v.clear();
+                self.spill_k.clear();
+                self.spill_v.clear();
+                self.table.clear();
+                self.live_hot = 0;
+                self.tokens = k.len() / self.row;
+                return;
+            }
+        }
         let page = self.page_tokens;
         let budget = self.hot_budget;
         let row = self.row;
@@ -813,6 +844,15 @@ impl IndexerWeights {
     }
 }
 
+/// Paged KV VRAM budget in bytes over all attention layers; the per-layer
+/// slot pool is `slots_per_layer(budget, layers, kv_rows)`.
+fn kv_vram_bytes() -> usize {
+    std::env::var("HOSHINO_KV_VRAM_BYTES")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(64 << 20)
+}
+
 fn attention(
     x: &[f32],
     w: &AttnWeights,
@@ -865,6 +905,105 @@ fn attention_tensor(
     let kv_rows = hp.kv_rows();
     let device = backend::vulkan_device();
     let ys = backend::upload_f32(&device, &[0.0]);
+    let n = pos + 1;
+    let full_keep = keep.is_none_or(|k| k.len() == n);
+    if full_keep {
+        // Device paged path (arXiv:2309.06180): KV goes into block-table
+        // slots and attention reads through the block table; no host sync.
+        if cache.dev.is_none() {
+            let attn_layers = hp.recurrent.iter().filter(|r| !**r).count().max(1);
+            let slots = crate::kv::slots_per_layer(kv_vram_bytes(), attn_layers, kv_rows);
+            let mut dev = crate::kv::PagedKv::new(&device, kv_rows, slots);
+            if cache.tokens > 0 {
+                let (k, v) = cache.flat_host();
+                dev.load_flat(&k, &v)?;
+            }
+            cache.dev = Some(dev);
+        }
+        let qg = f32_matvec(&device, dense, &ys, &w.q_gate, x_t, 2 * q_rows, hp.n_embd);
+        let qn = backend::rope_tail_apply(
+            backend::rms_norm_heads(
+                qg.clone(),
+                dense.get(&device, &w.q_norm),
+                backend::alloc_f32(&device, q_rows),
+                hp.n_head,
+                hp.head_dim,
+                2 * hp.head_dim,
+                hp.eps,
+            ),
+            hp.n_head,
+            hp.head_dim,
+            hp.rope_dim,
+            pos,
+            hp.rope_base,
+        );
+        let kn = backend::rope_tail_apply(
+            backend::rms_norm_heads(
+                f32_matvec(&device, dense, &ys, &w.k, x_t, kv_rows, hp.n_embd),
+                dense.get(&device, &w.k_norm),
+                backend::alloc_f32(&device, kv_rows),
+                hp.n_kv,
+                hp.head_dim,
+                hp.head_dim,
+                hp.eps,
+            ),
+            hp.n_kv,
+            hp.head_dim,
+            hp.rope_dim,
+            pos,
+            hp.rope_base,
+        );
+        let v_t = f32_matvec(&device, dense, &ys, &w.v, x_t, kv_rows, hp.n_embd);
+        let dev = cache.dev.as_mut().expect("dev kv");
+        dev.push(kn, v_t, pos, hp.n_kv, hp.head_dim)?;
+        cache.tokens = n;
+        let cap = dev.capacity_tokens();
+        let scale = 1.0f32 / (hp.head_dim as f32).sqrt();
+        let scores = backend::attn_scores_paged(
+            qn,
+            dev.k_dev(),
+            backend::alloc_f32(&device, hp.n_head * cap),
+            dev.table_dev(),
+            hp.n_head,
+            hp.n_kv,
+            hp.head_dim,
+            n,
+            cap,
+            scale,
+            0,
+            dev.block_tokens(),
+        );
+        let scores = backend::attn_softmax(scores, hp.n_head, n, cap, 0);
+        let raw = backend::attn_output_paged(
+            scores,
+            dev.v_dev(),
+            backend::alloc_f32(&device, q_rows),
+            dev.table_dev(),
+            hp.n_head,
+            hp.n_kv,
+            hp.head_dim,
+            n,
+            cap,
+            0,
+            dev.block_tokens(),
+        );
+        let gated = backend::attn_gate(
+            raw,
+            qg,
+            backend::alloc_f32(&device, q_rows),
+            hp.n_head,
+            hp.head_dim,
+        );
+        return Ok(f32_matvec(&device, dense, &ys, &w.out, &gated, hp.n_embd, q_rows));
+    }
+    // Partial keep-set: the host scoring path needs the host pages. If the
+    // device store was active, export it once and continue on the host.
+    if let Some(dev) = cache.dev.take() {
+        if dev.tokens() > 0 {
+            let (k, v) = dev.flatten()?;
+            cache.load_flat(&k, &v);
+        }
+    }
     // Norm and tail-RoPE stay on the device (rope_tail_apply); the host loop
     // in cached_context only scores. q_gate is split host-side (interleaved
     // per head), then q/gate/k/v ride back in ONE packed sync instead of

@@ -365,6 +365,47 @@ pub trait Backend: burn::backend::Backend {
         unimplemented!("attn_output runs on the cube backend")
     }
 
+    #[fusion(dtype = scores, shape = scores)]
+    fn attn_scores_paged(
+        q: FloatTensor<Self>,
+        kcache: FloatTensor<Self>,
+        scores: FloatTensor<Self>,
+        table: FloatTensor<Self>,
+        n_heads: usize,
+        n_kv: usize,
+        head_dim: usize,
+        seq_len: usize,
+        ctx: usize,
+        scale: f32,
+        t0: usize,
+        block_tokens: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (
+            q, kcache, scores, table, n_heads, n_kv, head_dim, seq_len, ctx, scale, t0, block_tokens,
+        );
+        unimplemented!("attn_scores_paged runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
+    fn attn_output_paged(
+        scores: FloatTensor<Self>,
+        vcache: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        table: FloatTensor<Self>,
+        n_heads: usize,
+        n_kv: usize,
+        head_dim: usize,
+        seq_len: usize,
+        ctx: usize,
+        t0: usize,
+        block_tokens: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (
+            scores, vcache, out, table, n_heads, n_kv, head_dim, seq_len, ctx, t0, block_tokens,
+        );
+        unimplemented!("attn_output_paged runs on the cube backend")
+    }
+
     #[fusion(dtype = out, shape = out)]
     fn attn_cubek(
         q: FloatTensor<Self>,
@@ -1036,6 +1077,68 @@ impl Backend for CubeBackend {
         out
     }
 
+    fn attn_scores_paged(
+        q: FloatTensor<Self>,
+        kcache: FloatTensor<Self>,
+        scores: FloatTensor<Self>,
+        table: FloatTensor<Self>,
+        n_heads: usize,
+        n_kv: usize,
+        head_dim: usize,
+        seq_len: usize,
+        ctx: usize,
+        scale: f32,
+        t0: usize,
+        block_tokens: usize,
+    ) -> FloatTensor<Self> {
+        Ops::attn_scores_paged(
+            &scores.client,
+            &q.handle,
+            &kcache.handle,
+            &scores.handle,
+            &table.handle,
+            n_heads,
+            n_kv,
+            head_dim,
+            seq_len,
+            ctx,
+            scale,
+            t0,
+            block_tokens,
+        );
+        scores
+    }
+
+    fn attn_output_paged(
+        scores: FloatTensor<Self>,
+        vcache: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        table: FloatTensor<Self>,
+        n_heads: usize,
+        n_kv: usize,
+        head_dim: usize,
+        seq_len: usize,
+        ctx: usize,
+        t0: usize,
+        block_tokens: usize,
+    ) -> FloatTensor<Self> {
+        Ops::attn_output_paged(
+            &out.client,
+            &scores.handle,
+            &vcache.handle,
+            &out.handle,
+            &table.handle,
+            n_heads,
+            n_kv,
+            head_dim,
+            seq_len,
+            ctx,
+            t0,
+            block_tokens,
+        );
+        out
+    }
+
     fn attn_cubek(
         q: FloatTensor<Self>,
         kcache: FloatTensor<Self>,
@@ -1388,6 +1491,13 @@ pub fn upload_f32(device: &burn::tensor::Device, values: &[f32]) -> Tensor<1> {
         burn::tensor::TensorData::new(values.to_vec(), [values.len()]),
         device,
     )
+}
+
+/// Host u32 table uploaded as f32 bits; kernels read it back as `&[u32]`
+/// (the same bit layout [`write_u32`] uses).
+pub fn upload_u32(device: &burn::tensor::Device, values: &[u32]) -> Tensor<1> {
+    let bits: Vec<f32> = values.iter().copied().map(f32::from_bits).collect();
+    upload_f32(device, &bits)
 }
 
 /// Raw bytes as an f32-aligned buffer. The extra pad is the spare word the
@@ -1967,6 +2077,67 @@ pub fn attn_output(
         seq_len,
         ctx,
         t0,
+    ))
+}
+
+/// Paged attention scores: keys addressed through `table` (logical block ->
+/// physical slot), `ctx` is the capacity in tokens (`slots * block_tokens`).
+pub fn attn_scores_paged(
+    q: Tensor<1>,
+    kcache: Tensor<1>,
+    scores: Tensor<1>,
+    table: Tensor<1>,
+    n_heads: usize,
+    n_kv: usize,
+    head_dim: usize,
+    seq_len: usize,
+    ctx: usize,
+    scale: f32,
+    t0: usize,
+    block_tokens: usize,
+) -> Tensor<1> {
+    float(Dispatch::attn_scores_paged(
+        q.into_dispatch(),
+        kcache.into_dispatch(),
+        scores.into_dispatch(),
+        table.into_dispatch(),
+        n_heads,
+        n_kv,
+        head_dim,
+        seq_len,
+        ctx,
+        scale,
+        t0,
+        block_tokens,
+    ))
+}
+
+/// Paged attention output: `scores * vcache` through `table`.
+pub fn attn_output_paged(
+    scores: Tensor<1>,
+    vcache: Tensor<1>,
+    out: Tensor<1>,
+    table: Tensor<1>,
+    n_heads: usize,
+    n_kv: usize,
+    head_dim: usize,
+    seq_len: usize,
+    ctx: usize,
+    t0: usize,
+    block_tokens: usize,
+) -> Tensor<1> {
+    float(Dispatch::attn_output_paged(
+        scores.into_dispatch(),
+        vcache.into_dispatch(),
+        out.into_dispatch(),
+        table.into_dispatch(),
+        n_heads,
+        n_kv,
+        head_dim,
+        seq_len,
+        ctx,
+        t0,
+        block_tokens,
     ))
 }
 

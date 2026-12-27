@@ -2,6 +2,7 @@ pub mod arch;
 pub mod buffer;
 pub mod expert;
 pub mod experts;
+pub mod kv;
 pub mod prefix;
 mod resident;
 pub mod sample;
