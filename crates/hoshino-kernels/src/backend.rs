@@ -191,6 +191,19 @@ pub trait Backend: burn::backend::Backend {
         unimplemented!("rope_apply runs on the cube backend")
     }
 
+    #[fusion(dtype = x, shape = x)]
+    fn rope_tail_apply(
+        x: FloatTensor<Self>,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos: usize,
+        freq_base: f32,
+    ) -> FloatTensor<Self> {
+        let _ = (x, n_heads, head_dim, rope_dim, pos, freq_base);
+        unimplemented!("rope_tail_apply runs on the cube backend")
+    }
+
     #[fusion(dtype = ids, shape = ids)]
     fn set_id(ids: FloatTensor<Self>, ids_len: usize, pos: usize, val: u32) -> FloatTensor<Self> {
         let _ = (ids, ids_len, pos, val);
@@ -802,6 +815,20 @@ impl Backend for CubeBackend {
         freq_base: f32,
     ) -> FloatTensor<Self> {
         Ops::rope_apply(
+            &x.client, &x.handle, n_heads, head_dim, rope_dim, pos, freq_base,
+        );
+        x
+    }
+
+    fn rope_tail_apply(
+        x: FloatTensor<Self>,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos: usize,
+        freq_base: f32,
+    ) -> FloatTensor<Self> {
+        Ops::rope_tail_apply(
             &x.client, &x.handle, n_heads, head_dim, rope_dim, pos, freq_base,
         );
         x
@@ -1718,6 +1745,25 @@ pub fn rope_apply(
     freq_base: f32,
 ) -> Tensor<1> {
     float(Dispatch::rope_apply(
+        x.into_dispatch(),
+        n_heads,
+        head_dim,
+        rope_dim,
+        pos,
+        freq_base,
+    ))
+}
+
+/// Tail-layout RoPE on the device, see `rope_tail_apply` in ops.
+pub fn rope_tail_apply(
+    x: Tensor<1>,
+    n_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    pos: usize,
+    freq_base: f32,
+) -> Tensor<1> {
+    float(Dispatch::rope_tail_apply(
         x.into_dispatch(),
         n_heads,
         head_dim,

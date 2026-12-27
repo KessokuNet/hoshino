@@ -1185,6 +1185,41 @@ pub fn rope_apply(
     }
 }
 
+/// Tail-layout RoPE (qwen4exp): adjacent pairs at the tail of each head,
+/// `[nope, rope)` with pair `p` at `nope + 2p`, `nope + 2p + 1`. Same theta
+/// schedule as [`rope_apply`]; the pairing/offset differ, so the kernels
+/// stay separate rather than sharing a wrong-layout rotation.
+#[cube(launch)]
+pub fn rope_tail_apply(
+    x: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    pos: usize,
+    freq_base: f32,
+) {
+    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let pairs = rope_dim / 2usize;
+    let total = n_heads * pairs;
+    if i < total {
+        let h = i / pairs;
+        let p = i % pairs;
+        let nope = head_dim - rope_dim;
+        let base = h * head_dim + nope + 2usize * p;
+        let theta = f32::cast_from(pos)
+            / f32::powf(
+                freq_base,
+                2.0f32 * f32::cast_from(p) / f32::cast_from(rope_dim),
+            );
+        let c = f32::cos(theta);
+        let s = f32::sin(theta);
+        let x0 = x[base];
+        let x1 = x[base + 1usize];
+        x[base] = x0 * c - x1 * s;
+        x[base + 1usize] = x0 * s + x1 * c;
+    }
+}
+
 #[cube(launch)]
 pub fn kv_store(
     k: &[f32],
@@ -2942,6 +2977,32 @@ impl Ops {
         let (count, block) = grid(total);
         unsafe {
             rope_apply::launch(
+                client,
+                count,
+                block,
+                arg(x, n_heads * head_dim),
+                n_heads,
+                head_dim,
+                rope_dim,
+                pos,
+                freq_base,
+            );
+        }
+    }
+
+    pub fn rope_tail_apply(
+        client: &Client,
+        x: &Handle,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos: usize,
+        freq_base: f32,
+    ) {
+        let total = n_heads * (rope_dim / 2);
+        let (count, block) = grid(total);
+        unsafe {
+            rope_tail_apply::launch(
                 client,
                 count,
                 block,

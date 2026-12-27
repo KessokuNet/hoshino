@@ -856,36 +856,63 @@ fn attention_tensor(
     dense: &mut DenseCache,
 ) -> Result<backend::Tensor<1>, String> {
     let q_rows = hp.q_rows();
+    let kv_rows = hp.kv_rows();
     let device = backend::vulkan_device();
     let ys = backend::upload_f32(&device, &[0.0]);
+    // Norm and tail-RoPE stay on the device (rope_tail_apply); the host loop
+    // in cached_context only scores. q_gate is split host-side (interleaved
+    // per head), then q/gate/k/v ride back in ONE packed sync instead of
+    // five: packed = [q_normed_rope | gate | k_normed_rope | v].
     let qg = f32_matvec(&device, dense, &ys, &w.q_gate, x_t, 2 * q_rows, hp.n_embd);
     let q_gate = backend::read_f32(&qg, 2 * q_rows)?;
     let (q, gate) = split_q_gate(&q_gate, hp);
-    let k_t = f32_matvec(&device, dense, &ys, &w.k, x_t, hp.kv_rows(), hp.n_embd);
-    let v_t = f32_matvec(&device, dense, &ys, &w.v, x_t, hp.kv_rows(), hp.n_embd);
-    let k = backend::read_f32(&k_t, hp.kv_rows())?;
-    let v = backend::read_f32(&v_t, hp.kv_rows())?;
-    let qn = backend::rms_norm_heads(
-        backend::upload_f32(&device, &q),
-        dense.get(&device, &w.q_norm),
-        backend::alloc_f32(&device, q_rows),
+    let qn = backend::rope_tail_apply(
+        backend::rms_norm_heads(
+            backend::upload_f32(&device, &q),
+            dense.get(&device, &w.q_norm),
+            backend::alloc_f32(&device, q_rows),
+            hp.n_head,
+            hp.head_dim,
+            hp.head_dim,
+            hp.eps,
+        ),
         hp.n_head,
         hp.head_dim,
-        hp.head_dim,
-        hp.eps,
+        hp.rope_dim,
+        pos,
+        hp.rope_base,
     );
-    let kn = backend::rms_norm_heads(
-        backend::upload_f32(&device, &k),
-        dense.get(&device, &w.k_norm),
-        backend::alloc_f32(&device, hp.kv_rows()),
+    let kn = backend::rope_tail_apply(
+        backend::rms_norm_heads(
+            f32_matvec(&device, dense, &ys, &w.k, x_t, kv_rows, hp.n_embd),
+            dense.get(&device, &w.k_norm),
+            backend::alloc_f32(&device, kv_rows),
+            hp.n_kv,
+            hp.head_dim,
+            hp.head_dim,
+            hp.eps,
+        ),
         hp.n_kv,
         hp.head_dim,
-        hp.head_dim,
-        hp.eps,
+        hp.rope_dim,
+        pos,
+        hp.rope_base,
     );
-    let q = backend::read_f32(&qn, q_rows)?;
-    let k = backend::read_f32(&kn, hp.kv_rows())?;
-    let ctx = cached_context(q, k, &v, &gate, cache, hp, pos, keep)?;
+    let v_t = f32_matvec(&device, dense, &ys, &w.v, x_t, kv_rows, hp.n_embd);
+    let gate_t = backend::upload_f32(&device, &gate);
+    // One packed staging buffer, one sync: [qn | gate | kn | v].
+    let packed = backend::alloc_f32(&device, q_rows + q_rows + kv_rows + kv_rows);
+    let _ = backend::copy_f32(qn, 0, packed.clone(), 0, q_rows);
+    let _ = backend::copy_f32(gate_t, 0, packed.clone(), q_rows, q_rows);
+    let _ = backend::copy_f32(kn, 0, packed.clone(), 2 * q_rows, kv_rows);
+    let _ = backend::copy_f32(v_t, 0, packed.clone(), 2 * q_rows + kv_rows, kv_rows);
+    let all = backend::read_f32(&packed, 2 * q_rows + 2 * kv_rows)?;
+    let q = all[..q_rows].to_vec();
+    let k = all[2 * q_rows..2 * q_rows + kv_rows].to_vec();
+    let v = all[2 * q_rows + kv_rows..].to_vec();
+    // cached_context applies rope_tail again; pass rope_dim=0 semantics by
+    // routing through the no-rope path: q/k are already rotated.
+    let ctx = cached_context_norope(q, k, &v, &gate, cache, hp, pos, keep)?;
     let ctx_t = backend::upload_f32(&device, &ctx);
     Ok(f32_matvec(&device, dense, &ys, &w.out, &ctx_t, hp.n_embd, q_rows))
 }
@@ -917,6 +944,63 @@ fn split_q_gate(q_gate: &[f32], hp: &Hparams) -> (Vec<f32>, Vec<f32>) {
             .copy_from_slice(&q_gate[src + hp.head_dim..src + 2 * hp.head_dim]);
     }
     (q, gate)
+}
+
+/// `cached_context` for q/k already rotated on the device: appends to the
+/// KV cache and scores, without re-applying rope_tail.
+fn cached_context_norope(
+    q: Vec<f32>,
+    k: Vec<f32>,
+    v: &[f32],
+    gate: &[f32],
+    cache: &mut KvCache,
+    hp: &Hparams,
+    pos: usize,
+    keep: Option<&[usize]>,
+) -> Result<Vec<f32>, String> {
+    let q_rows = hp.q_rows();
+    cache.push(&k, v);
+    let tokens = cache.tokens();
+    let scale = 1.0 / (hp.head_dim as f32).sqrt();
+    let group = hp.n_head / hp.n_kv;
+    let mut attend = vec![true; tokens];
+    if let Some(keep) = keep {
+        attend.fill(false);
+        for &t in keep {
+            if t >= tokens {
+                return Err(format!("indexer kept token {t} of {tokens}"));
+            }
+            attend[t] = true;
+        }
+    }
+    let mut ctx = vec![0.0f32; q_rows];
+    for h in 0..hp.n_head {
+        let kv = h / group;
+        let mut scores = vec![0.0f32; tokens];
+        for t in 0..tokens {
+            if !attend[t] {
+                scores[t] = f32::NEG_INFINITY;
+                continue;
+            }
+            let mut dot = 0.0f32;
+            for d in 0..hp.head_dim {
+                dot += q[h * hp.head_dim + d] * cache.k_at(t, kv * hp.head_dim + d);
+            }
+            scores[t] = dot * scale;
+        }
+        softmax(&mut scores);
+        for d in 0..hp.head_dim {
+            let mut acc = 0.0f32;
+            for t in 0..tokens {
+                acc += scores[t] * cache.v_at(t, kv * hp.head_dim + d);
+            }
+            ctx[h * hp.head_dim + d] = acc;
+        }
+    }
+    for i in 0..q_rows {
+        ctx[i] *= sigmoid(gate[i]);
+    }
+    Ok(ctx)
 }
 
 /// RoPE, append the new key and value, then the masked scores and the output
