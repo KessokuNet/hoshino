@@ -640,6 +640,7 @@ impl Trunk {
     ) -> Result<backend::Tensor<1>, String> {
         let device = backend::vulkan_device();
         if let Some(ple) = &self.ple[layer] {
+            let _pl = tracing::debug_span!("ple").entered();
             // The n-gram embedding gathers rows on the host, so this one layer
             // crosses back for its block and returns to the device after.
             let mut res = backend::read_f32(&res_t, self.hp.hc_width())?;
@@ -661,14 +662,17 @@ impl Trunk {
                 .as_ref()
                 .expect("an attention layer has its weights");
             let keep = match &self.indexer[layer] {
-                Some(ix) => Some(ix.select_tensor(
-                    &attn_dst,
-                    &mut state.idx_k[layer],
-                    &mut state.idx_pos[layer],
-                    pos,
-                    &self.hp,
-                    &mut self.dense,
-                )?),
+                Some(ix) => {
+                    let _ix = tracing::debug_span!("indexer").entered();
+                    Some(ix.select_tensor(
+                        &attn_dst,
+                        &mut state.idx_k[layer],
+                        &mut state.idx_pos[layer],
+                        pos,
+                        &self.hp,
+                        &mut self.dense,
+                    )?)
+                }
                 None => None,
             };
             attention_tensor(
@@ -681,7 +685,10 @@ impl Trunk {
                 &mut self.dense,
             )?
         };
-        res_t = combine_tensor(res_t, &sub, &attn_inject, self.hp.hc, self.hp.n_embd);
+        res_t = {
+            let _c = tracing::debug_span!("combine").entered();
+            combine_tensor(res_t, &sub, &attn_inject, self.hp.hc, self.hp.n_embd)
+        };
 
         let (ffn_dst, ffn_inject) = mix_tensor(&res_t, &self.hc_ffn[layer], &mut self.dense)?;
         let ffn_inject = ffn_inject.expect("a block mixer has inject rows");
@@ -703,13 +710,11 @@ impl Trunk {
                 &mut self.dense,
             )?
         };
-        Ok(combine_tensor(
-            res_t,
-            &sub,
-            &ffn_inject,
-            self.hp.hc,
-            self.hp.n_embd,
-        ))
+        let res_t = {
+            let _c = tracing::debug_span!("combine").entered();
+            combine_tensor(res_t, &sub, &ffn_inject, self.hp.hc, self.hp.n_embd)
+        };
+        Ok(res_t)
     }
 }
 
@@ -793,6 +798,13 @@ impl IndexerWeights {
     /// The same selection with the query and key projections, and the query
     /// norm, on the device. The raw key is stored before it is normalized, so
     /// the pool mean, its norm and its RoPE stay here.
+    /// True when the keep-set would be every cached token: at most
+    /// `top_k / kpool` full pools exist, so no pool can be dropped (the
+    /// incomplete tail is kept whole too).
+    fn keeps_every_token(&self, n_tokens: usize, hp: &Hparams) -> bool {
+        n_tokens / self.kpool <= hp.indexer_top_k / self.kpool
+    }
+
     fn select_tensor(
         &self,
         x_t: &backend::Tensor<1>,
@@ -806,6 +818,15 @@ impl IndexerWeights {
         let heads = hp.indexer_heads;
         let device = backend::vulkan_device();
         let ys = backend::upload_f32(&device, &[0.0]);
+        let k_t = f32_matvec(&device, dense, &ys, &self.k, x_t, dim, hp.n_embd);
+        let k = backend::read_f32(&k_t, dim)?;
+        if self.keeps_every_token(positions.len() + 1, hp) {
+            // Every token is attended anyway: record the raw key for later
+            // tokens and skip the query projection and pool scoring.
+            raw.extend_from_slice(&k);
+            positions.push(pos);
+            return Ok((0..positions.len()).collect());
+        }
         let q_t = f32_matvec(&device, dense, &ys, &self.q, x_t, heads * dim, hp.n_embd);
         let q = backend::read_f32(&q_t, heads * dim)?;
         let qn = backend::rms_norm_heads(
@@ -819,8 +840,6 @@ impl IndexerWeights {
         );
         let mut q = backend::read_f32(&qn, heads * dim)?;
         rope_tail(&mut q, heads, dim, hp.rope_dim, pos, hp.rope_base);
-        let k_t = f32_matvec(&device, dense, &ys, &self.k, x_t, dim, hp.n_embd);
-        let k = backend::read_f32(&k_t, dim)?;
         self.score(q, &k, raw, positions, pos, hp)
     }
 
