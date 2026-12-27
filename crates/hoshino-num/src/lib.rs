@@ -30,7 +30,7 @@ pub use blocks::{
     Q5K_SCALES_OFF, Q5KBlock, Q5KChunk, Q5KWord, Q6_K_BLOCK_BYTES, Q6K_D_OFF, Q6K_QH_OFF,
     Q6K_QL_OFF, Q6K_SCALE_OFF, Q6KBlock, Q6KWord, Q8_0_BLOCK_BYTES, Q8_0_QS_OFF, Q8_0Block,
     Q8_0Word, QK_K, QK_PQ2_0, QK_PQ2_0M, QK2_0, QK4_0, QK8_0, block_bytes, dequant_matmul_q4k,
-    dequant_matvec_q4k, dequant_matvec_q8_0, dequant_pq2_0, dequant_pq2_0m, dequant_pq2_0m_row,
+    dequant_matvec, dequant_matvec_q4k, dequant_matvec_q8_0, dequant_pq2_0, dequant_pq2_0m, dequant_pq2_0m_row,
     dequant_q2_0, dequant_q4_0, dequant_q4_k, dequant_q5_k, dequant_q6_k, dequant_q8_0,
     dequant_row, elems_per_block, eq_slice_dot, ggml, iq1_s_chunk, iq2_s_chunk, iq2_xs_chunk,
     iq2_xxs_chunk, iq3_s_chunk, iq3_xxs_chunk, iq4_nl_chunk, iq4_xs_chunk, load_pq2_slice, load_q4_0_word, load_q4k_chunk,

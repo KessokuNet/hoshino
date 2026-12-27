@@ -430,6 +430,133 @@ pub fn dequant_matvec_q8_0(weights: &[u8], x: &[f32], out: &mut [f32]) -> Result
     Ok(())
 }
 
+/// Per-kind block decoder `(elems_per_block, block_bytes, decode)` for the
+/// fused host matvec. Scalar kinds (`BF16`, `F16`, `F32`) are `None`.
+fn block_decoder(kind: u32) -> Option<(usize, usize, fn(&[u8], &mut [f32]))> {
+    Some(match kind {
+        ggml::Q4_0 => (QK4_0, Q4_0_BLOCK_BYTES, dequant_q4_0 as fn(&[u8], &mut [f32])),
+        ggml::Q8_0 => (QK8_0, Q8_0_BLOCK_BYTES, dequant_q8_0),
+        ggml::Q2_0 => (QK2_0, Q2_0_BLOCK_BYTES, dequant_q2_0),
+        ggml::PQ2_0 => (QK_PQ2_0, PQ2_0_BLOCK_BYTES, dequant_pq2_0),
+        ggml::PQ2_0M => (QK_PQ2_0M, PQ2_0M_BLOCK_BYTES, dequant_pq2_0m),
+        ggml::P5_1 => (QK_P5_1, P5_1_BLOCK_BYTES, dequant_p5_1),
+        ggml::T3_2 => (QK_T3_2, T3_2_BLOCK_BYTES, dequant_t3_2),
+        ggml::U27_1 => (QK_U27_1, U27_1_BLOCK_BYTES, dequant_u27_1),
+        ggml::U81_1 => (QK_U81_1, U81_1_BLOCK_BYTES, dequant_u81_1),
+        ggml::EQ1 => (QK_EQ, EQ1_BLOCK_BYTES, dequant_eq1),
+        ggml::EQ2 => (QK_EQ, EQ2_BLOCK_BYTES, dequant_eq2),
+        ggml::EQ3 => (QK_EQ, EQ3_BLOCK_BYTES, dequant_eq3),
+        ggml::EQ4 => (QK_EQ, EQ4_BLOCK_BYTES, dequant_eq4),
+        ggml::EQ6 => (QK_EQ, EQ6_BLOCK_BYTES, dequant_eq6),
+        ggml::EQ8 => (QK_EQ, EQ8_BLOCK_BYTES, dequant_eq8),
+        ggml::IQ4_NL => (QK4_NL, IQ4_NL_BLOCK_BYTES, dequant_iq4_nl),
+        ggml::IQ2_XXS => (QK_IQ, IQ2_XXS_BLOCK_BYTES, dequant_iq2_xxs),
+        ggml::IQ2_XS => (QK_IQ, IQ2_XS_BLOCK_BYTES, dequant_iq2_xs),
+        ggml::IQ2_S => (QK_IQ, IQ2_S_BLOCK_BYTES, dequant_iq2_s),
+        ggml::IQ3_XXS => (QK_IQ, IQ3_XXS_BLOCK_BYTES, dequant_iq3_xxs),
+        ggml::IQ3_S => (QK_IQ, IQ3_S_BLOCK_BYTES, dequant_iq3_s),
+        ggml::IQ1_S => (QK_IQ, IQ1_S_BLOCK_BYTES, dequant_iq1_s),
+        ggml::IQ4_XS => (QK_IQ, IQ4_XS_BLOCK_BYTES, dequant_iq4_xs),
+        ggml::Q4_K => (QK_K, Q4_K_BLOCK_BYTES, dequant_q4_k),
+        ggml::Q5_K => (QK_K, Q5_K_BLOCK_BYTES, dequant_q5_k),
+        ggml::Q6_K => (QK_K, Q6_K_BLOCK_BYTES, dequant_q6_k),
+        _ => return None,
+    })
+}
+
+/// Fused host matvec for any block kind: `out[r] = dot(dequant(row r), x)`.
+///
+/// Decodes each block into a stack buffer and accumulates in element order,
+/// so the result matches [`dequant_row`] plus an ordered dot. Rows run in
+/// parallel; there is no per-row allocation.
+pub fn dequant_matvec(
+    kind: u32,
+    weights: &[u8],
+    x: &[f32],
+    out: &mut [f32],
+    rows: usize,
+    cols: usize,
+) -> Result<(), String> {
+    use rayon::prelude::*;
+    let need = row_bytes(kind, cols).ok_or_else(|| {
+        format!("unsupported ggml kind {kind} or cols {cols} not block-aligned")
+    })?;
+    if weights.len() < need * rows {
+        return Err(format!(
+            "packed matvec has {} bytes for {rows} rows of {need}",
+            weights.len()
+        ));
+    }
+    if x.len() != cols {
+        return Err(format!(
+            "packed matvec input is {} wide, the rows are {cols}",
+            x.len()
+        ));
+    }
+    if out.len() < rows {
+        return Err(format!("packed matvec out is {} for {rows} rows", out.len()));
+    }
+    if let Some((elems, bbytes, decode)) = block_decoder(kind) {
+        let nb = cols / elems;
+        out[..rows]
+            .par_iter_mut()
+            .enumerate()
+            .for_each(|(r, o)| {
+                let row = &weights[r * need..(r + 1) * need];
+                let mut block = [0.0f32; 256];
+                let mut acc = 0.0f32;
+                for b in 0..nb {
+                    decode(
+                        &row[b * bbytes..(b + 1) * bbytes],
+                        &mut block[..elems],
+                    );
+                    acc = dot_ordered(
+                        &block[..elems],
+                        &x[b * elems..(b + 1) * elems],
+                        acc,
+                    );
+                }
+                *o = acc;
+            });
+        return Ok(());
+    }
+    // Scalar kinds store one value per element.
+    match kind {
+        ggml::F32 => {
+            out[..rows].par_iter_mut().enumerate().for_each(|(r, o)| {
+                let row = &weights[r * need..(r + 1) * need];
+                let mut acc = 0.0f32;
+                for i in 0..cols {
+                    acc += f32_at(row, i * 4) * x[i];
+                }
+                *o = acc;
+            });
+        }
+        ggml::F16 => {
+            out[..rows].par_iter_mut().enumerate().for_each(|(r, o)| {
+                let row = &weights[r * need..(r + 1) * need];
+                let mut acc = 0.0f32;
+                for i in 0..cols {
+                    acc += f16_at(row, i * 2) * x[i];
+                }
+                *o = acc;
+            });
+        }
+        ggml::BF16 => {
+            out[..rows].par_iter_mut().enumerate().for_each(|(r, o)| {
+                let row = &weights[r * need..(r + 1) * need];
+                let mut acc = 0.0f32;
+                for i in 0..cols {
+                    acc += bf16_at(row, i * 2) * x[i];
+                }
+                *o = acc;
+            });
+        }
+        other => return Err(format!("unsupported ggml kind {other}")),
+    }
+    Ok(())
+}
+
 /// Fused Q4_K matmul: `x` is `rows * in_dim`, `out` is `rows * out_dim`.
 pub fn dequant_matmul_q4k(
     weights: &[u8],
@@ -707,5 +834,54 @@ mod tests {
         );
         assert_eq!(row_bytes(ggml::I8, 5), Some(5));
         assert_eq!(row_bytes(ggml::I64, 3), Some(24));
+    }
+
+    #[test]
+    fn generic_fused_matvec_matches_dequant_row() {
+        // One IQ2_XXS block (66 bytes) and one Q4_K block (144 bytes).
+        let mut iq = vec![0u8; IQ2_XXS_BLOCK_BYTES];
+        iq[0..2].copy_from_slice(&f32_to_f16(0.5).to_le_bytes());
+        for (i, b) in iq[2..].iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(29).wrapping_add(7);
+        }
+        let mut q4k = q4k_block();
+        q4k[0..2].copy_from_slice(&f32_to_f16(0.75).to_le_bytes());
+        let cases = [
+            (ggml::IQ2_XXS, iq.clone(), QK_IQ),
+            (ggml::Q4_K, q4k.clone(), QK_K),
+        ];
+        for (kind, blk, elems) in cases {
+            // two identical rows
+            let weights: Vec<u8> = blk.iter().copied().chain(blk.iter().copied()).collect();
+            let x: Vec<f32> = (0..elems).map(|i| (i as f32) * 0.013 - 1.7).collect();
+            let mut out = [0.0f32; 2];
+            dequant_matvec(kind, &weights, &x, &mut out, 2, elems).unwrap();
+            let row = dequant_row(kind, &blk, elems).unwrap();
+            let mut acc = 0.0f32;
+            for i in 0..elems {
+                acc += row[i] * x[i];
+            }
+            assert_eq!(out[0].to_bits(), acc.to_bits(), "kind {kind}");
+            assert_eq!(out[1].to_bits(), acc.to_bits(), "kind {kind} row 1");
+        }
+    }
+
+    #[test]
+    fn generic_fused_matvec_scalar_kinds() {
+        let x = [1.0f32, -2.0, 0.5];
+        let f32w: Vec<u8> = [2.0f32, 3.0, 4.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut out = [0.0f32; 1];
+        dequant_matvec(ggml::F32, &f32w, &x, &mut out, 1, 3).unwrap();
+        let want = 2.0 * 1.0 + 3.0 * -2.0 + 4.0 * 0.5;
+        assert_eq!(out[0], want);
+        let bf: Vec<u8> = [0x3f80u16, 0x4000, 0x4040]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        dequant_matvec(ggml::BF16, &bf, &x, &mut out, 1, 3).unwrap();
+        assert_eq!(out[0], 1.0 * 1.0 + 2.0 * -2.0 + 3.0 * 0.5);
     }
 }

@@ -527,12 +527,19 @@ pub fn moe_ffn_device(
     }
     let device = backend::vulkan_device();
     let ys = backend::upload_f32(&device, &[0.0]);
-    let router_t = f32_matvec(&device, dense, &ys, &w.router, x_t, w.n_expert, w.n_embd);
-    let router = backend::read_f32(&router_t, w.n_expert)?;
+    let (router_t, router) = {
+        let _s = tracing::debug_span!("moe_router").entered();
+        let router_t = f32_matvec(&device, dense, &ys, &w.router, x_t, w.n_expert, w.n_embd);
+        let router = backend::read_f32(&router_t, w.n_expert)?;
+        (router_t, router)
+    };
     let r = route(&router, n_used)?;
     banks.prefetch(&r.experts)?;
 
-    let (shared, glyph) = shared_expert_launch(&device, dense, &ys, x_t, w);
+    let (shared, glyph) = {
+        let _s = tracing::debug_span!("moe_shared").entered();
+        shared_expert_launch(&device, dense, &ys, x_t, w)
+    };
     let (qx, qs) = q8(&device, x_t, w.n_embd)?;
     // Resolve every expert weight (and thus every arena upload) before any
     // matvec is launched, so the uploads drain in one batch instead of
@@ -553,6 +560,7 @@ pub fn moe_ffn_device(
         weight: f32,
     }
     let mut resolved: Vec<Resolved> = Vec::with_capacity(r.experts.len());
+    let _rs = tracing::debug_span!("moe_resolve").entered();
     for (&expert, &weight) in r.experts.iter().zip(r.weights.iter()) {
         let (gate_group, gate_slice) = banks.gate.locate(expert)?;
         let (gate_kind, gate_w) = cached_weight(arena, bytes_cache, layer, 0, expert, gate_group)?;
@@ -576,7 +584,9 @@ pub fn moe_ffn_device(
             weight,
         });
     }
+    drop(_rs);
     let mut routed = backend::zero(backend::alloc_f32(&device, w.n_embd), w.n_embd);
+    let _ls = tracing::debug_span!("moe_launch").entered();
     for res in &resolved {
         let gate = launch_expert(
             res.gate_kind,
@@ -612,6 +622,7 @@ pub fn moe_ffn_device(
         );
         routed = backend::axpy(routed, down, res.weight, w.n_embd);
     }
+    drop(_ls);
     // The gate is folded into the last add: the routed sum, the shared expert
     // and the gate scalar stay on the device for the caller's combine.
     Ok(backend::gated_add(routed, shared, glyph, w.n_embd))
@@ -703,6 +714,7 @@ pub(crate) fn cached_weight(
     let bytes = if let Some(bytes) = bytes_cache.get(key) {
         bytes
     } else {
+        let _s = tracing::debug_span!("cw_fetch").entered();
         let read = group
             .bytes(expert)
             .ok_or_else(|| format!("expert {expert} is not in this group"))?
@@ -711,6 +723,7 @@ pub(crate) fn cached_weight(
         bytes_cache.insert(key, bytes.clone());
         bytes
     };
+    let _s = tracing::debug_span!("cw_arena").entered();
     arena.get(key, slice.kind, &bytes)
 }
 
@@ -816,30 +829,7 @@ fn matvec_packed(
     rows: usize,
     cols: usize,
 ) -> Result<(), String> {
-    let rb = row_bytes(kind, cols)
-        .ok_or_else(|| format!("kind {kind} cannot pack a {cols}-wide row"))?;
-    if bytes.len() < rb * rows {
-        return Err(format!(
-            "packed matvec has {} bytes for {rows} rows of {rb}",
-            bytes.len()
-        ));
-    }
-    if x.len() != cols {
-        return Err(format!(
-            "packed matvec input is {} wide, the rows are {cols}",
-            x.len()
-        ));
-    }
-    let mut acc = 0.0f32;
-    for r in 0..rows {
-        let row = dequant_row(kind, &bytes[r * rb..(r + 1) * rb], cols)?;
-        acc = 0.0f32;
-        for i in 0..cols {
-            acc += row[i] * x[i];
-        }
-        out[r] = acc;
-    }
-    Ok(())
+    hoshino_num::dequant_matvec(kind, bytes, x, out, rows, cols)
 }
 
 fn dense(file: &GgufFile, name: &str, out_dim: usize, in_dim: usize) -> Result<Vec<f32>, String> {
