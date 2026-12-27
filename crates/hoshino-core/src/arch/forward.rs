@@ -300,10 +300,12 @@ pub struct Trunk {
 }
 
 /// First N trunk layers compute their routed experts on the host from the
-/// mapped file pages; the rest stay on the device. Defaults to 0: the host
-/// matvec_packed path dequants every row to f32 per token, so static host
-/// placement measured ~2.9 s/tok against ~0.19 s/tok for the device path.
-/// Raise via HOSHINO_CPU_EXPERT_LAYERS once a fused host unpack-and-dot exists.
+/// mapped file pages; the rest stay on the device. Defaults to 0: the ctx128/
+/// max8 GSQ sweep (decode ms/tok: N=0 796, N=10 1531, N=20 2031, N=30 2857)
+/// shows host matvec_packed (dequant-then-dot per row) is ~4-15x slower than
+/// the device fused codec kernel, so the knee is N=0. Raise via
+/// HOSHINO_CPU_EXPERT_LAYERS once a fused host unpack-and-dot (Magnitude-style
+/// dot_q8) exists.
 const DEFAULT_CPU_EXPERT_LAYERS: usize = 0;
 
 fn cpu_expert_layers() -> usize {
