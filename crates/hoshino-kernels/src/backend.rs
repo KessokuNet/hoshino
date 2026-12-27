@@ -1453,6 +1453,13 @@ pub fn view_words_at_cube(arena: &CubeTensor, word_offset: usize, words: usize, 
     Tensor::<1>::from_primitive::<burn_cubecl::Cube>(cube)
 }
 
+/// Two halves of one `2k` buffer as independent views, for kernels that
+/// take separate sel/wt pointers but should sync once. Offsets are word
+/// counts; `words` per half.
+pub fn arena_views_2k(buf: &Tensor<1>, k: usize) -> (Tensor<1>, Tensor<1>) {
+    (view_words_at(buf, 0, k), view_words_at(buf, k, k))
+}
+
 pub fn view_words_at(arena: &Tensor<1>, word_offset: usize, words: usize) -> Tensor<1> {
     let mut cube: CubeTensor = arena
         .clone()

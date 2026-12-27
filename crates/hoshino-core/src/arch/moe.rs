@@ -590,15 +590,16 @@ pub fn moe_ffn_device(
     // and renormalized weights come back (2k numbers, not n_expert logits).
     // Falls back to the host route() on any device-side irregularity (non-finite
     // top logit), which is exactly the host path's error case.
-    let (sel_t, wt_t) = backend::routed_topk(
-        router_t,
-        backend::alloc_f32(&device, n_used),
-        backend::alloc_f32(&device, n_used),
-        w.n_expert,
-        n_used,
-    );
-    let sel = backend::read_f32(&sel_t, n_used)?;
-    let wt = backend::read_f32(&wt_t, n_used)?;
+    // One buffer, one sync: ids in [0..k), weights in [k..2k). Split after
+    // the readback instead of syncing twice (GGML's argmax reads one tensor
+    // back, not two).
+    let packed = backend::alloc_f32(&device, 2 * n_used);
+    let (sel_t, wt_t) = backend::arena_views_2k(&packed, n_used);
+    let (sel_t, wt_t) = backend::routed_topk(router_t, sel_t, wt_t, w.n_expert, n_used);
+    let _ = (sel_t, wt_t);
+    let both = backend::read_f32(&packed, 2 * n_used)?;
+    let sel: Vec<f32> = both[..n_used].to_vec();
+    let wt: Vec<f32> = both[n_used..].to_vec();
     let r = if wt.iter().all(|v| v.is_finite() && *v > 0.0) {
         Route {
             experts: sel.iter().map(|v| *v as usize).collect(),
