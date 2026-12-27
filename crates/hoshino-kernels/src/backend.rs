@@ -92,6 +92,51 @@ pub trait Backend: burn::backend::Backend {
     }
 
     #[fusion(dtype = x, shape = x)]
+    fn hc_rms_norm(
+        x: FloatTensor<Self>,
+        norm: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        hc: usize,
+        ne: usize,
+        eps: f32,
+    ) -> FloatTensor<Self> {
+        let _ = (x, norm, out, hc, ne, eps);
+        unimplemented!("hc_rms_norm runs on the cube backend")
+    }
+
+    #[fusion(dtype = buf, shape = buf)]
+    fn hc_lo_act(buf: FloatTensor<Self>, scale: f32, n: usize) -> FloatTensor<Self> {
+        let _ = (buf, scale, n);
+        unimplemented!("hc_lo_act runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
+    fn hc_gate_sum(
+        xn: FloatTensor<Self>,
+        gate: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        hc: usize,
+        ne: usize,
+        scale: f32,
+    ) -> FloatTensor<Self> {
+        let _ = (xn, gate, out, hc, ne, scale);
+        unimplemented!("hc_gate_sum runs on the cube backend")
+    }
+
+    #[fusion(dtype = res, shape = res)]
+    fn hc_combine(
+        res: FloatTensor<Self>,
+        sub: FloatTensor<Self>,
+        inject: FloatTensor<Self>,
+        hc: usize,
+        ne: usize,
+        inv_hc: f32,
+    ) -> FloatTensor<Self> {
+        let _ = (res, sub, inject, hc, ne, inv_hc);
+        unimplemented!("hc_combine runs on the cube backend")
+    }
+
+    #[fusion(dtype = x, shape = x)]
     fn hadamard(
         x: FloatTensor<Self>,
         signs: FloatTensor<Self>,
@@ -605,6 +650,71 @@ impl Backend for CubeBackend {
             eps,
         );
         out
+    }
+
+    fn hc_rms_norm(
+        x: FloatTensor<Self>,
+        norm: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        hc: usize,
+        ne: usize,
+        eps: f32,
+    ) -> FloatTensor<Self> {
+        Ops::hc_rms_norm(
+            &out.client,
+            &x.handle,
+            &norm.handle,
+            &out.handle,
+            hc,
+            ne,
+            eps,
+        );
+        out
+    }
+
+    fn hc_lo_act(buf: FloatTensor<Self>, scale: f32, n: usize) -> FloatTensor<Self> {
+        Ops::hc_lo_act(&buf.client, &buf.handle, scale, n);
+        buf
+    }
+
+    fn hc_gate_sum(
+        xn: FloatTensor<Self>,
+        gate: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        hc: usize,
+        ne: usize,
+        scale: f32,
+    ) -> FloatTensor<Self> {
+        Ops::hc_gate_sum(
+            &out.client,
+            &xn.handle,
+            &gate.handle,
+            &out.handle,
+            hc,
+            ne,
+            scale,
+        );
+        out
+    }
+
+    fn hc_combine(
+        res: FloatTensor<Self>,
+        sub: FloatTensor<Self>,
+        inject: FloatTensor<Self>,
+        hc: usize,
+        ne: usize,
+        inv_hc: f32,
+    ) -> FloatTensor<Self> {
+        Ops::hc_combine(
+            &res.client,
+            &res.handle,
+            &sub.handle,
+            &inject.handle,
+            hc,
+            ne,
+            inv_hc,
+        );
+        res
     }
 
     fn hadamard(
@@ -1335,6 +1445,64 @@ pub fn rms_norm_heads(
         dim,
         in_stride,
         eps,
+    ))
+}
+
+pub fn hc_rms_norm(
+    x: Tensor<1>,
+    norm: Tensor<1>,
+    out: Tensor<1>,
+    hc: usize,
+    ne: usize,
+    eps: f32,
+) -> Tensor<1> {
+    float(Dispatch::hc_rms_norm(
+        x.into_dispatch(),
+        norm.into_dispatch(),
+        out.into_dispatch(),
+        hc,
+        ne,
+        eps,
+    ))
+}
+
+pub fn hc_lo_act(buf: Tensor<1>, scale: f32, n: usize) -> Tensor<1> {
+    float(Dispatch::hc_lo_act(buf.into_dispatch(), scale, n))
+}
+
+pub fn hc_gate_sum(
+    xn: Tensor<1>,
+    gate: Tensor<1>,
+    out: Tensor<1>,
+    hc: usize,
+    ne: usize,
+    scale: f32,
+) -> Tensor<1> {
+    float(Dispatch::hc_gate_sum(
+        xn.into_dispatch(),
+        gate.into_dispatch(),
+        out.into_dispatch(),
+        hc,
+        ne,
+        scale,
+    ))
+}
+
+pub fn hc_combine(
+    res: Tensor<1>,
+    sub: Tensor<1>,
+    inject: Tensor<1>,
+    hc: usize,
+    ne: usize,
+    inv_hc: f32,
+) -> Tensor<1> {
+    float(Dispatch::hc_combine(
+        res.into_dispatch(),
+        sub.into_dispatch(),
+        inject.into_dispatch(),
+        hc,
+        ne,
+        inv_hc,
     ))
 }
 

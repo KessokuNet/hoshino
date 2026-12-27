@@ -964,6 +964,84 @@ pub fn l2norm_heads(x: &[f32], out: &mut [f32], n_heads: usize, dim: usize, eps:
     }
 }
 
+/// Per-stream RMS norm of a hyper-connection residual: one 64-lane plane per
+/// stream, scaled by that stream's slice of `norm`.
+#[cube(launch)]
+pub fn hc_rms_norm(x: &[f32], norm: &[f32], out: &mut [f32], hc: usize, ne: usize, eps: f32) {
+    let s = CUBE_POS_X as usize;
+    let lane = UNIT_POS_X as usize;
+    if s < hc {
+        let base = s * ne;
+        let mut acc = 0.0f32;
+        let mut i = lane;
+        while i < ne {
+            let v = x[base + i];
+            acc += v * v;
+            i += 64usize;
+        }
+        let sum = plane_sum(acc);
+        let inv = 1.0f32 / f32::sqrt(sum / f32::cast_from(ne) + eps);
+        let mut i = lane;
+        while i < ne {
+            out[base + i] = x[base + i] * inv * norm[base + i];
+            i += 64usize;
+        }
+    }
+}
+
+/// `buf[i] = silu(buf[i] * scale)` in place, for the low-rank bottleneck.
+#[cube(launch)]
+pub fn hc_lo_act(buf: &mut [f32], scale: f32, n: usize) {
+    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    if i < n {
+        let v = buf[i] * scale;
+        buf[i] = v / (1.0f32 + f32::exp(-v));
+    }
+}
+
+/// `out[i] = scale * sum_s xn[s, i] * sigmoid(gate[s, i])`: the gated mean of
+/// the streams that collapses the widened residual.
+#[cube(launch)]
+pub fn hc_gate_sum(
+    xn: &[f32],
+    gate: &[f32],
+    out: &mut [f32],
+    hc: usize,
+    ne: usize,
+    scale: f32,
+) {
+    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    if i < ne {
+        let mut acc = 0.0f32;
+        for s in 0..hc {
+            let base = s * ne + i;
+            let g = gate[base];
+            acc += xn[base] / (1.0f32 + f32::exp(-g));
+        }
+        out[i] = acc * scale;
+    }
+}
+
+/// `res[s, i] += sub[i] * 2 * sigmoid(inject[s] * inv_hc)`: the combine that
+/// scatters a sublayer output back over every stream.
+#[cube(launch)]
+pub fn hc_combine(
+    res: &mut [f32],
+    sub: &[f32],
+    inject: &[f32],
+    hc: usize,
+    ne: usize,
+    inv_hc: f32,
+) {
+    let idx = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    if idx < hc * ne {
+        let s = idx / ne;
+        let i = idx % ne;
+        let g = inject[s] * inv_hc;
+        res[idx] = res[idx] + sub[i] * 2.0f32 / (1.0f32 + f32::exp(-g));
+    }
+}
+
 #[cube(launch)]
 pub fn add_inplace(buf: &mut [f32], delta: &[f32], n: usize) {
     let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
@@ -2588,6 +2666,89 @@ impl Ops {
                 dim,
                 eps,
                 scale,
+            );
+        }
+    }
+
+    pub fn hc_rms_norm(
+        client: &Client,
+        x: &Handle,
+        norm: &Handle,
+        out: &Handle,
+        hc: usize,
+        ne: usize,
+        eps: f32,
+    ) {
+        let count = CubeCount::Static(hc as u32, 1, 1);
+        let block = CubeDim::new_1d(64);
+        unsafe {
+            hc_rms_norm::launch(
+                client,
+                count,
+                block,
+                arg(x, hc * ne),
+                arg(norm, hc * ne),
+                arg(out, hc * ne),
+                hc,
+                ne,
+                eps,
+            );
+        }
+    }
+
+    pub fn hc_lo_act(client: &Client, buf: &Handle, scale: f32, n: usize) {
+        let (count, block) = grid(n);
+        unsafe {
+            hc_lo_act::launch(client, count, block, arg(buf, n), scale, n);
+        }
+    }
+
+    pub fn hc_gate_sum(
+        client: &Client,
+        xn: &Handle,
+        gate: &Handle,
+        out: &Handle,
+        hc: usize,
+        ne: usize,
+        scale: f32,
+    ) {
+        let (count, block) = grid(ne);
+        unsafe {
+            hc_gate_sum::launch(
+                client,
+                count,
+                block,
+                arg(xn, hc * ne),
+                arg(gate, hc * ne),
+                arg(out, ne),
+                hc,
+                ne,
+                scale,
+            );
+        }
+    }
+
+    pub fn hc_combine(
+        client: &Client,
+        res: &Handle,
+        sub: &Handle,
+        inject: &Handle,
+        hc: usize,
+        ne: usize,
+        inv_hc: f32,
+    ) {
+        let (count, block) = grid(hc * ne);
+        unsafe {
+            hc_combine::launch(
+                client,
+                count,
+                block,
+                arg(res, hc * ne),
+                arg(sub, ne),
+                arg(inject, hc),
+                hc,
+                ne,
+                inv_hc,
             );
         }
     }

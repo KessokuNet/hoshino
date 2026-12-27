@@ -65,23 +65,6 @@ impl Dense {
         self.f32.truncate(len);
     }
 
-    /// A row range of this matrix, packed the same way, for a weight that
-    /// stores two matrices stacked in one tensor.
-    pub fn rows_slice(&self, row_off: usize, rows: usize) -> Dense {
-        let cols = self.cols;
-        let f32 = self.f32[row_off * cols..(row_off + rows) * cols].to_vec();
-        let packed = self.packed.as_ref().map(|b| {
-            let rb = row_bytes(self.kind, cols).expect("a packed matrix has a row size");
-            b[row_off * rb..(row_off + rows) * rb].to_vec()
-        });
-        Dense {
-            f32,
-            kind: self.kind,
-            packed,
-            rows,
-            cols,
-        }
-    }
 }
 
 impl Deref for Dense {
