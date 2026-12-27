@@ -61,7 +61,7 @@ pub struct Qwen35Arch {
 }
 
 impl Qwen35Arch {
-    pub fn new(gguf: &GgufFile, eos_id: u32) -> Self {
+    pub fn new(_gguf: &GgufFile, eos_id: u32) -> Self {
         Self { inf: None, eos_id }
     }
 
@@ -90,13 +90,13 @@ impl Qwen35Arch {
         prompt_ids: &[u32],
         options: &crate::GenerateOptions,
         quiet: bool,
-        mut on_token: impl FnMut(u32) -> bool,
+        on_token: impl FnMut(u32) -> bool,
     ) -> Result<GenReport, String> {
         let inf = self.inf.as_mut().ok_or("arch not set up")?;
         inf.generate_stream(prompt_ids, options, quiet, on_token)
     }
 
-    pub fn decode_text(&self, ids: &[u32], tok: &hoshino_text::PromptTokenizer) -> String {
+    pub fn decode_text(&self, _ids: &[u32], _tok: &hoshino_text::PromptTokenizer) -> String {
         let _ = self;
         String::new()
     }
@@ -347,7 +347,7 @@ impl Inference {
         same(gguf, "qwen35.ssm.state_size", GDN_DIM)?;
         same(gguf, "qwen35.ssm.inner_size", VALUE_DIM)?;
         same(gguf, "qwen35.rope.dimension_count", ROPE_DIM)?;
-        if n_ff < CONV_CHANNELS || n_ff % 32 != 0 || n_embd % 32 != 0 {
+        if n_ff < CONV_CHANNELS || !n_ff.is_multiple_of(32) || !n_embd.is_multiple_of(32) {
             return Err(format!(
                 "qwen35 shape embd={n_embd} ffn={n_ff} is not a multiple of 32, or ffn is narrower than the conv"
             ));

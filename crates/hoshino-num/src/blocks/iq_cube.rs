@@ -246,7 +246,7 @@ pub fn iq3_s_chunk(
 ) -> f32 {
     let d = f16_word_at(w, base);
     let sc = iq_byte(w, base + 106usize + chunk / 2usize);
-    let db = if chunk % 2usize == 0usize {
+    let db = if chunk.is_multiple_of(2usize) {
         d * (1.0f32 + 2.0f32 * f32::cast_from(sc & 0x0Fu32))
     } else {
         d * (1.0f32 + 2.0f32 * f32::cast_from(sc >> 4u32))
@@ -358,7 +358,7 @@ pub fn iq4_xs_chunk(
     let sc_l = iq_byte(w, base + 4usize + chunk / 2usize);
     let lo_nib = sc_l & 0x0Fu32;
     let hi_nib = sc_l >> 4u32;
-    let nib = if chunk % 2usize == 0usize {
+    let nib = if chunk.is_multiple_of(2usize) {
         lo_nib
     } else {
         hi_nib

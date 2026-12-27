@@ -138,7 +138,7 @@ fn tensor_bytes(kind: u32, shape: &[u64]) -> Option<u64> {
     match hoshino_num::elems_per_block(kind) {
         Some(per) => {
             let per = per as u64;
-            if elems % per != 0 {
+            if !elems.is_multiple_of(per) {
                 return None;
             }
             Some(elems / per * unit)
@@ -537,7 +537,10 @@ impl Mapped {
             let file = self.file.as_raw_fd();
             let start = (self.start + offset) as libc::off_t;
             let count = len as libc::off_t;
-            while count > 0 {
+            loop {
+                if count <= 0 {
+                    break;
+                }
                 let n = unsafe { libc::readahead(file, start, count as usize) };
                 if n == 0 {
                     break;

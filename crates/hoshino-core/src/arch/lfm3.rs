@@ -296,7 +296,7 @@ impl Inference {
                     t.name
                 ));
             }
-            if matvec_format(fmt) && (fmt == QuantFormat::F32 || in_dim % 32 == 0) {
+            if matvec_format(fmt) && (fmt == QuantFormat::F32 || in_dim.is_multiple_of(32)) {
                 let mut padded = bytes.to_vec();
                 padded.extend_from_slice(&[0u8; 4]);
                 weights.insert(
@@ -343,7 +343,7 @@ impl Inference {
         require_tensors(&cfg, &weights, &f32w, sandwich)?;
 
         let pairs = cfg.rope_dim / 2;
-        let rope_full = if cfg.layers.iter().any(|m| *m == Mixer::Full) {
+        let rope_full = if cfg.layers.contains(&Mixer::Full) {
             Some(
                 f32w.get("rope_freqs.weight")
                     .ok_or("full attention layers need rope_freqs.weight")?
@@ -352,7 +352,7 @@ impl Inference {
         } else {
             None
         };
-        let rope_swa = if cfg.layers.iter().any(|m| *m == Mixer::Window) {
+        let rope_swa = if cfg.layers.contains(&Mixer::Window) {
             Some(client.create_from_slice(&f32_bytes(&vec![1.0f32; pairs])))
         } else {
             None
@@ -384,7 +384,7 @@ impl Inference {
         let q_len = cfg.n_heads * cfg.head_dim;
         let kv_row = cfg.n_kv * cfg.head_dim;
         let act = ffn.max(h).max(q_len);
-        if act % 32 != 0 {
+        if !act.is_multiple_of(32) {
             return Err(format!(
                 "activation length {act} is not a multiple of 32, so it cannot be Q8-quantized"
             ));
@@ -392,7 +392,7 @@ impl Inference {
         let chunks = vocab.min(256);
         let n_heads = cfg.n_heads;
         let c = &client;
-        if ffn % 32 != 0 {
+        if !ffn.is_multiple_of(32) {
             return Err(format!(
                 "ffn {ffn} is not a multiple of 32, so a chunk cannot be Q8-quantized"
             ));
@@ -1465,7 +1465,7 @@ fn parse_lfm3(meta: &BTreeMap<String, Value>) -> Result<LfmConfig, String> {
     if n_layer == 0 || hidden == 0 || ffn == 0 || n_heads == 0 {
         return Err("lfm3 metadata has a zero dimension".into());
     }
-    if hidden % n_heads != 0 {
+    if !hidden.is_multiple_of(n_heads) {
         return Err(format!(
             "embedding_length {hidden} is not divisible by head_count {n_heads}"
         ));
@@ -1509,7 +1509,7 @@ fn parse_lfm3(meta: &BTreeMap<String, Value>) -> Result<LfmConfig, String> {
         }
         layers.push(if swa[i] { Mixer::Window } else { Mixer::Full });
     }
-    if n_kv != 0 && (n_heads % n_kv != 0) {
+    if n_kv != 0 && !n_heads.is_multiple_of(n_kv) {
         return Err(format!(
             "head_count {n_heads} is not divisible by head_count_kv {n_kv}"
         ));

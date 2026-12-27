@@ -52,7 +52,7 @@ impl ModelSpec {
         file: Option<&str>,
     ) -> Result<Self, String> {
         match (model, repo) {
-            (Some(path), Some(_)) => Err("pass either --model or --repo, not both".into()),
+            (Some(_), Some(_)) => Err("pass either --model or --repo, not both".into()),
             (Some(path), None) => Ok(Self::Path(path.to_path_buf())),
             (None, Some(repo)) => Ok(Self::Repo {
                 repo: repo.to_string(),

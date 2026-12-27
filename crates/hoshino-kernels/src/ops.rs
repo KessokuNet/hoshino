@@ -1081,7 +1081,7 @@ pub fn hc_combine(res: &mut [f32], sub: &[f32], inject: &[f32], hc: usize, ne: u
         let s = idx / ne;
         let i = idx % ne;
         let g = inject[s] * inv_hc;
-        res[idx] = res[idx] + sub[i] * 2.0f32 / (1.0f32 + f32::exp(-g));
+        res[idx] += sub[i] * 2.0f32 / (1.0f32 + f32::exp(-g));
     }
 }
 
@@ -1089,7 +1089,7 @@ pub fn hc_combine(res: &mut [f32], sub: &[f32], inject: &[f32], hc: usize, ne: u
 pub fn add_inplace(buf: &mut [f32], delta: &[f32], n: usize) {
     let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
     if i < n {
-        buf[i] = buf[i] + delta[i];
+        buf[i] += delta[i];
     }
 }
 
@@ -1097,7 +1097,7 @@ pub fn add_inplace(buf: &mut [f32], delta: &[f32], n: usize) {
 pub fn axpy(acc: &mut [f32], src: &[f32], weight: f32, n: usize) {
     let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
     if i < n {
-        acc[i] = acc[i] + weight * src[i];
+        acc[i] += weight * src[i];
     }
 }
 
@@ -1112,7 +1112,7 @@ pub fn axpy_rows(acc: &mut [f32], src: &[f32], weights: &[f32], n_exp: usize, ro
         for e in 0..n_exp {
             sum += weights[e] * src[e * rows + i];
         }
-        acc[i] = acc[i] + sum;
+        acc[i] += sum;
     }
 }
 
@@ -1126,6 +1126,7 @@ pub fn axpy_rows(acc: &mut [f32], src: &[f32], weights: &[f32], n_exp: usize, ro
 /// Loop counters start from the lane/runtime position (expand-typed), the
 /// cube frontend's rule for mutable counters in `while` loops.
 #[cube(launch)]
+#[allow(clippy::erasing_op)]
 pub fn routed_topk(logits: &[f32], sel: &mut [f32], wt: &mut [f32], n: usize, k: usize) {
     let lane = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
     if lane == 0usize {
@@ -1210,7 +1211,7 @@ pub fn routed_topk(logits: &[f32], sel: &mut [f32], wt: &mut [f32], n: usize, k:
         let inv = 1.0f32 / sum;
         let mut j: usize = lane;
         while j < k {
-            wt[j] = wt[j] * inv;
+            wt[j] *= inv;
             j += 1usize;
         }
     }
@@ -1224,7 +1225,7 @@ pub fn gated_add(routed: &mut [f32], shared: &[f32], glyph: &[f32], n: usize) {
     if i < n {
         let g = glyph[0];
         let s = 1.0f32 / (1.0f32 + (-g).exp());
-        routed[i] = routed[i] + s * shared[i];
+        routed[i] += s * shared[i];
     }
 }
 
@@ -1386,7 +1387,7 @@ pub fn attn_softmax(scores: &mut [f32], n_heads: usize, seq_len: usize, ctx: usi
         }
         let inv = 1.0f32 / sum;
         for t in t0..seq_len {
-            scores[base + t] = scores[base + t] * inv;
+            scores[base + t] *= inv;
         }
     }
 }
@@ -1439,8 +1440,8 @@ pub fn attn_scores_paged(
     let t = CUBE_POS_X as usize;
     let h = CUBE_POS_Y as usize;
     let lane = UNIT_POS_X as usize;
-    if h < n_heads && t < seq_len {
-        if t >= t0 {
+    if h < n_heads && t < seq_len
+        && t >= t0 {
             let kh = h / (n_heads / n_kv);
             let slot = table[t / block_tokens] as usize;
             let off = t % block_tokens;
@@ -1456,7 +1457,6 @@ pub fn attn_scores_paged(
                 scores[h * ctx + t] = s * scale;
             }
         }
-    }
 }
 
 /// Paged attention output: `scores * vcache` addressed through the block
@@ -1763,8 +1763,8 @@ fn gdn_chunk(
                 sc[2] = (sp * a[hv]).exp();
             }
             sync_cube();
-            qv[d] = qv[d] * sc[0];
-            kv[d] = kv[d] * sc[1];
+            qv[d] *= sc[0];
+            kv[d] *= sc[1];
             let decay = sc[2];
             let beta = sc[3];
             sync_cube();

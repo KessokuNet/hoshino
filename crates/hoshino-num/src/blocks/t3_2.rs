@@ -38,7 +38,7 @@ pub fn t3_2_grid(k: usize) -> f32 {
 #[inline]
 fn trit_digit(byte: u8, n: usize) -> i32 {
     const POW: [u32; 5] = [1, 3, 9, 27, 81];
-    (((byte as u32 * POW[n]) & 0xFF) * 3 >> 8) as i32
+    ((((byte as u32 * POW[n]) & 0xFF) * 3) >> 8) as i32
 }
 
 /// The 32 codes (-1..=1) of chunk `c` in sub-block `s`, in weight order.

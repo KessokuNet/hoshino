@@ -57,7 +57,7 @@ pub fn dequant_eq8(block: &[u8], out: &mut [f32]) {
 fn dequant(block: &[u8], planes: usize, residual: bool, out: &mut [f32]) {
     debug_assert!(out.len() >= QK_EQ);
     let scale = ue4m3(block[0]);
-    let init_bytes = (10 * planes + 7) / 8;
+    let init_bytes = (10 * planes).div_ceil(8);
     let mut init_bits = 0u64;
     for i in 0..init_bytes {
         init_bits |= u64::from(block[1 + i]) << (8 * i);
@@ -188,7 +188,7 @@ pub fn eq_slice_dot(
         planes = 3usize;
     }
     let residual = kind == 10106u32 || kind == 10108u32;
-    let init_bytes = (10usize * planes + 7usize) / 8usize;
+    let init_bytes = (10usize * planes).div_ceil(8usize);
     let words_off = 1usize + init_bytes;
     let vec0 = xbase / 4usize;
     let mut dot_acc = 0i32;

@@ -167,7 +167,7 @@ pub fn row_bytes(kind: u32, in_dim: usize) -> Option<usize> {
     let unit = block_bytes(kind)?;
     match elems_per_block(kind) {
         Some(n) => {
-            if in_dim % n != 0 {
+            if !in_dim.is_multiple_of(n) {
                 return None;
             }
             Some(in_dim / n * unit)
@@ -528,7 +528,7 @@ pub fn dequant_matmul_q4k(
     out_dim: usize,
     rows: usize,
 ) -> Result<(), String> {
-    if x.is_empty() || x.len() % rows != 0 {
+    if x.is_empty() || !x.len().is_multiple_of(rows) {
         return Err(format!("x len {} is not rows={rows} rows", x.len()));
     }
     let in_dim = x.len() / rows;
@@ -555,13 +555,13 @@ fn dims_for(
     elems: usize,
 ) -> Result<(usize, usize), String> {
     let in_dim = x.len();
-    if in_dim == 0 || in_dim % elems != 0 {
+    if in_dim == 0 || !in_dim.is_multiple_of(elems) {
         return Err(format!(
             "in_dim {in_dim} not a multiple of block size {elems}"
         ));
     }
     let row = in_dim / elems * block_bytes;
-    if row == 0 || weights.len() % row != 0 {
+    if row == 0 || !weights.len().is_multiple_of(row) {
         return Err(format!(
             "weights len {} not a multiple of row bytes {row}",
             weights.len()

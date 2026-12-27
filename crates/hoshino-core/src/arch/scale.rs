@@ -19,7 +19,7 @@ pub fn finish(file: &GgufFile, name: &str, data: &mut [f32], row_off: usize) -> 
         return Ok(());
     };
     let cols = cols as usize;
-    if cols == 0 || data.len() % cols != 0 {
+    if cols == 0 || !data.len().is_multiple_of(cols) {
         return Err(format!(
             "{name} is {} wide, {} decoded values do not fill a row",
             cols,

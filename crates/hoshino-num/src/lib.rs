@@ -17,6 +17,7 @@
 //! Layout note: the crate lives in `num/` to match the workspace's short
 //! directory names (`core/`, `gguf/`, `kernels/`, `cli/`).
 
+#![allow(non_upper_case_globals)]
 pub mod blocks;
 pub mod cube;
 pub mod floats;

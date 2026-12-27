@@ -19,7 +19,6 @@ use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::TraceLayer;
 
 pub use config::ServeConfig;
-pub use error::ApiError;
 
 use crate::serve::api::AppState;
 use crate::serve::engine::{Engine, TokenEvent};

@@ -334,9 +334,10 @@ pub fn window_attn(
     if head < n_heads && token < count {
         let pos = start + token;
         let n = pos + 1usize;
-        let t0 = if n > window { n - window } else { 0usize };
+        let t0 = n.saturating_sub(window);
         let qbase = (token * n_heads + head) * head_dim;
         let kh = head / (n_heads / n_kv);
+        #[allow(clippy::eq_op)]
         let zero = q[qbase] - q[qbase];
         let mut mx = zero - 1.0e30f32;
         let mut sum = zero;

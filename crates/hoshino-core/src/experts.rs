@@ -343,7 +343,7 @@ fn row_bytes_of(kind: u32, cols: usize) -> Result<usize, String> {
     let unit = block_bytes(kind).ok_or_else(|| format!("unknown ggml kind {kind}"))?;
     match elems_per_block(kind) {
         Some(n) => {
-            if cols % n != 0 {
+            if !cols.is_multiple_of(n) {
                 return Err(format!(
                     "kind {kind} packs {n} weights, but a row has {cols}"
                 ));

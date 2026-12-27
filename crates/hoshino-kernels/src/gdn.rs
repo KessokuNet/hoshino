@@ -54,7 +54,7 @@ pub fn prefill(
     gate_sigmoid: u32,
 ) {
     assert!(
-        count > 0 && key_dim % DIM == 0 && n_v_heads > 0,
+        count > 0 && key_dim.is_multiple_of(DIM) && n_v_heads > 0,
         "gdn chunk count={count} key_dim={key_dim} heads={n_v_heads}"
     );
     let n_k = key_dim / DIM;
@@ -386,7 +386,7 @@ fn gdn_solve(
     // the waves could not cover; once staged, a column is four shared reads.
     let mut st = Shared::<[f32]>::new_slice(16usize * COLS);
 
-    let nchunk = (rows + CHUNK - 1usize) / CHUNK;
+    let nchunk = rows.div_ceil(CHUNK);
     for chunk in 0..nchunk {
         let base = chunk * CHUNK;
         let c = if base + CHUNK <= rows {

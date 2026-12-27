@@ -379,7 +379,7 @@ fn quantize(
     x: &backend::Tensor<1>,
     n: usize,
 ) -> Result<(backend::Tensor<1>, backend::Tensor<1>), String> {
-    if n == 0 || n % 32 != 0 {
+    if n == 0 || !n.is_multiple_of(32) {
         return Err(format!("a Q8 activation must be a multiple of 32, got {n}"));
     }
     Ok(backend::quantize_q8(

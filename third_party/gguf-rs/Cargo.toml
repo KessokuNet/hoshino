@@ -7,7 +7,6 @@ license = "MIT"
 authors = ["Zack Shen <zackshen0526@gmail.com>"]
 keywords = ["gguf", "parser", "GPT", "llama", "llm"]
 repository = "https://github.com/zackshen/gguf"
-homepage = "https://github.com/zackshen/gguf"
 include = ["src/**/*", "README.md"]
 categories = ["parser-implementations", "science"]
 

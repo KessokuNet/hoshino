@@ -1253,7 +1253,7 @@ fn cached_context_norope(
     gate: &[f32],
     cache: &mut KvCache,
     hp: &Hparams,
-    pos: usize,
+    _pos: usize,
     keep: Option<&[usize]>,
 ) -> Result<Vec<f32>, String> {
     let q_rows = hp.q_rows();

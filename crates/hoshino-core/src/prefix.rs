@@ -156,7 +156,7 @@ impl Snapshot {
 }
 
 fn packed_elems(nbytes: usize) -> Result<usize, String> {
-    if nbytes % 36 != 0 {
+    if !nbytes.is_multiple_of(36) {
         return Err(format!(
             "pq2_0m section is {nbytes} bytes, not a multiple of 36"
         ));
@@ -310,13 +310,12 @@ pub fn decode(bytes: &[u8]) -> Result<Snapshot, String> {
             return Err(format!("prefix section is {nbytes} bytes"));
         }
         let payload = c.take(nbytes as usize)?.to_vec();
-        if kind == KIND_GDN || kind == KIND_CONV {
-            if dtype != ggml::F32 {
+        if (kind == KIND_GDN || kind == KIND_CONV)
+            && dtype != ggml::F32 {
                 return Err(format!(
                     "prefix recurrent section layer {layer} is dtype {dtype}, not f32"
                 ));
             }
-        }
         sections.push(Section {
             kind,
             layer,
@@ -641,7 +640,7 @@ impl Cache {
     }
 
     pub fn store_capture(&mut self, ids: &[u32], capture: &Capture) {
-        if capture.n_tokens == 0 || capture.n_tokens % GRID != 0 || capture.n_tokens > ids.len() {
+        if capture.n_tokens == 0 || !capture.n_tokens.is_multiple_of(GRID) || capture.n_tokens > ids.len() {
             return;
         }
         let snap = match capture.snapshot(self.kv) {

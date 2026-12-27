@@ -40,7 +40,7 @@ pub const FMT_PQ2_0: u32 = 4;
 /// `true` when the tile grid covers the shape exactly. Ragged N or a K that is
 /// not a whole number of superblocks stays on the token-tile matmul.
 pub fn covers(out_dim: usize, in_dim: usize) -> bool {
-    out_dim > 0 && out_dim % BN == 0 && in_dim > 0 && in_dim % 256 == 0
+    out_dim > 0 && out_dim.is_multiple_of(BN) && in_dim > 0 && in_dim.is_multiple_of(256)
 }
 
 /// `out[m, out_dim] = a[m, in_dim] × dequant(w)ᵀ`. `w` is a packed K-quant row-major
@@ -121,7 +121,7 @@ pub fn short_covers(out_dim: usize, in_dim: usize, m: usize) -> bool {
     out_dim > 0
         && out_dim < BN
         && in_dim > 0
-        && in_dim % 256 == 0
+        && in_dim.is_multiple_of(256)
         && in_dim <= 4096
         && m > 0
         && m <= 256

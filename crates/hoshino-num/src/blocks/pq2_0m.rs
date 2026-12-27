@@ -33,7 +33,7 @@ pub fn dequant_pq2_0m(block: &[u8], out: &mut [f32]) {
 /// Scales are stored as f16 first, then codes are chosen against those widened
 /// values, so a dequant uses the same `d` and `m` the codes were rounded to.
 pub fn quantize_pq2_0m(src: &[f32]) -> Result<Vec<u8>, String> {
-    if src.len() % QK_PQ2_0M != 0 {
+    if !src.len().is_multiple_of(QK_PQ2_0M) {
         return Err(format!(
             "pq2_0m length {} is not a multiple of {QK_PQ2_0M}",
             src.len()
@@ -75,7 +75,7 @@ pub fn quantize_pq2_0m(src: &[f32]) -> Result<Vec<u8>, String> {
 
 /// Dequantize a packed PQ2_0M row of `n` elements.
 pub fn dequant_pq2_0m_row(bytes: &[u8], n: usize) -> Result<Vec<f32>, String> {
-    if n % QK_PQ2_0M != 0 {
+    if !n.is_multiple_of(QK_PQ2_0M) {
         return Err(format!(
             "pq2_0m length {n} is not a multiple of {QK_PQ2_0M}"
         ));

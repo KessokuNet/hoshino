@@ -69,7 +69,7 @@ pub fn decode_attention(
     if seq_len == 0 || n_kv == 0 || head_dim == 0 {
         return Err("cubek attention needs a non-empty cache".into());
     }
-    if n_heads % n_kv != 0 {
+    if !n_heads.is_multiple_of(n_kv) {
         return Err(format!(
             "query heads {n_heads} are not a multiple of kv heads {n_kv}"
         ));
@@ -111,7 +111,7 @@ pub fn prefill_attention(
     if n_kv == 0 || head_dim == 0 {
         return Err("cubek attention needs a non-empty cache".into());
     }
-    if n_heads % n_kv != 0 {
+    if !n_heads.is_multiple_of(n_kv) {
         return Err(format!(
             "query heads {n_heads} are not a multiple of kv heads {n_kv}"
         ));

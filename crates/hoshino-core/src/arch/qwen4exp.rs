@@ -137,7 +137,7 @@ impl Hparams {
                 ));
             }
         }
-        if interval == 0 || inner % gdn_dim != 0 {
+        if interval == 0 || !inner.is_multiple_of(gdn_dim) {
             return Err(format!(
                 "ssm.inner_size {inner} does not divide into state_size {gdn_dim} heads"
             ));
@@ -148,7 +148,7 @@ impl Hparams {
                  heads {n_head}, experts {n_expert} with {n_expert_used} used"
             ));
         }
-        if rope_dim == 0 || rope_dim % 2 != 0 || rope_dim > head_dim {
+        if rope_dim == 0 || !rope_dim.is_multiple_of(2) || rope_dim > head_dim {
             return Err(format!(
                 "rope.dimension_count {rope_dim} is not an even split of head_dim {head_dim}"
             ));
@@ -194,7 +194,7 @@ impl Hparams {
                             "block {i} is recurrent and also pools indexer keys"
                         ));
                     }
-                    if indexer_top_k % r != 0 {
+                    if !indexer_top_k.is_multiple_of(r) {
                         return Err(format!(
                             "indexer top-k {indexer_top_k} is not a multiple of \
                              block {i}'s compress ratio {r}"

@@ -40,7 +40,7 @@ impl Dense {
         // the packed codec, so a scaled matrix stays on the f32 device path.
         let (tensor_scale, row_scale) = crate::arch::scale::companions(file, name)?;
         let unscaled = tensor_scale.is_empty() && row_scale.is_empty();
-        let supported = kind != 0 && kind != 1 && cols % 32 == 0 && unscaled;
+        let supported = kind != 0 && kind != 1 && cols.is_multiple_of(32) && unscaled;
         let packed = supported.then(|| bytes.to_vec());
         let f32 = OnceLock::new();
         if packed.is_none() {
