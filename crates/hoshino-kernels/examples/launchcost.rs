@@ -16,6 +16,9 @@ fn bench_matvec(label: &str, kind: u32, rows: usize, cols: usize, device: &burn:
     let block = match kind {
         hoshino_num::ggml::EQ1 => 35,
         hoshino_num::ggml::EQ4 => 134,
+        hoshino_num::ggml::IQ2_XXS => 66,
+        hoshino_num::ggml::IQ2_XS => 74,
+        hoshino_num::ggml::IQ3_S => 110,
         _ => 4,
     };
     let w = if kind == 0 {
@@ -64,6 +67,9 @@ fn main() {
     bench_matvec("hc up", hoshino_num::ggml::EQ4, 256, 8192, &device);
     bench_matvec("hc down", hoshino_num::ggml::EQ4, 8192, 260, &device);
     bench_matvec("router f32", 0, 256, 2048, &device);
+    bench_matvec("gsq gate/up iq2xxs", hoshino_num::ggml::IQ2_XXS, 512, 2048, &device);
+    bench_matvec("gsq down iq3s", hoshino_num::ggml::IQ3_S, 2048, 512, &device);
+    bench_matvec("gsq gate/up iq3s", hoshino_num::ggml::IQ3_S, 512, 2048, &device);
 
     let n = 200usize;
     let a = backend::upload_f32(&device, &vec![0.2f32; 2048]);
