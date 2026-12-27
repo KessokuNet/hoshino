@@ -920,7 +920,7 @@ fn chat_stream(
             mut sent_content,
             mut closed,
             mut finished,
-            mut sentinel,
+            sentinel,
             mut pending,
             thinking,
         )| async move {

@@ -484,7 +484,6 @@ impl Trunk {
         // slices, so the cache holds as many routes as the budget buys. The
         // arena chunks its slots across 256 MiB buffers, so the budget is a
         // total, not one allocation.
-        let arena_budget_bytes = arena_budget_bytes;
         let slot_bytes = banks
             .iter()
             .flat_map(|b| {

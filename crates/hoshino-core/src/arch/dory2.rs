@@ -675,8 +675,8 @@ impl Inference {
             Kind::Attn => self.attn(p, layer.cache, &act)?,
             Kind::Mlp => self.mlp(p, &act)?,
         }
-        if layer.cond.is_some() {
-            let cond = self.conds[layer.cond.unwrap()].clone();
+        if let Some(cond_idx) = layer.cond {
+            let cond = self.conds[cond_idx].clone();
             self.project(&format!("blk.{p}.loop_gate.weight"), &cond, &self.scale)?;
             DoryKernels::mul_shift(&c, &self.proj, &self.scale, &self.proj, n, 1.0);
         }
