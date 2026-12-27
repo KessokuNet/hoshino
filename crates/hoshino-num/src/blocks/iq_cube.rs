@@ -139,12 +139,15 @@ pub fn iq2_s_chunk(
     let db1 = d * (0.5f32 + f32::cast_from(sc >> 4u32)) * 0.25f32;
     let yb = xbase / 4usize;
     let mut acc = 0.0f32;
+    // The chunk's 4 code bytes and 4 sign bytes each sit in one word.
+    let qwords = word_at(w, qs + chunk * 4usize);
+    let swords = word_at(w, base + 34usize + chunk * 4usize);
     for l in 0..4usize {
-        let qb = iq_byte(w, qs + chunk * 4usize + l);
+        let qb = (qwords >> u32::cast_from(l * 8usize)) & 0xFFu32;
         let idx = usize::cast_from(
             qb | ((qh << u32::cast_from(8usize - 2usize * l)) & 0x300u32),
         );
-        let s = iq_byte(w, base + 34usize + chunk * 4usize + l);
+        let s = (swords >> u32::cast_from(l * 8usize)) & 0xFFu32;
         let lo = grid[idx * 2usize];
         let hi = grid[idx * 2usize + 1usize];
         let db = if l < 2usize { db0 } else { db1 };
@@ -194,8 +197,9 @@ pub fn iq3_xxs_chunk(
     for l in 0..4usize {
         let si = usize::cast_from((aux >> u32::cast_from(l * 7usize)) & 127u32);
         let s = iq_byte(signs, si);
-        let i1 = usize::cast_from(iq_byte(w, qs + chunk * 8usize + 2usize * l));
-        let i2 = usize::cast_from(iq_byte(w, qs + chunk * 8usize + 2usize * l + 1usize));
+        let qq = iq_u16(w, qs + chunk * 8usize + 2usize * l);
+        let i1 = usize::cast_from(qq & 0xFFu32);
+        let i2 = usize::cast_from(qq >> 8u32);
         let g1 = grid[i1];
         let g2 = grid[i2];
         let v0 = y[yb + l * 2usize];
@@ -244,9 +248,13 @@ pub fn iq3_s_chunk(
     let sgn_base = base + 74usize + chunk * 4usize;
     let yb = xbase / 4usize;
     let mut acc = 0.0f32;
+    // The chunk's 4 sign bytes are one word; each l's two code bytes are one
+    // u16 read. One word_at per 2-4 bytes instead of per byte.
+    let masks = word_at(w, sgn_base);
     for l in 0..4usize {
-        let q1 = iq_byte(w, qsi + 2usize * l);
-        let q2 = iq_byte(w, qsi + 2usize * l + 1usize);
+        let qq = iq_u16(w, qsi + 2usize * l);
+        let q1 = qq & 0xFFu32;
+        let q2 = qq >> 8u32;
         let i1 = usize::cast_from(
             q1 | ((h << u32::cast_from(8usize - 2usize * l)) & 256u32),
         );
@@ -255,7 +263,7 @@ pub fn iq3_s_chunk(
         );
         let g1 = grid[i1];
         let g2 = grid[i2];
-        let mask = iq_byte(w, sgn_base + l);
+        let mask = (masks >> u32::cast_from(l * 8usize)) & 0xFFu32;
         let v0 = y[yb + l * 2usize];
         let v1 = y[yb + l * 2usize + 1usize];
         #[unroll]
@@ -300,8 +308,9 @@ pub fn iq1_s_chunk(
     };
     let yb = xbase / 4usize;
     let mut acc = 0.0f32;
+    let qwords = word_at(w, base + 2usize + chunk * 4usize);
     for l in 0..4usize {
-        let qb = iq_byte(w, base + 2usize + chunk * 4usize + l);
+        let qb = (qwords >> u32::cast_from(l * 8usize)) & 0xFFu32;
         let idx = usize::cast_from(
             qb | (((hw >> u32::cast_from(3usize * l)) & 7u32) << 8u32),
         );
@@ -353,12 +362,17 @@ pub fn iq4_xs_chunk(
     let dl = d * (f32::cast_from(ls) - 32.0f32);
     let yb = xbase / 4usize;
     let mut acc = 0.0f32;
+    // A chunk's 16 nibble bytes are four aligned 32-bit words; one word load
+    // per 4 bytes instead of per-byte word_at (the block stride, 136 B, is
+    // word-aligned).
+    let qoff = base + 8usize + chunk * 16usize;
     for j in 0..4usize {
         let vlo = y[yb + j];
         let vhi = y[yb + 4usize + j];
+        let wj = word_at(w, qoff + j * 4usize);
         #[unroll]
         for e in 0..4usize {
-            let b = iq_byte(w, base + 8usize + chunk * 16usize + j * 4usize + e);
+            let b = (wj >> u32::cast_from(e * 8usize)) & 0xFFu32;
             let lo = vals[usize::cast_from(b & 0x0Fu32)];
             let hi = vals[usize::cast_from(b >> 4u32)];
             acc += dl

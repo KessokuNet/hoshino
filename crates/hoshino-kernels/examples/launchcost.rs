@@ -19,6 +19,10 @@ fn bench_matvec(label: &str, kind: u32, rows: usize, cols: usize, device: &burn:
         hoshino_num::ggml::IQ2_XXS => 66,
         hoshino_num::ggml::IQ2_XS => 74,
         hoshino_num::ggml::IQ3_S => 110,
+        hoshino_num::ggml::IQ4_XS => 136,
+        hoshino_num::ggml::Q5_K => 176,
+        hoshino_num::ggml::Q8_0 => 34,
+        hoshino_num::ggml::BF16 => 512,
         _ => 4,
     };
     let w = if kind == 0 {
@@ -70,6 +74,14 @@ fn main() {
     bench_matvec("gsq gate/up iq2xxs", hoshino_num::ggml::IQ2_XXS, 512, 2048, &device);
     bench_matvec("gsq down iq3s", hoshino_num::ggml::IQ3_S, 2048, 512, &device);
     bench_matvec("gsq gate/up iq3s", hoshino_num::ggml::IQ3_S, 512, 2048, &device);
+    bench_matvec("dense attn_q iq4xs", hoshino_num::ggml::IQ4_XS, 8192, 2048, &device);
+    bench_matvec("dense gdn_qkv iq4xs", hoshino_num::ggml::IQ4_XS, 12288, 2048, &device);
+    bench_matvec("dense attn_out iq4xs", hoshino_num::ggml::IQ4_XS, 2048, 4096, &device);
+    bench_matvec("dense ssm_out q5k", hoshino_num::ggml::Q5_K, 2048, 4096, &device);
+    bench_matvec("dense shexp q8_0", hoshino_num::ggml::Q8_0, 512, 2048, &device);
+    bench_matvec("dense hc up q8_0", hoshino_num::ggml::Q8_0, 256, 8192, &device);
+    bench_matvec("dense gdn_qkv bf16", hoshino_num::ggml::BF16, 12288, 2048, &device);
+    bench_matvec("dense attn_q bf16", hoshino_num::ggml::BF16, 8192, 2048, &device);
 
     let n = 200usize;
     let a = backend::upload_f32(&device, &vec![0.2f32; 2048]);
