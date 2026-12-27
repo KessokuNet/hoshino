@@ -136,6 +136,16 @@ fn main() {
     println!("axpy async cpu={:.1}us", t.elapsed().as_secs_f64() * 1e6 / n as f64);
     let t = Instant::now();
     for _ in 0..n {
+        let _ = backend::upload_f32(&device, &[0.0]);
+    }
+    println!("upload_f32([0.0]) async cpu={:.1}us", t.elapsed().as_secs_f64() * 1e6 / n as f64);
+    let t = Instant::now();
+    for _ in 0..n {
+        let _ = backend::upload_f32(&device, &vec![0.0f32; 8192]);
+    }
+    println!("upload_f32(8192) async cpu={:.1}us", t.elapsed().as_secs_f64() * 1e6 / n as f64);
+    let t = Instant::now();
+    for _ in 0..n {
         let _ = backend::alloc_f32(&device, 2048);
     }
     println!("alloc cpu={:.1}us", t.elapsed().as_secs_f64() * 1e6 / n as f64);
