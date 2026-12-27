@@ -59,6 +59,12 @@ impl<T: Clone> KeyCache<T> {
         self.map.len()
     }
 
+    /// Key membership without touching the hit/miss counters; the prefetch
+    /// pass asks only which slices will actually be fetched.
+    pub fn peek(&self, key: ExpertKey) -> bool {
+        self.map.contains_key(&key)
+    }
+
     /// The resident tensor, or `None` when this key has to be uploaded.
     pub fn get(&mut self, key: ExpertKey) -> Option<T> {
         self.lookups += 1;
@@ -156,6 +162,11 @@ impl ExpertArena {
 
     fn chunk_words(&self, chunk: usize) -> usize {
         self.chunks[chunk].dims()[0]
+    }
+
+    /// Whether this slice is already resident; does not move the hit counters.
+    pub fn contains(&self, key: ExpertKey) -> bool {
+        self.slots.peek(key)
     }
 
     /// Slot for `key` if resident, else `None`. The batched path counts its
@@ -690,13 +701,26 @@ pub fn moe_ffn_device(
         weight: f32,
     }
     let mut resolved: Vec<Resolved> = Vec::with_capacity(r.experts.len());
-    banks.pin_route(&r.experts);
+    // Only slices that will actually be fetched pay the readahead/mlock: the
+    // arena holds ~86% of the route, and advising/mlocking those pages is a
+    // syscall spent on data nobody will read from the map.
+    let missing: Vec<usize> = r
+        .experts
+        .iter()
+        .copied()
+        .filter(|&e| {
+            !(arena.contains((layer, 0, e))
+                && arena.contains((layer, 1, e))
+                && arena.contains((layer, 2, e)))
+        })
+        .collect();
+    banks.pin_route(&missing);
     // Prefetch overlaps the fault-in with the shared-expert launches queued
     // above (the dwell after `route()`), instead of stalling before them.
     // Magnitude orders it the same way: issue the transfer hint, then queue
     // independent compute while pages land.
     let _pf = tracing::debug_span!("moe_prefetch").entered();
-    banks.prefetch(&r.experts)?;
+    banks.prefetch(&missing)?;
     drop(_pf);
     let _rs = tracing::debug_span!("moe_resolve").entered();
     let mut pending: Vec<(usize, Arc<Vec<u8>>)> = Vec::new();
