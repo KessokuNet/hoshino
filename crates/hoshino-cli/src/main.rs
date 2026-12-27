@@ -331,6 +331,7 @@ fn run_once(args: RunArgs) {
         eprintln!("a prompt is required (or use `hoshino chat`)");
         std::process::exit(2);
     };
+    let t_load = std::time::Instant::now();
     let (tok, mut model) = match load_runner(&args) {
         Ok(v) => v,
         Err(e) => {
@@ -345,14 +346,23 @@ fn run_once(args: RunArgs) {
             std::process::exit(1);
         }
     };
+    let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
     info!(prompt_tokens = prompt_ids.len(), "prompt tokenized");
+    let mut warmup_ms = 0.0f64;
     if args.warmup {
         let warm = prompt_ids.len().min(16);
+        let t_warm = std::time::Instant::now();
         if let Err(e) = model.generate(&prompt_ids[..warm], 2, true) {
             eprintln!("{e}");
             std::process::exit(1);
         }
+        warmup_ms = t_warm.elapsed().as_secs_f64() * 1000.0;
     }
+    info!(
+        load_ms = load_ms,
+        warmup_ms = warmup_ms,
+        "load phase (resolved->tokenized, includes tensor uploads)"
+    );
     match model.generate(&prompt_ids, args.max_tokens, false) {
         Ok(report) => {
             println!("output: {}", tok.decode(&report.generated));
@@ -361,11 +371,17 @@ fn run_once(args: RunArgs) {
                 serde_json::json!({
                     "prompt_tokens": report.prompt_tokens,
                     "gen_tokens": report.gen_tokens,
+                    "load_ms": load_ms,
+                    "warmup_ms": warmup_ms,
                     "prefill_ms": report.prefill_ms,
                     "prefill_tok_s": report.prefill_tok_s,
                     "prefix_cached": report.prefix_cached,
                     "decode_ms_per_tok": report.decode_ms_per_tok,
                     "decode_tok_s": report.decode_tok_s,
+                    "step_ms_per_tok": report.step.step_ms,
+                    "block_ms_per_tok": report.step.block_ms,
+                    "moe_ms_per_tok": report.step.moe_ms,
+                    "head_ms_per_tok": report.step.head_ms,
                     "expert_lookups": report.expert_lookups,
                     "expert_hits": report.expert_hits,
                     "vram_peak_mb": report.vram_peak_mb,

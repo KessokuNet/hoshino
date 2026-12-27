@@ -38,6 +38,20 @@ pub enum StopReason {
     Cancelled,
 }
 
+/// Per-step span sums of the decoded steps, averaged per token. Zero where
+/// the backend does not record them.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StepProfile {
+    /// Whole `step` wall time, including the head.
+    pub step_ms: f64,
+    /// Sum of the per-layer block spans.
+    pub block_ms: f64,
+    /// The part of `block_ms` spent in the MoE FFN.
+    pub moe_ms: f64,
+    /// Head mixer plus output logits, outside the blocks.
+    pub head_ms: f64,
+}
+
 /// Generation report shared by every arch backend.
 #[derive(Debug, Clone)]
 pub struct GenReport {
@@ -59,6 +73,8 @@ pub struct GenReport {
     pub prefix_cached: usize,
     pub vram_peak_mb: f64,
     pub stop_reason: StopReason,
+    /// Where a decoded token's time went, averaged over the timed decode steps.
+    pub step: StepProfile,
 }
 
 /// The only thing the front-end may know about a backend.
