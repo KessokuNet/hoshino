@@ -65,6 +65,17 @@ pub trait Backend: burn::backend::Backend {
         unimplemented!("axpy runs on the cube backend")
     }
 
+    #[fusion(dtype = routed, shape = routed)]
+    fn gated_add(
+        routed: FloatTensor<Self>,
+        shared: FloatTensor<Self>,
+        glyph: FloatTensor<Self>,
+        n: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (routed, shared, glyph, n);
+        unimplemented!("gated_add runs on the cube backend")
+    }
+
     #[fusion(dtype = dst, shape = dst)]
     fn copy_f32(
         src: FloatTensor<Self>,
@@ -617,6 +628,22 @@ impl Backend for CubeBackend {
     ) -> FloatTensor<Self> {
         Ops::axpy(&acc.client, &acc.handle, &src.handle, weight, n);
         acc
+    }
+
+    fn gated_add(
+        routed: FloatTensor<Self>,
+        shared: FloatTensor<Self>,
+        glyph: FloatTensor<Self>,
+        n: usize,
+    ) -> FloatTensor<Self> {
+        Ops::gated_add(
+            &routed.client,
+            &routed.handle,
+            &shared.handle,
+            &glyph.handle,
+            n,
+        );
+        routed
     }
 
     fn copy_f32(
@@ -1408,6 +1435,21 @@ pub fn axpy(acc: Tensor<1>, src: Tensor<1>, weight: f32, n: usize) -> Tensor<1> 
         acc.into_dispatch(),
         src.into_dispatch(),
         weight,
+        n,
+    ))
+}
+
+/// routed + sigmoid(glyph[0]) * shared, with the gate applied on the device.
+pub fn gated_add(
+    routed: Tensor<1>,
+    shared: Tensor<1>,
+    glyph: Tensor<1>,
+    n: usize,
+) -> Tensor<1> {
+    float(Dispatch::gated_add(
+        routed.into_dispatch(),
+        shared.into_dispatch(),
+        glyph.into_dispatch(),
         n,
     ))
 }

@@ -1058,6 +1058,18 @@ pub fn axpy(acc: &mut [f32], src: &[f32], weight: f32, n: usize) {
     }
 }
 
+/// routed + sigmoid(glyph[0]) * shared, the shared-expert gate folded into the
+/// last add so the FFN output never needs a readback to compute it.
+#[cube(launch)]
+pub fn gated_add(routed: &mut [f32], shared: &[f32], glyph: &[f32], n: usize) {
+    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    if i < n {
+        let g = glyph[0];
+        let s = 1.0f32 / (1.0f32 + (-g).exp());
+        routed[i] = routed[i] + s * shared[i];
+    }
+}
+
 #[cube(launch)]
 pub fn swiglu(gate: &[f32], up: &[f32], out: &mut [f32], n: usize) {
     let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
@@ -2764,6 +2776,27 @@ impl Ops {
         let (count, block) = grid(n);
         unsafe {
             axpy::launch(client, count, block, arg(acc, n), arg(src, n), weight, n);
+        }
+    }
+
+    pub fn gated_add(
+        client: &Client,
+        routed: &Handle,
+        shared: &Handle,
+        glyph: &Handle,
+        n: usize,
+    ) {
+        let (count, block) = grid(n);
+        unsafe {
+            gated_add::launch(
+                client,
+                count,
+                block,
+                arg(routed, n),
+                arg(shared, n),
+                arg(glyph, 1),
+                n,
+            );
         }
     }
 

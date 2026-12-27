@@ -544,6 +544,7 @@ impl Trunk {
             &mut self.expert_bytes,
             &mut self.dense,
         )?;
+        let sub = backend::read_f32(&sub, self.hp.n_embd)?;
         combine(
             res,
             &sub,

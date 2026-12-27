@@ -516,7 +516,7 @@ pub fn moe_ffn_device(
     arena: &mut ExpertArena,
     bytes_cache: &mut KeyCache<Arc<Vec<u8>>>,
     dense: &mut DenseCache,
-) -> Result<Vec<f32>, String> {
+) -> Result<backend::Tensor<1>, String> {
     if x.len() != w.n_embd {
         return Err(format!(
             "FFN input is {} wide, the block reads {}",
@@ -575,20 +575,9 @@ pub fn moe_ffn_device(
         );
         routed = backend::axpy(routed, down, weight, w.n_embd);
     }
-    // Every launch above is queued without a readback; one sync brings back
-    // the shared result, the routed sum and the shared-expert gate together.
-    let packed = backend::alloc_f32(&device, 2 * w.n_embd + 1);
-    let _ = backend::copy_f32(shared, 0, packed.clone(), 0, w.n_embd);
-    let _ = backend::copy_f32(routed, 0, packed.clone(), w.n_embd, w.n_embd);
-    let _ = backend::copy_f32(glyph, 0, packed.clone(), 2 * w.n_embd, 1);
-    let raw = backend::read_f32(&packed, 2 * w.n_embd + 1)?;
-    let g = raw[2 * w.n_embd];
-    let s = 1.0 / (1.0 + (-g).exp());
-    let mut out = vec![0.0f32; w.n_embd];
-    for (i, v) in out.iter_mut().enumerate() {
-        *v = s * raw[i] + raw[w.n_embd + i];
-    }
-    Ok(out)
+    // The gate is folded into the last add: the routed sum, the shared expert
+    // and the gate scalar stay on the device for the caller's combine.
+    Ok(backend::gated_add(routed, shared, glyph, w.n_embd))
 }
 
 /// Queues the shared expert and its router head on the device. The two
@@ -977,6 +966,29 @@ mod tests {
         let s = 1.0 / (1.0 + (-glyph[0]).exp());
         for (a, b) in host.iter().zip(&shared) {
             assert!((a - b * s).abs() < 1e-4, "{host:?} vs {shared:?}");
+        }
+    }
+
+    /// The last add folds the shared-expert gate into the routed sum on the
+    /// device; it has to equal the host formula it replaces.
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn gated_add_matches_the_host_formula() {
+        let device = backend::vulkan_device();
+        let routed = vec![0.1f32, -0.4, 0.0, 1.25];
+        let shared = vec![0.5f32, 0.25, -0.75, 0.3];
+        let glyph = vec![0.7f32];
+        let out = backend::gated_add(
+            backend::upload_f32(&device, &routed),
+            backend::upload_f32(&device, &shared),
+            backend::upload_f32(&device, &glyph),
+            routed.len(),
+        );
+        let got = backend::read_f32(&out, routed.len()).unwrap();
+        let s = 1.0 / (1.0 + (-glyph[0]).exp());
+        for i in 0..routed.len() {
+            let want = routed[i] + s * shared[i];
+            assert!((got[i] - want).abs() < 1e-6, "{got:?} vs {want}");
         }
     }
 
