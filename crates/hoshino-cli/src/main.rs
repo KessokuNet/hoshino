@@ -193,45 +193,38 @@ struct ServeArgs {
 }
 
 fn init_tracing() {
-    #[cfg(feature = "profile")]
-    {
-        let _guard = tracing_profile::init_tracing().unwrap();
-        std::mem::forget(_guard);
-        return;
-    }
-    #[cfg(not(feature = "profile"))]
-    {
+    use tracing_profile::{PrintTreeConfig, PrintTreeLayer};
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+    // HOSHINO_LOG takes precedence over RUST_LOG so the engine's own filter
+    // does not collide with libraries that key off RUST_LOG.
+    let filter = std::env::var("HOSHINO_LOG")
+        .or_else(|_| std::env::var("RUST_LOG"))
+        .ok()
+        .and_then(|s| tracing_subscriber::EnvFilter::try_new(s).ok())
+        .unwrap_or_else(|| tracing_subscriber::EnvFilter::new("info"));
     let fmt = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
         .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE);
+    let (tree_layer, guard) = PrintTreeLayer::new(PrintTreeConfig::default());
+    std::mem::forget(guard);
 
     #[cfg(feature = "tracy")]
     let layer = tracing_subscriber::registry()
         .with(filter)
         .with(fmt)
         .with(span_time::layer())
+        .with(tree_layer)
         .with(tracing_tracy::TracyLayer::default());
-    #[cfg(all(not(feature = "tracy"), not(feature = "profile")))]
-    let layer = tracing_subscriber::registry()
-        .with(filter)
-        .with(fmt)
-        .with(span_time::layer());
-
-    #[cfg(feature = "tracy")]
+    #[cfg(not(feature = "tracy"))]
     let layer = tracing_subscriber::registry()
         .with(filter)
         .with(fmt)
         .with(span_time::layer())
-        .with(tracing_tracy::TracyLayer::default());
+        .with(tree_layer);
 
-    #[cfg(not(feature = "profile"))]
     layer.init();
-    }
 }
 
 fn main() {

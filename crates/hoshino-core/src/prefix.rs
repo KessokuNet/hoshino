@@ -653,7 +653,7 @@ impl Cache {
         };
         let key = key_hex(&self.stamp, self.kv, &ids[..capture.n_tokens]);
         let bytes = encode(&snap);
-        tracing::info!(
+        tracing::debug!(
             tokens = capture.n_tokens,
             bytes = bytes.len(),
             kv = ?self.kv,

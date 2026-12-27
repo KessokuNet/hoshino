@@ -639,7 +639,7 @@ impl Inference {
             self.reset_state();
             return 0;
         }
-        tracing::info!(tokens = n, "prefix cache hit");
+        tracing::debug!(tokens = n, "prefix cache hit");
         n
     }
 
@@ -1929,7 +1929,7 @@ impl Inference {
             let _guard = span.enter();
             self.forward_chunk(prefilled, count)?;
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            tracing::info!(chunk = chunk_idx, tokens = count, ms, "prefill chunk done");
+            tracing::trace!(chunk = chunk_idx, tokens = count, ms, "prefill chunk done");
             if !quiet {
                 println!(
                     "prefill chunk={} tokens={} ms={:.2} tok_s={:.2} kv_ops={} sampler_calls={}",
@@ -1995,7 +1995,7 @@ impl Inference {
                     vram_used_mb()
                 );
             }
-            tracing::info!(step = step + 1, token = tok, ms, "decode step done");
+            tracing::trace!(step = step + 1, token = tok, ms, "decode step done");
             vram_peak_mb = vram_peak_mb.max(vram_used_mb());
             decode_total_ms += ms;
             steps_timed += 1;

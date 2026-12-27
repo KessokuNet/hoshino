@@ -123,16 +123,13 @@ fn load(
     ctx: usize,
     cfg: &hoshino_core::TrunkConfig,
 ) -> Result<Box<dyn ModelArch>, String> {
-    let started = std::time::Instant::now();
-    let gguf = hoshino_gguf::open_gguf(&model.path)?;
-    let family = hoshino_gguf::metadata_str(&gguf.metadata, "general.architecture").unwrap_or("");
-    let arch = crate::load_arch(&gguf, family, ctx, cfg)?;
-    tracing::info!(
-        model = %model.id,
-        ms = started.elapsed().as_millis() as u64,
-        "model resident"
-    );
-    Ok(arch)
+    tracing::info_span!("model_load", model = %model.id).in_scope(|| {
+        let gguf = hoshino_gguf::open_gguf(&model.path)?;
+        let family = hoshino_gguf::metadata_str(&gguf.metadata, "general.architecture").unwrap_or("");
+        let arch = crate::load_arch(&gguf, family, ctx, cfg)?;
+        tracing::info!(model = %model.id, "model resident");
+        Ok(arch)
+    })
 }
 
 impl GenerationHandle for Engine {

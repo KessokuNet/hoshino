@@ -522,7 +522,7 @@ impl Trunk {
                     let _ = cached_weight(&mut experts, layer, 2, expert, dg);
                 }
             }
-            tracing::info!(gpu_expert_bytes, "statically uploaded all GPU-layer expert slices");
+            tracing::debug!(gpu_expert_bytes, "statically uploaded all GPU-layer expert slices");
         }
         Ok(Self {
             head_mix: HcMix::load_head(file, hp.hc, hp.n_embd, hp.hc_low_rank, hp.eps)?,
