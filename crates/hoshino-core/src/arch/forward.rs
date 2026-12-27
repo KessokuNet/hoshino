@@ -300,12 +300,12 @@ pub struct Trunk {
 }
 
 /// First N trunk layers compute their routed experts on the host from the
-/// mapped file pages; the rest stay on the device. Default 20: the ctx128/
-/// max8 GSQ re-sweep with the fused host matvec (31fe31e) reads decode
-/// ms/tok N=0 632, N=10 548, N=20 410, N=30 495 (means of repeats), so the
-/// knee moved from 0 to 20 once host dequantize-then-dot left. N=30 leaves
-/// only ~50 ms/tok of device MoE but host prefill (1714-1776 ms) grows.
-const DEFAULT_CPU_EXPERT_LAYERS: usize = 20;
+/// mapped file pages; the rest stay on the device. Default 0 (all device):
+/// with the 2 GiB chunked arena (86% hits) ctx128/max8 GSQ reads decode
+/// N=0 202 ms/tok with GPU busy ~55-58% in the decode window, against
+/// N=20 353 ms/tok with ~26-34% GPU: the earlier N=20 default was measured
+/// against the 1 GiB arena where N=0 only hit 64%.
+const DEFAULT_CPU_EXPERT_LAYERS: usize = 0;
 
 fn cpu_expert_layers() -> usize {
     std::env::var("HOSHINO_CPU_EXPERT_LAYERS")
