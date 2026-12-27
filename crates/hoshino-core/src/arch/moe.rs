@@ -667,6 +667,8 @@ pub fn moe_ffn_device(
     // routed experts' codec dot: quantize once.
     let (qx, qs) = q8(&device, x_t, w.n_embd)?;
     let q8x = (qx.clone(), qs.clone());
+    // Skip the on-device top-k kernel: read the router logits back (one sync)
+    // and select on the host. Cheaper than routed_topk + sync on this driver.
     let _rt = tracing::debug_span!("moe_router_t").entered();
     let router_t = f32_matvec_q(&device, dense, &ys, &w.router, x_t, Some(&q8x), w.n_expert, w.n_embd);
     drop(_rt);
@@ -677,26 +679,11 @@ pub fn moe_ffn_device(
     // One buffer, one sync: ids in [0..k), weights in [k..2k). Split after
     // the readback instead of syncing twice (GGML's argmax reads one tensor
     // back, not two).
-    let packed = backend::alloc_f32(&device, 2 * n_used);
-    let (sel_t, wt_t) = backend::arena_views_2k(&packed, n_used);
-    let (sel_t, wt_t) = backend::routed_topk(router_t, sel_t, wt_t, w.n_expert, n_used);
-    let _ = (sel_t, wt_t);
-    let both = {
+    let router_logits = {
         let _s = tracing::debug_span!("moe_route_sync").entered();
-        backend::read_f32(&packed, 2 * n_used)?
+        backend::read_f32(&router_t, w.n_expert)?
     };
-    let sel: Vec<f32> = both[..n_used].to_vec();
-    let wt: Vec<f32> = both[n_used..].to_vec();
-    let r = if wt.iter().all(|v| v.is_finite() && *v > 0.0) {
-        Route {
-            experts: sel.iter().map(|v| *v as usize).collect(),
-            weights: wt,
-        }
-    } else {
-        let _s = tracing::debug_span!("moe_router_host").entered();
-        let router = backend::read_f32(&f32_matvec(&device, dense, &ys, &w.router, x_t, w.n_expert, w.n_embd), w.n_expert)?;
-        route(&router, n_used)?
-    };
+    let r = route(&router_logits, n_used)?;
     let (shared, glyph) = {
         let _s = tracing::debug_span!("moe_shared").entered();
         shared_expert_launch(&device, dense, &ys, x_t, w, Some(&q8x))
