@@ -144,6 +144,51 @@ knows what a tensor is.
   fn read_f32(buf: &Tensor, n: usize) -> Result<Vec<f32>, String> { ... }
   ```
 
+  More patterns:
+
+  ```rust
+  use tracing::{debug_span, field, info_span, instrument};
+
+  // Display vs Debug sigils, dotted field, empty field recorded later.
+  #[instrument(skip_all, fields(layer, out_dim, in_dim, ms = field::Empty))]
+  pub fn matvec(&mut self, x: &Tensor, w: &Weights) -> Result<Tensor, String> {
+      let span = tracing::Span::current();
+      let y = info_span!("matvec_kernel", %w.name, ?x.shape).in_scope(|| w.dot(x))?;
+      span.record("out_elems", y.len());
+      Ok(y)
+  }
+
+  // Constant as field name, quoted/reserved names, local shorthand.
+  const OP: &str = "decode";
+  #[instrument(skip_all, fields({OP} = "step", "type" = "fwd", user))]
+  pub fn step(&mut self, user: &str) -> Result<u32, String> { ... }
+
+  // Parent / follows_from / or_current for spawned work.
+  #[instrument(skip_all, parent = &self.span)]
+  pub fn block(&mut self, layer: usize) -> Result<(), String> { ... }
+
+  pub fn spawn_decode(&self, cause: tracing::span::Id) {
+      let span = debug_span!("decode_task").or_current();
+      // causal, not parent:
+      span.follows_from(cause);
+      std::thread::spawn(move || span.in_scope(|| { /* ... */ }));
+  }
+
+  // Async function: span enters/exits on every poll.
+  #[instrument(skip_all, fields(req_id))]
+  pub async fn serve(&self, req_id: u64) -> Result<(), String> {
+      let v = self.compute().await?; // span correctly suspended across await
+      Ok(v)
+  }
+
+  // record_all! for several late values at once.
+  pub fn finish(&self) {
+      let span = tracing::info_span!("finish", a = field::Empty, b = field::Empty);
+      let _e = span.entered();
+      record_all!(span, a = ?self.a, b = %self.b);
+  }
+  ```
+
 ## Repository hygiene
 
 - Machine-specific facts (model paths, caches, GPU, ops rules, oracle server)
