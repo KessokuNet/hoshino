@@ -1,0 +1,7 @@
+# Detect tracing span guards held across `.await` points.
+await-holding-invalid-types = [
+    { path = "tracing::span::Entered", reason = "spans must be entered and exited on the same thread; entered guards must not be held across `.await`" },
+    { path = "tracing::span::EnteredSpan", reason = "spans must be entered and exited on the same thread; entered guards must not be held across `.await`" },
+]
+
+msrv = "1.71"
