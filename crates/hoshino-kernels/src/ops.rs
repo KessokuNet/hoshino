@@ -1058,6 +1058,21 @@ pub fn axpy(acc: &mut [f32], src: &[f32], weight: f32, n: usize) {
     }
 }
 
+/// Weighted sum of `n_exp` expert output rows in one launch:
+/// `acc[i] += sum_e w[e] * src[e * rows + i]`. Replaces one `axpy` launch per
+/// routed expert.
+#[cube(launch)]
+pub fn axpy_rows(acc: &mut [f32], src: &[f32], weights: &[f32], n_exp: usize, rows: usize) {
+    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    if i < rows {
+        let mut sum = 0.0f32;
+        for e in 0..n_exp {
+            sum += weights[e] * src[e * rows + i];
+        }
+        acc[i] = acc[i] + sum;
+    }
+}
+
 /// On-device top-k over router logits. Lane 0 does the `k` argmax rounds
 /// serially (256 experts x 8 rounds is ~2k reads, nothing next to a matvec);
 /// the eight picks live in eight scalars, ties go to the lower expert index
@@ -3114,6 +3129,29 @@ impl Ops {
         let (count, block) = grid(n);
         unsafe {
             axpy::launch(client, count, block, arg(acc, n), arg(src, n), weight, n);
+        }
+    }
+
+    pub fn axpy_rows(
+        client: &Client,
+        acc: &Handle,
+        src: &Handle,
+        weights: &Handle,
+        n_exp: usize,
+        rows: usize,
+    ) {
+        let (count, block) = grid(rows);
+        unsafe {
+            axpy_rows::launch(
+                client,
+                count,
+                block,
+                arg(acc, rows),
+                arg(src, n_exp * rows),
+                arg(weights, n_exp),
+                n_exp,
+                rows,
+            );
         }
     }
 

@@ -936,7 +936,8 @@ fn attention_tensor(
             }
             cache.dev = Some(dev);
         }
-        let qg = f32_matvec(&device, dense, &ys, &w.q_gate, x_t, 2 * q_rows, hp.n_embd);
+        let q8x = crate::arch::dense::q8_activation(&device, x_t, hp.n_embd);
+        let qg = f32_matvec_q(&device, dense, &ys, &w.q_gate, x_t, Some(&q8x), 2 * q_rows, hp.n_embd);
         let qn = backend::rope_tail_apply(
             backend::rms_norm_heads(
                 qg.clone(),
@@ -955,7 +956,7 @@ fn attention_tensor(
         );
         let kn = backend::rope_tail_apply(
             backend::rms_norm_heads(
-                f32_matvec(&device, dense, &ys, &w.k, x_t, kv_rows, hp.n_embd),
+                f32_matvec_q(&device, dense, &ys, &w.k, x_t, Some(&q8x), kv_rows, hp.n_embd),
                 dense.get(&device, &w.k_norm),
                 backend::alloc_f32(&device, kv_rows),
                 hp.n_kv,
@@ -969,7 +970,7 @@ fn attention_tensor(
             pos,
             hp.rope_base,
         );
-        let v_t = f32_matvec(&device, dense, &ys, &w.v, x_t, kv_rows, hp.n_embd);
+        let v_t = f32_matvec_q(&device, dense, &ys, &w.v, x_t, Some(&q8x), kv_rows, hp.n_embd);
         let dev = cache.dev.as_mut().expect("dev kv");
         dev.push(kn, v_t, pos, hp.n_kv, hp.head_dim)?;
         cache.tokens = n;
@@ -1024,7 +1025,8 @@ fn attention_tensor(
     // in cached_context only scores. q_gate is split host-side (interleaved
     // per head), then q/gate/k/v ride back in ONE packed sync instead of
     // five: packed = [q_normed_rope | gate | k_normed_rope | v].
-    let qg = f32_matvec(&device, dense, &ys, &w.q_gate, x_t, 2 * q_rows, hp.n_embd);
+    let q8x = crate::arch::dense::q8_activation(&device, x_t, hp.n_embd);
+    let qg = f32_matvec_q(&device, dense, &ys, &w.q_gate, x_t, Some(&q8x), 2 * q_rows, hp.n_embd);
     let q_gate = backend::read_f32(&qg, 2 * q_rows)?;
     let (q, gate) = split_q_gate(&q_gate, hp);
     let qn = backend::rope_tail_apply(
@@ -1045,7 +1047,7 @@ fn attention_tensor(
     );
     let kn = backend::rope_tail_apply(
         backend::rms_norm_heads(
-            f32_matvec(&device, dense, &ys, &w.k, x_t, kv_rows, hp.n_embd),
+            f32_matvec_q(&device, dense, &ys, &w.k, x_t, Some(&q8x), kv_rows, hp.n_embd),
             dense.get(&device, &w.k_norm),
             backend::alloc_f32(&device, kv_rows),
             hp.n_kv,
@@ -1059,7 +1061,7 @@ fn attention_tensor(
         pos,
         hp.rope_base,
     );
-    let v_t = f32_matvec(&device, dense, &ys, &w.v, x_t, kv_rows, hp.n_embd);
+    let v_t = f32_matvec_q(&device, dense, &ys, &w.v, x_t, Some(&q8x), kv_rows, hp.n_embd);
     let gate_t = backend::upload_f32(&device, &gate);
     // One packed staging buffer, one sync: [qn | gate | kn | v].
     let packed = backend::alloc_f32(&device, q_rows + q_rows + kv_rows + kv_rows);
@@ -1248,6 +1250,20 @@ fn f32_matvec(
     in_dim: usize,
 ) -> backend::Tensor<1> {
     dense.matvec(device, w, x, ys, out_dim, in_dim)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn f32_matvec_q(
+    device: &burn::tensor::Device,
+    dense: &mut DenseCache,
+    ys: &backend::Tensor<1>,
+    w: &Dense,
+    x: &backend::Tensor<1>,
+    q8: Option<&(backend::Tensor<1>, backend::Tensor<1>)>,
+    out_dim: usize,
+    in_dim: usize,
+) -> backend::Tensor<1> {
+    dense.matvec_q(device, w, x, q8, ys, out_dim, in_dim)
 }
 
 /// RMS-norm each head over its own `head_dim` lanes, scaled by the shared

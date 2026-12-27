@@ -190,15 +190,49 @@ impl DenseCache {
         out_dim: usize,
         in_dim: usize,
     ) -> backend::Tensor<1> {
+        self.matvec_q(device, w, x, None, ys_f32, out_dim, in_dim)
+    }
+
+    /// Like [`Self::matvec`] but takes an already-quantized `(y, ys)` of `x`
+    /// when several packed matrices read the same input (GDN's four
+    /// projections, attention's q/k/v, MoE's router and shared expert): one
+    /// quantize kernel per activation instead of one per matvec.
+    pub fn matvec_q(
+        &mut self,
+        device: &burn::tensor::Device,
+        w: &Dense,
+        x: &backend::Tensor<1>,
+        q8: Option<&(backend::Tensor<1>, backend::Tensor<1>)>,
+        ys_f32: &backend::Tensor<1>,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> backend::Tensor<1> {
         let weights = self.weight(device, w);
         let out = backend::alloc_f32(device, out_dim);
         if w.packed.is_some() {
-            let y = backend::alloc_f32(device, in_dim);
-            let ys = backend::alloc_f32(device, in_dim / 32);
-            let (y, ys) = backend::quantize_q8(x.clone(), y, ys, in_dim);
-            backend::matvec(w.kind, weights, y, ys, out, out_dim, in_dim)
+            match q8 {
+                Some((y, ys)) => backend::matvec(w.kind, weights, y.clone(), ys.clone(), out, out_dim, in_dim),
+                None => {
+                    let (y, ys) = q8_activation(device, x, in_dim);
+                    backend::matvec(w.kind, weights, y, ys, out, out_dim, in_dim)
+                }
+            }
         } else {
             backend::matvec(0, weights, x.clone(), ys_f32.clone(), out, out_dim, in_dim)
         }
     }
+}
+
+/// Quantize one activation for packed dense matvecs of the same input width.
+pub fn q8_activation(
+    device: &burn::tensor::Device,
+    x: &backend::Tensor<1>,
+    in_dim: usize,
+) -> (backend::Tensor<1>, backend::Tensor<1>) {
+    backend::quantize_q8(
+        x.clone(),
+        backend::alloc_f32(device, in_dim),
+        backend::alloc_f32(device, in_dim / 32),
+        in_dim,
+    )
 }

@@ -238,23 +238,26 @@ pub fn gdn_block_tensor(
 
     let device = backend::vulkan_device();
     let ys = backend::upload_f32(&device, &[0.0]);
-    let conv_in = f32_matvec(&device, dense, &ys, &w.conv_rows, x_t, channels, w.n_embd);
-    let z = f32_matvec(&device, dense, &ys, &w.gate_rows, x_t, value_dim, w.n_embd);
-    let beta_in = f32_matvec(
+    let q8x = crate::arch::dense::q8_activation(&device, x_t, w.n_embd);
+    let conv_in = f32_matvec_q(&device, dense, &ys, &w.conv_rows, x_t, Some(&q8x), channels, w.n_embd);
+    let z = f32_matvec_q(&device, dense, &ys, &w.gate_rows, x_t, Some(&q8x), value_dim, w.n_embd);
+    let beta_in = f32_matvec_q(
         &device,
         dense,
         &ys,
         &w.beta_rows,
         x_t,
+        Some(&q8x),
         w.time_step_rank,
         w.n_embd,
     );
-    let alpha_in = f32_matvec(
+    let alpha_in = f32_matvec_q(
         &device,
         dense,
         &ys,
         &w.alpha_rows,
         x_t,
+        Some(&q8x),
         w.time_step_rank,
         w.n_embd,
     );
@@ -401,6 +404,20 @@ fn f32_matvec(
     in_dim: usize,
 ) -> backend::Tensor<1> {
     dense.matvec(device, w, x, ys, out_dim, in_dim)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn f32_matvec_q(
+    device: &burn::tensor::Device,
+    dense: &mut DenseCache,
+    ys: &backend::Tensor<1>,
+    w: &Dense,
+    x: &backend::Tensor<1>,
+    q8: Option<&(backend::Tensor<1>, backend::Tensor<1>)>,
+    out_dim: usize,
+    in_dim: usize,
+) -> backend::Tensor<1> {
+    dense.matvec_q(device, w, x, q8, ys, out_dim, in_dim)
 }
 
 /// Four-tap causal depthwise convolution followed by SiLU, split into q, k and

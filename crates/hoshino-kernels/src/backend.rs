@@ -83,6 +83,18 @@ pub trait Backend: burn::backend::Backend {
         unimplemented!("axpy runs on the cube backend")
     }
 
+    #[fusion(dtype = acc, shape = acc)]
+    fn axpy_rows(
+        acc: FloatTensor<Self>,
+        src: FloatTensor<Self>,
+        weights: FloatTensor<Self>,
+        n_exp: usize,
+        rows: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (acc, src, weights, n_exp, rows);
+        unimplemented!("axpy_rows runs on the cube backend")
+    }
+
     #[fusion(dtype = routed, shape = routed)]
     fn gated_add(
         routed: FloatTensor<Self>,
@@ -744,6 +756,24 @@ impl Backend for CubeBackend {
         n: usize,
     ) -> FloatTensor<Self> {
         Ops::axpy(&acc.client, &acc.handle, &src.handle, weight, n);
+        acc
+    }
+
+    fn axpy_rows(
+        acc: FloatTensor<Self>,
+        src: FloatTensor<Self>,
+        weights: FloatTensor<Self>,
+        n_exp: usize,
+        rows: usize,
+    ) -> FloatTensor<Self> {
+        Ops::axpy_rows(
+            &acc.client,
+            &acc.handle,
+            &src.handle,
+            &weights.handle,
+            n_exp,
+            rows,
+        );
         acc
     }
 
@@ -1802,6 +1832,23 @@ pub fn axpy(acc: Tensor<1>, src: Tensor<1>, weight: f32, n: usize) -> Tensor<1> 
         src.into_dispatch(),
         weight,
         n,
+    ))
+}
+
+/// Weighted sum of `n_exp` expert output rows: `acc[i] += sum_e w[e] * src[e * rows + i]`.
+pub fn axpy_rows(
+    acc: Tensor<1>,
+    src: Tensor<1>,
+    weights: Tensor<1>,
+    n_exp: usize,
+    rows: usize,
+) -> Tensor<1> {
+    float(Dispatch::axpy_rows(
+        acc.into_dispatch(),
+        src.into_dispatch(),
+        weights.into_dispatch(),
+        n_exp,
+        rows,
     ))
 }
 

@@ -665,8 +665,12 @@ pub fn moe_ffn_device(
     }
     let device = backend::vulkan_device();
     let ys = backend::upload_f32(&device, &[0.0]);
+    // One Q8 activation of x serves the router, the shared expert and the
+    // routed experts' codec dot: quantize once.
+    let (qx, qs) = q8(&device, x_t, w.n_embd)?;
+    let q8x = (qx.clone(), qs.clone());
     let _rt = tracing::debug_span!("moe_router_t").entered();
-    let router_t = f32_matvec(&device, dense, &ys, &w.router, x_t, w.n_expert, w.n_embd);
+    let router_t = f32_matvec_q(&device, dense, &ys, &w.router, x_t, Some(&q8x), w.n_expert, w.n_embd);
     drop(_rt);
     // On-device top-k: the sort runs on the GPU and only the k selected ids
     // and renormalized weights come back (2k numbers, not n_expert logits).
@@ -697,9 +701,8 @@ pub fn moe_ffn_device(
     };
     let (shared, glyph) = {
         let _s = tracing::debug_span!("moe_shared").entered();
-        shared_expert_launch(&device, dense, &ys, x_t, w)
+        shared_expert_launch(&device, dense, &ys, x_t, w, Some(&q8x))
     };
-    let (qx, qs) = q8(&device, x_t, w.n_embd)?;
     // Resolve every expert weight (and thus every arena upload) before any
     // matvec is launched, so the uploads drain in one batch instead of
     // stalling the queue between kernels.
@@ -858,10 +861,16 @@ pub fn moe_ffn_device(
             w.n_ff,
             w.n_ff,
         );
-        for (i, res) in resolved.iter().enumerate() {
-            let view = backend::view_words_at(&down, i * w.n_embd, w.n_embd);
-            routed = backend::axpy(routed, view, res.weight, w.n_embd);
-        }
+        routed = backend::axpy_rows(
+            routed,
+            down,
+            backend::upload_f32(
+                &device,
+                &resolved.iter().map(|r| r.weight).collect::<Vec<_>>(),
+            ),
+            n_exp,
+            w.n_embd,
+        );
     } else {
     for res in &resolved {
         let gate = launch_expert(
@@ -914,12 +923,13 @@ fn shared_expert_launch(
     ys: &backend::Tensor<1>,
     x_t: &backend::Tensor<1>,
     w: &MoeWeights,
+    q8: Option<&(backend::Tensor<1>, backend::Tensor<1>)>,
 ) -> (backend::Tensor<1>, backend::Tensor<1>) {
-    let gate = f32_matvec(device, dense, ys, &w.shexp_gate, x_t, w.n_ff_shexp, w.n_embd);
-    let up = f32_matvec(device, dense, ys, &w.shexp_up, x_t, w.n_ff_shexp, w.n_embd);
+    let gate = f32_matvec_q(device, dense, ys, &w.shexp_gate, x_t, q8, w.n_ff_shexp, w.n_embd);
+    let up = f32_matvec_q(device, dense, ys, &w.shexp_up, x_t, q8, w.n_ff_shexp, w.n_embd);
     let act = backend::swiglu(gate, up);
     let shared = f32_matvec(device, dense, ys, &w.shexp_down, &act, w.n_embd, w.n_ff_shexp);
-    let glyph = f32_matvec(device, dense, ys, &w.router_shexp, x_t, 1, w.n_embd);
+    let glyph = f32_matvec_q(device, dense, ys, &w.router_shexp, x_t, q8, 1, w.n_embd);
     (shared, glyph)
 }
 
@@ -933,6 +943,20 @@ fn f32_matvec(
     in_dim: usize,
 ) -> backend::Tensor<1> {
     dense.matvec(device, w, x, ys, out_dim, in_dim)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn f32_matvec_q(
+    device: &burn::tensor::Device,
+    dense: &mut DenseCache,
+    ys: &backend::Tensor<1>,
+    w: &Dense,
+    x: &backend::Tensor<1>,
+    q8: Option<&(backend::Tensor<1>, backend::Tensor<1>)>,
+    out_dim: usize,
+    in_dim: usize,
+) -> backend::Tensor<1> {
+    dense.matvec_q(device, w, x, q8, ys, out_dim, in_dim)
 }
 
 /// One Q8 activation. `n` is a multiple of 32, which every expert width here is.
@@ -1297,7 +1321,7 @@ mod tests {
         let uploaded = backend::upload_f32(&device, &x);
         let ys = backend::upload_f32(&device, &[0.0]);
         let mut dense = DenseCache::new();
-        let (shared, glyph) = shared_expert_launch(&device, &mut dense, &ys, &uploaded, &w);
+        let (shared, glyph) = shared_expert_launch(&device, &mut dense, &ys, &uploaded, &w, None);
         let shared = backend::read_f32(&shared, n).unwrap();
         let glyph = backend::read_f32(&glyph, 1).unwrap();
         let s = 1.0 / (1.0 + (-glyph[0]).exp());
