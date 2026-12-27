@@ -21,7 +21,7 @@ use std::sync::Arc;
 use crate::arch::dense::{Dense, DenseCache};
 use crate::arch::hc::{HcMix, combine_tensor, mix_tensor};
 use crate::arch::head::{DeviceHead, Head};
-use crate::arch::moe::{ExpertArena, KeyCache, MoeBanks, MoeWeights, moe_ffn, moe_ffn_device};
+use crate::arch::moe::{ExpertArena, KeyCache, MoeBanks, MoeWeights, cached_weight, moe_ffn, moe_ffn_device};
 use crate::arch::ple::Ple;
 use crate::arch::qwen4exp::Hparams;
 use hoshino_gguf::loader::GgufFile;
@@ -422,6 +422,32 @@ impl Trunk {
             .min(hp.n_expert_used * 3 * layers * 5);
         let head = Head::load(file, hp.n_embd)?;
         let head_dev = head.to_device(&backend::vulkan_device())?;
+        let mut experts = ExpertArena::new(&backend::vulkan_device(), slot_bytes, expert_slots);
+        let mut expert_bytes = KeyCache::new(expert_byte_slots);
+        // Magnitude-style static placement: for the layers that stay on the
+        // device, upload every routed expert slice once at load so the token
+        // path never pays a per-miss upload. Only when the GPU layers' expert
+        // bytes fit in the arena budget (i.e. a split with enough host layers).
+        let gpu_expert_bytes: usize = (cpu_expert_layers..layers)
+            .map(|l| {
+                banks[l].gate.max_slice_bytes() + banks[l].up.max_slice_bytes()
+                    + banks[l].down.max_slice_bytes()
+            })
+            .sum::<usize>()
+            * hp.n_expert;
+        if gpu_expert_bytes > 0 && gpu_expert_bytes <= ARENA_BUDGET_BYTES {
+            for layer in cpu_expert_layers..layers {
+                for expert in 0..hp.n_expert {
+                    let (gg, _) = banks[layer].gate.locate(expert).unwrap();
+                    let _ = cached_weight(&mut experts, &mut expert_bytes, layer, 0, expert, gg);
+                    let (ug, _) = banks[layer].up.locate(expert).unwrap();
+                    let _ = cached_weight(&mut experts, &mut expert_bytes, layer, 1, expert, ug);
+                    let (dg, _) = banks[layer].down.locate(expert).unwrap();
+                    let _ = cached_weight(&mut experts, &mut expert_bytes, layer, 2, expert, dg);
+                }
+            }
+            tracing::info!(gpu_expert_bytes, "statically uploaded all GPU-layer expert slices");
+        }
         Ok(Self {
             head_mix: HcMix::load_head(file, hp.hc, hp.n_embd, hp.hc_low_rank, hp.eps)?,
             head,
@@ -437,8 +463,8 @@ impl Trunk {
             banks,
             ple,
             indexer,
-            experts: ExpertArena::new(&backend::vulkan_device(), slot_bytes, expert_slots),
-            expert_bytes: KeyCache::new(expert_byte_slots),
+            experts,
+            expert_bytes,
             cpu_expert_layers,
         })
     }
