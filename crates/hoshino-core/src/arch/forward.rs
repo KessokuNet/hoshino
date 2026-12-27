@@ -300,11 +300,11 @@ pub struct Trunk {
 }
 
 /// First N trunk layers compute their routed experts on the host from the
-/// mapped file pages; the rest stay on the device. The default is sized
-/// for the 8 GB card: the GSQ expert projections total ~11.5 GB, and the
-/// layers from 30 up hold ~3.5 GB, which with the dense weights, head and
-/// KV already resident fits the card.
-const DEFAULT_CPU_EXPERT_LAYERS: usize = 30;
+/// mapped file pages; the rest stay on the device. Defaults to 0: the host
+/// matvec_packed path dequants every row to f32 per token, so static host
+/// placement measured ~2.9 s/tok against ~0.19 s/tok for the device path.
+/// Raise via HOSHINO_CPU_EXPERT_LAYERS once a fused host unpack-and-dot exists.
+const DEFAULT_CPU_EXPERT_LAYERS: usize = 0;
 
 fn cpu_expert_layers() -> usize {
     std::env::var("HOSHINO_CPU_EXPERT_LAYERS")
