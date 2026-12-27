@@ -47,26 +47,18 @@ pub fn iq2_xxs_chunk(
         #[unroll]
         for e in 0..4usize {
             let byte = (lo >> u32::cast_from(e * 8usize)) & 0xFFu32;
-            let sgn = if ((s >> u32::cast_from(e)) & 1u32) != 0u32 {
-                -1.0f32
-            } else {
-                1.0f32
-            };
-            acc += db * f32::cast_from(byte) * sgn * f32::cast_from(v0.extract(e));
+            let sgn = f32::reinterpret(0x3F80_0000u32 | (((s >> u32::cast_from(e)) & 1u32) << 31u32));
+            acc += f32::cast_from(byte) * sgn * f32::cast_from(v0.extract(e));
         }
         let v1 = y[yb + l * 2usize + 1usize];
         #[unroll]
         for e in 0..4usize {
             let byte = (hi >> u32::cast_from(e * 8usize)) & 0xFFu32;
-            let sgn = if ((s >> u32::cast_from(e + 4usize)) & 1u32) != 0u32 {
-                -1.0f32
-            } else {
-                1.0f32
-            };
-            acc += db * f32::cast_from(byte) * sgn * f32::cast_from(v1.extract(e));
+            let sgn = f32::reinterpret(0x3F80_0000u32 | (((s >> u32::cast_from(e + 4usize)) & 1u32) << 31u32));
+            acc += f32::cast_from(byte) * sgn * f32::cast_from(v1.extract(e));
         }
     }
-    ys[xbase / 32usize] * acc
+    ys[xbase / 32usize] * db * acc
 }
 
 #[cube]
@@ -218,12 +210,11 @@ pub fn iq3_xxs_chunk(
             } else {
                 1.0f32
             };
-            acc += db
-                * (f32::cast_from(b1) * s1 * f32::cast_from(v0.extract(e))
-                    + f32::cast_from(b2) * s2 * f32::cast_from(v1.extract(e)));
+            acc += f32::cast_from(b1) * s1 * f32::cast_from(v0.extract(e))
+                + f32::cast_from(b2) * s2 * f32::cast_from(v1.extract(e));
         }
     }
-    ys[xbase / 32usize] * acc
+    ys[xbase / 32usize] * db * acc
 }
 
 #[cube]
@@ -280,12 +271,11 @@ pub fn iq3_s_chunk(
             } else {
                 1.0f32
             };
-            acc += db
-                * (f32::cast_from(b1) * s1 * f32::cast_from(v0.extract(e))
-                    + f32::cast_from(b2) * s2 * f32::cast_from(v1.extract(e)));
+            acc += f32::cast_from(b1) * s1 * f32::cast_from(v0.extract(e))
+                + f32::cast_from(b2) * s2 * f32::cast_from(v1.extract(e));
         }
     }
-    ys[xbase / 32usize] * acc
+    ys[xbase / 32usize] * db * acc
 }
 
 #[cube]

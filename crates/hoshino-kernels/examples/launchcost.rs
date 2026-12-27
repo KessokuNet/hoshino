@@ -62,8 +62,46 @@ fn bench_matvec(label: &str, kind: u32, rows: usize, cols: usize, device: &burn:
     );
 }
 
+fn bench_iq_slots(device: &burn::tensor::Device, label: &str, kind: u32, block: usize, rows: usize, cols: usize) {
+    let slice_bytes = rows * (cols / 256) * block;
+    let n_exp = 8usize;
+    let mut arena = vec![0u8; slice_bytes * n_exp + 4];
+    for (i, b) in arena.iter_mut().enumerate() {
+        *b = ((i * 17 + 3) & 0xff) as u8;
+    }
+    let w = backend::upload_bytes(device, &arena);
+    let slots = backend::upload_u32(device, &(0..n_exp as u32).collect::<Vec<_>>());
+    let x = backend::upload_f32(device, &vec![0.1f32; cols]);
+    let (y, ys) = backend::quantize_q8(
+        x,
+        backend::alloc_f32(device, cols),
+        backend::alloc_f32(device, cols / 32),
+        cols,
+    );
+    let out = backend::alloc_f32(device, n_exp * rows);
+    for _ in 0..10 {
+        backend::matvec_iq_slots(
+            kind, w.clone(), slots.clone(), slice_bytes, y.clone(), ys.clone(), out.clone(),
+            n_exp, rows, cols, 0,
+        );
+    }
+    let _ = backend::read_f32(&out, n_exp * rows).unwrap();
+    let n = 50usize;
+    let t = Instant::now();
+    for _ in 0..n {
+        backend::matvec_iq_slots(
+            kind, w.clone(), slots.clone(), slice_bytes, y.clone(), ys.clone(), out.clone(),
+            n_exp, rows, cols, 0,
+        );
+    }
+    let _ = backend::read_f32(&out, n_exp * rows).unwrap();
+    println!("{label:22} 8x{rows}x{cols} kind={kind} {:.1}us/launch", t.elapsed().as_secs_f64() * 1e6 / n as f64);
+}
+
 fn main() {
     let device = backend::vulkan_device();
+    bench_iq_slots(&device, "iq_slots iq2xxs", hoshino_num::ggml::IQ2_XXS, 66, 512, 2048);
+    bench_iq_slots(&device, "iq_slots iq3s", hoshino_num::ggml::IQ3_S, 110, 2048, 512);
     bench_matvec("expert gate/up", hoshino_num::ggml::EQ1, 512, 2048, &device);
     bench_matvec("expert down", hoshino_num::ggml::EQ1, 2048, 512, &device);
     bench_matvec("attn_q", hoshino_num::ggml::EQ4, 8192, 2048, &device);
