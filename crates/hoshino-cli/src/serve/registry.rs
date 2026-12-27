@@ -21,11 +21,17 @@ pub struct Registry {
 }
 
 impl Registry {
-    /// The cache plus the model named at startup, which stays listed even when
-    /// it lives outside the cache.
-    pub fn new(store: Arc<ModelStore>, startup: CachedModel) -> Self {
-        Self {
-            lister: Box::new(move || store.cached_with(vec![startup.clone()])),
+    /// The cache, plus the model named at startup (if any), which stays listed
+    /// even when it lives outside the cache. With no startup model the server
+    /// serves whatever the cache holds and loads models on demand.
+    pub fn new(store: Arc<ModelStore>, startup: Option<CachedModel>) -> Self {
+        match startup {
+            Some(startup) => Self {
+                lister: Box::new(move || store.cached_with(vec![startup.clone()])),
+            },
+            None => Self {
+                lister: Box::new(move || store.cached()),
+            },
         }
     }
 

@@ -28,24 +28,33 @@ use crate::serve::registry::Registry;
 /// SIGTERM.
 pub async fn run(cfg: ServeConfig) -> Result<(), String> {
     let store = Arc::new(ModelStore::from_env()?);
-    let spec = ModelSpec::from_args(
-        cfg.model.as_deref(),
-        cfg.repo.as_deref(),
-        cfg.file.as_deref(),
-    )?;
-    let resolved = store.resolve(&spec)?;
+    let startup = match (cfg.model.as_deref(), cfg.repo.as_deref(), cfg.file.as_deref()) {
+        (None, None, None) => None,
+        _ => {
+            let spec = ModelSpec::from_args(
+                cfg.model.as_deref(),
+                cfg.repo.as_deref(),
+                cfg.file.as_deref(),
+            )?;
+            let resolved = store.resolve(&spec)?;
+            Some((resolved, spec))
+        }
+    };
+    let (resolved, default_model) = match startup {
+        Some((resolved, _)) => {
+            let id = registry::startup_model(&resolved).id;
+            (Some(resolved), id)
+        }
+        None => (None, String::new()),
+    };
     let registry = Arc::new(Registry::new(
         store.clone(),
-        registry::startup_model(&resolved),
+        resolved.as_ref().map(registry::startup_model),
     ));
-    let default_model = registry
-        .id_of(&resolved.path)
-        .unwrap_or_else(|| resolved.id.clone());
     tracing::info!(
-        model = %default_model,
-        path = %resolved.path.display(),
         cache = %store.cache_dir().display(),
         offline = store.is_offline(),
+        default_model = %default_model,
         "serving the Hugging Face cache"
     );
 
@@ -73,13 +82,21 @@ pub async fn run(cfg: ServeConfig) -> Result<(), String> {
     tracing::info!(bind = %cfg.bind, "listening");
 
     // Warm every kernel before flipping readiness, so the first real request
-    // does not pay for shader compilation.
+    // does not pay for shader compilation. With no startup model there is
+    // nothing to warm; readiness flips immediately.
     let warm = state.clone();
     tokio::spawn(async move {
+        if warm.default_model.is_empty() {
+            warm.ready.store(true, Ordering::Relaxed);
+            tracing::info!("no startup model; ready");
+            return;
+        }
         let Ok(model) = warm.model(None).await else {
+            warm.ready.store(true, Ordering::Relaxed);
             return;
         };
         let Ok(ids) = model.tokenizer.encode("Hello") else {
+            warm.ready.store(true, Ordering::Relaxed);
             return;
         };
         if let Ok((mut rx, _cancel)) =

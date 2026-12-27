@@ -70,7 +70,12 @@ impl AppState {
     pub async fn model(&self, requested: Option<&str>) -> Result<Arc<ModelContext>, ApiError> {
         let id = match requested {
             Some(m) if !m.is_empty() => m.to_string(),
-            _ => self.default_model.clone(),
+            _ => {
+                if self.default_model.is_empty() {
+                    return Err(ApiError::invalid("no model specified"));
+                }
+                self.default_model.clone()
+            }
         };
         if let Some(ctx) = self.contexts.lock().unwrap().get(&id) {
             return Ok(ctx.clone());
