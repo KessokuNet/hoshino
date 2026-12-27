@@ -1127,24 +1127,20 @@ pub fn routed_topk(logits: &[f32], sel: &mut [f32], wt: &mut [f32], n: usize, k:
             wt[r] = (bv - top).exp();
             r += 1usize;
         }
-    }
-}
-
-/// Renormalize `k` softmax weights in place: divide by their sum so the
-/// routed half keeps its scale. Runs after [`routed_topk`] on the device;
-/// the host then reads back only the `2k` selected ids and weights.
-#[cube(launch)]
-pub fn routed_norm(wt: &mut [f32], k: usize) {
-    let slot = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
-    if slot < k {
-        let mut sum = wt[slot * 0usize] * 0.0f32;
-        let mut j: usize = slot * 0usize;
+        // Renormalize over the selected set in the same lane: one launch for
+        // top-k and the softmax norm together.
+        let mut sum = wt[lane * 0usize] * 0.0f32;
+        let mut j: usize = lane;
         while j < k {
             sum += wt[j];
             j += 1usize;
         }
         let inv = 1.0f32 / sum;
-        wt[slot] = wt[slot] * inv;
+        let mut j: usize = lane;
+        while j < k {
+            wt[j] = wt[j] * inv;
+            j += 1usize;
+        }
     }
 }
 
@@ -1542,46 +1538,47 @@ pub fn gdn_step(
     }
 }
 
+/// Fused gated RMS norm over `n_heads` heads of `dim` values: one 64-lane
+/// plane per head computes the inverse RMS and applies the weight and gate in
+/// the same launch (was two kernels with an intermediate `inv` buffer).
 #[cube(launch)]
-pub fn gdn_norm_inv(y: &[f32], inv: &mut [f32], n_heads: usize, dim: usize, eps: f32) {
-    let h = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
-    if h < n_heads {
-        let base = h * dim;
-        let mut sum = 0.0f32;
-        for i in 0..dim {
-            let v = y[base + i];
-            sum += v * v;
-        }
-        inv[h] = 1.0f32 / f32::sqrt(sum / f32::cast_from(dim) + eps);
-    }
-}
-
-#[cube(launch)]
-pub fn gdn_norm_apply(
+pub fn gdn_norm_fused(
     y: &[f32],
-    inv: &[f32],
     weight: &[f32],
     z: &[f32],
     out: &mut [f32],
     n_heads: usize,
     dim: usize,
+    eps: f32,
     gate_sigmoid: u32,
 ) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
-    let total = n_heads * dim;
-    if i < total {
-        let h = i / dim;
-        let d = i % dim;
-        let g = z[i];
-        let e = 1.0f32 + (-g).exp();
-        // qwen35 multiplies by SiLU. qwen4exp multiplies by a sigmoid, and the
-        // two are not a rescale of each other.
-        let gate = if gate_sigmoid == 0u32 {
-            g / e
-        } else {
-            1.0f32 / e
-        };
-        out[i] = y[i] * inv[h] * weight[d] * gate;
+    let h = CUBE_POS_X as usize;
+    let lane = UNIT_POS_X as usize;
+    if h < n_heads {
+        let base = h * dim;
+        let mut acc = 0.0f32;
+        let mut i = lane;
+        while i < dim {
+            let v = y[base + i];
+            acc += v * v;
+            i += 64usize;
+        }
+        let sum = plane_sum(acc);
+        let inv = 1.0f32 / f32::sqrt(sum / f32::cast_from(dim) + eps);
+        let mut i = lane;
+        while i < dim {
+            let g = z[base + i];
+            let e = 1.0f32 + (-g).exp();
+            // qwen35 multiplies by SiLU. qwen4exp multiplies by a sigmoid, and
+            // the two are not a rescale of each other.
+            let gate = if gate_sigmoid == 0u32 {
+                g / e
+            } else {
+                1.0f32 / e
+            };
+            out[base + i] = y[base + i] * inv * weight[i] * gate;
+            i += 64usize;
+        }
     }
 }
 
@@ -3230,10 +3227,6 @@ impl Ops {
                 k,
             );
         }
-        let (count2, block2) = grid(k.max(1));
-        unsafe {
-            routed_norm::launch(client, count2, block2, arg(wt, k), k);
-        }
     }
 
     pub fn rope_apply(
@@ -3772,7 +3765,7 @@ impl Ops {
     pub fn gdn_norm(
         client: &Client,
         y: &Handle,
-        inv: &Handle,
+        _inv: &Handle,
         weight: &Handle,
         z: &Handle,
         out: &Handle,
@@ -3781,32 +3774,20 @@ impl Ops {
         eps: f32,
         gate_sigmoid: u32,
     ) {
-        let (count, block) = grid(n_heads);
+        let count = CubeCount::Static(n_heads as u32, 1, 1);
+        let block = CubeDim::new_1d(64);
         unsafe {
-            gdn_norm_inv::launch(
+            gdn_norm_fused::launch(
                 client,
                 count,
                 block,
                 arg(y, n_heads * dim),
-                arg(inv, n_heads),
-                n_heads,
-                dim,
-                eps,
-            );
-        }
-        let (count2, block2) = grid(n_heads * dim);
-        unsafe {
-            gdn_norm_apply::launch(
-                client,
-                count2,
-                block2,
-                arg(y, n_heads * dim),
-                arg(inv, n_heads),
                 arg(weight, dim),
                 arg(z, n_heads * dim),
                 arg(out, n_heads * dim),
                 n_heads,
                 dim,
+                eps,
                 gate_sigmoid,
             );
         }
