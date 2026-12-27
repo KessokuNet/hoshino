@@ -13,10 +13,7 @@ use std::time::Duration;
 use tracing::info;
 
 #[derive(Parser, Debug)]
-#[command(
-    name = "hoshino",
-    about = "Qwen3.5 and LFM3 inference on RADV/Vulkan"
-)]
+#[command(name = "hoshino", about = "Qwen3.5 and LFM3 inference on RADV/Vulkan")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -376,7 +373,16 @@ fn run_bench(args: BenchArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn load_runner(args: &RunArgs) -> Result<(hoshino_text::PromptTokenizer, Box<dyn ModelArch>, hoshino_chat::ChatTemplate), String> {
+fn load_runner(
+    args: &RunArgs,
+) -> Result<
+    (
+        hoshino_text::PromptTokenizer,
+        Box<dyn ModelArch>,
+        hoshino_chat::ChatTemplate,
+    ),
+    String,
+> {
     let (path, model_id) = resolve_model(
         args.model.as_deref(),
         args.repo.as_deref(),

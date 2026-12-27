@@ -245,7 +245,10 @@ impl Head {
             hi_bytes.extend_from_slice(&[0, 0, 0, 0]);
             backend::upload_bytes(device, &hi_bytes)
         };
-        let perm = backend::upload_u32(device, &self.perm.iter().map(|&p| p as u32).collect::<Vec<_>>());
+        let perm = backend::upload_u32(
+            device,
+            &self.perm.iter().map(|&p| p as u32).collect::<Vec<_>>(),
+        );
         let mut scale = Vec::with_capacity(self.lo.rows + self.hi.rows);
         for r in 0..self.lo.rows {
             scale.push(scaled_by(&self.lo, r));
@@ -267,11 +270,7 @@ impl Head {
     /// the vocabulary gather with per-row scales, and the argmax all run on
     /// the device, so only one token id crosses back instead of the entire
     /// vocabulary-sized logit vector.
-    pub fn greedy_device(
-        &self,
-        x: &backend::Tensor<1>,
-        dev: &DeviceHead,
-    ) -> Result<u32, String> {
+    pub fn greedy_device(&self, x: &backend::Tensor<1>, dev: &DeviceHead) -> Result<u32, String> {
         if x.dims()[0] != self.n_embd {
             return Err(format!(
                 "head reads {}-wide rows, the hidden state is {}",
@@ -311,7 +310,9 @@ impl Head {
             CHUNKS,
         );
         let t = backend::read_u32(&tok, 1)?;
-        t.first().copied().ok_or_else(|| "empty argmax output".into())
+        t.first()
+            .copied()
+            .ok_or_else(|| "empty argmax output".into())
     }
 
     /// The same logits, with each half dotted on the device.
@@ -321,11 +322,7 @@ impl Head {
     /// indices and stays here. A packed activation is Q8, so the result is
     /// not bit-identical to [`Self::logits`]. EQ halves run through the EQ
     /// matvec; their companion scales multiply the result during the gather.
-    pub fn logits_device(
-        &self,
-        x: &[f32],
-        dev: &DeviceHead,
-    ) -> Result<Vec<f32>, String> {
+    pub fn logits_device(&self, x: &[f32], dev: &DeviceHead) -> Result<Vec<f32>, String> {
         if x.len() != self.n_embd {
             return Err(format!(
                 "head reads {}-wide rows, the hidden state is {}",
@@ -405,10 +402,26 @@ fn half_matvec_dev(
 ) -> Result<backend::Tensor<1>, String> {
     let out = backend::alloc_f32(device, half.rows);
     Ok(if half.kind == 0 {
-        backend::matvec(0, weights.clone(), x.clone(), ys.clone(), out, half.rows, half.n_embd)
+        backend::matvec(
+            0,
+            weights.clone(),
+            x.clone(),
+            ys.clone(),
+            out,
+            half.rows,
+            half.n_embd,
+        )
     } else {
         let (y, ys) = q8.ok_or_else(|| format!("kind {} needs a Q8 activation", half.kind))?;
-        backend::matvec(half.kind, weights.clone(), y.clone(), ys.clone(), out, half.rows, half.n_embd)
+        backend::matvec(
+            half.kind,
+            weights.clone(),
+            y.clone(),
+            ys.clone(),
+            out,
+            half.rows,
+            half.n_embd,
+        )
     })
 }
 
@@ -422,7 +435,15 @@ fn half_matvec(
     let out = backend::alloc_f32(device, half.rows);
     let dotted = if half.kind == 0 {
         let ys = backend::upload_f32(device, &[0.0]);
-        backend::matvec(0, weights.clone(), x.clone(), ys, out, half.rows, half.n_embd)
+        backend::matvec(
+            0,
+            weights.clone(),
+            x.clone(),
+            ys,
+            out,
+            half.rows,
+            half.n_embd,
+        )
     } else {
         let (y, ys) = q8.ok_or_else(|| format!("kind {} needs a Q8 activation", half.kind))?;
         backend::matvec(
@@ -579,7 +600,9 @@ mod tests {
             perm,
             n_embd,
         };
-        let x: Vec<f32> = (0..n_embd).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
+        let x: Vec<f32> = (0..n_embd)
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.05)
+            .collect();
         let device = backend::vulkan_device();
         let dev = head.to_device(&device).unwrap();
         let host = head.logits_device(&x, &dev).unwrap();

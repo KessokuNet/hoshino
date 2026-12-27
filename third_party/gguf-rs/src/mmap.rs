@@ -184,6 +184,9 @@ mod tests {
         let slice = mmap.as_slice();
         assert_eq!(slice.len(), mmap.len());
         // First 4 bytes should be the GGUF magic
-        assert_eq!(&slice[..4], &(crate::FILE_MAGIC_GGUF_LE as u32).to_le_bytes());
+        assert_eq!(
+            &slice[..4],
+            &(crate::FILE_MAGIC_GGUF_LE as u32).to_le_bytes()
+        );
     }
 }

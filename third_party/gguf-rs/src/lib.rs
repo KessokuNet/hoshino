@@ -714,7 +714,10 @@ impl GGUFModel {
             };
             #[cfg(feature = "debug")]
             {
-                debug!("kv [{}] vtype {:?} key={}, value={}", _i, value_type, key, value);
+                debug!(
+                    "kv [{}] vtype {:?} key={}, value={}",
+                    _i, value_type, key, value
+                );
             }
             self.kv.insert(key, value);
         }
@@ -816,16 +819,28 @@ impl GGUFModel {
                 .and_then(|v| v.checked_mul(shape[2]))
                 .and_then(|v| v.checked_mul(shape[3]))
                 .ok_or_else(|| {
-                    anyhow!("tensor '{}' parameter count overflows u64: shape={:?}", name, shape)
+                    anyhow!(
+                        "tensor '{}' parameter count overflows u64: shape={:?}",
+                        name,
+                        shape
+                    )
                 })?;
             if block_size == 0 {
-                return Err(anyhow!("tensor '{}' has zero block_size for kind {}", name, kind));
+                return Err(anyhow!(
+                    "tensor '{}' has zero block_size for kind {}",
+                    name,
+                    kind
+                ));
             }
             let size = parameters
                 .checked_mul(type_size)
                 .map(|v| v / block_size)
                 .ok_or_else(|| {
-                    anyhow!("tensor '{}' byte size overflows u64: shape={:?}", name, shape)
+                    anyhow!(
+                        "tensor '{}' byte size overflows u64: shape={:?}",
+                        name,
+                        shape
+                    )
                 })?;
 
             self.tensors.push(Tensor {
@@ -1150,12 +1165,16 @@ pub fn get_gguf_container_array_size(file: &str, max_array_size: u64) -> Result<
         FILE_MAGIC_GGMF => Err(anyhow!("unsupport ggmf format")),
         FILE_MAGIC_GGJT => Err(anyhow!("unsupport ggjt format")),
         FILE_MAGIC_GGLA => Err(anyhow!("unsupport ggla format")),
-        FILE_MAGIC_GGUF_LE => {
-            Ok(GGUFContainer::new(ByteOrder::LE, Box::new(reader), max_array_size))
-        }
-        FILE_MAGIC_GGUF_BE => {
-            Ok(GGUFContainer::new(ByteOrder::BE, Box::new(reader), max_array_size))
-        }
+        FILE_MAGIC_GGUF_LE => Ok(GGUFContainer::new(
+            ByteOrder::LE,
+            Box::new(reader),
+            max_array_size,
+        )),
+        FILE_MAGIC_GGUF_BE => Ok(GGUFContainer::new(
+            ByteOrder::BE,
+            Box::new(reader),
+            max_array_size,
+        )),
         _ => Err(anyhow!("invalid file magic")),
     }
 }
@@ -1222,11 +1241,14 @@ mod tests {
 
         // Gemma 4 12B head_count_kv: 48 per-layer entries.
         let head_count_kv: Vec<i32> = (0..48).map(|i| if i % 6 == 5 { 1 } else { 8 }).collect();
-        let head_count_kv_values: Vec<MetadataValue> =
-            head_count_kv.iter().map(|v| MetadataValue::Int32(*v)).collect();
+        let head_count_kv_values: Vec<MetadataValue> = head_count_kv
+            .iter()
+            .map(|v| MetadataValue::Int32(*v))
+            .collect();
         // A large tokenizer array that should still be truncated.
-        let tokens: Vec<MetadataValue> =
-            (0..50).map(|i| MetadataValue::String(format!("tok{i}"))).collect();
+        let tokens: Vec<MetadataValue> = (0..50)
+            .map(|i| MetadataValue::String(format!("tok{i}")))
+            .collect();
 
         let mut w = GGUFWriter::new(&path, 3).unwrap();
         w.add_metadata("general.architecture", "gemma4");
@@ -1268,7 +1290,11 @@ mod tests {
         assert_eq!(model.alignment(), 64);
         let data_off = model.data_offset();
         assert!(data_off > 0);
-        assert_eq!(data_off % 64, 0, "data_offset must respect general.alignment");
+        assert_eq!(
+            data_off % 64,
+            0,
+            "data_offset must respect general.alignment"
+        );
     }
 
     #[test]
@@ -1310,9 +1336,18 @@ mod tests {
         use super::MetadataValueType;
         use std::convert::TryFrom;
 
-        assert!(matches!(MetadataValueType::try_from(0), Ok(MetadataValueType::Uint8)));
-        assert!(matches!(MetadataValueType::try_from(6), Ok(MetadataValueType::Float32)));
-        assert!(matches!(MetadataValueType::try_from(8), Ok(MetadataValueType::String)));
+        assert!(matches!(
+            MetadataValueType::try_from(0),
+            Ok(MetadataValueType::Uint8)
+        ));
+        assert!(matches!(
+            MetadataValueType::try_from(6),
+            Ok(MetadataValueType::Float32)
+        ));
+        assert!(matches!(
+            MetadataValueType::try_from(8),
+            Ok(MetadataValueType::String)
+        ));
         assert!(MetadataValueType::try_from(100).is_err());
     }
 
@@ -1403,19 +1438,58 @@ mod tests {
         use std::convert::TryFrom;
 
         // Test all valid type values
-        assert!(matches!(MetadataValueType::try_from(0), Ok(MetadataValueType::Uint8)));
-        assert!(matches!(MetadataValueType::try_from(1), Ok(MetadataValueType::Int8)));
-        assert!(matches!(MetadataValueType::try_from(2), Ok(MetadataValueType::Uint16)));
-        assert!(matches!(MetadataValueType::try_from(3), Ok(MetadataValueType::Int16)));
-        assert!(matches!(MetadataValueType::try_from(4), Ok(MetadataValueType::Uint32)));
-        assert!(matches!(MetadataValueType::try_from(5), Ok(MetadataValueType::Int32)));
-        assert!(matches!(MetadataValueType::try_from(6), Ok(MetadataValueType::Float32)));
-        assert!(matches!(MetadataValueType::try_from(7), Ok(MetadataValueType::Bool)));
-        assert!(matches!(MetadataValueType::try_from(8), Ok(MetadataValueType::String)));
-        assert!(matches!(MetadataValueType::try_from(9), Ok(MetadataValueType::Array)));
-        assert!(matches!(MetadataValueType::try_from(10), Ok(MetadataValueType::Uint64)));
-        assert!(matches!(MetadataValueType::try_from(11), Ok(MetadataValueType::Int64)));
-        assert!(matches!(MetadataValueType::try_from(12), Ok(MetadataValueType::Float64)));
+        assert!(matches!(
+            MetadataValueType::try_from(0),
+            Ok(MetadataValueType::Uint8)
+        ));
+        assert!(matches!(
+            MetadataValueType::try_from(1),
+            Ok(MetadataValueType::Int8)
+        ));
+        assert!(matches!(
+            MetadataValueType::try_from(2),
+            Ok(MetadataValueType::Uint16)
+        ));
+        assert!(matches!(
+            MetadataValueType::try_from(3),
+            Ok(MetadataValueType::Int16)
+        ));
+        assert!(matches!(
+            MetadataValueType::try_from(4),
+            Ok(MetadataValueType::Uint32)
+        ));
+        assert!(matches!(
+            MetadataValueType::try_from(5),
+            Ok(MetadataValueType::Int32)
+        ));
+        assert!(matches!(
+            MetadataValueType::try_from(6),
+            Ok(MetadataValueType::Float32)
+        ));
+        assert!(matches!(
+            MetadataValueType::try_from(7),
+            Ok(MetadataValueType::Bool)
+        ));
+        assert!(matches!(
+            MetadataValueType::try_from(8),
+            Ok(MetadataValueType::String)
+        ));
+        assert!(matches!(
+            MetadataValueType::try_from(9),
+            Ok(MetadataValueType::Array)
+        ));
+        assert!(matches!(
+            MetadataValueType::try_from(10),
+            Ok(MetadataValueType::Uint64)
+        ));
+        assert!(matches!(
+            MetadataValueType::try_from(11),
+            Ok(MetadataValueType::Int64)
+        ));
+        assert!(matches!(
+            MetadataValueType::try_from(12),
+            Ok(MetadataValueType::Float64)
+        ));
     }
 
     #[test]
@@ -1937,7 +2011,10 @@ mod tests {
         let kv = kv_entry("k", 100, &[]);
         let bytes = build_post_magic(super::GGUF_VERSION_V3, 0, 1, &kv, &[]);
         let err = decode_post_magic(bytes).err().unwrap().to_string();
-        assert!(err.contains("unsupport metadata value type"), "unexpected: {err}");
+        assert!(
+            err.contains("unsupport metadata value type"),
+            "unexpected: {err}"
+        );
     }
 
     #[test]
@@ -2091,7 +2168,10 @@ mod tests {
 
         let bytes = build_post_magic(super::GGUF_VERSION_V1, 0, 1, &kv, &[]);
         let model = decode_post_magic(bytes).unwrap();
-        assert_eq!(model.metadata().get("k").unwrap().as_str().unwrap(), "v1str");
+        assert_eq!(
+            model.metadata().get("k").unwrap().as_str().unwrap(),
+            "v1str"
+        );
     }
 }
 

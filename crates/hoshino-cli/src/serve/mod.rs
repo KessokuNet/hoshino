@@ -50,7 +50,11 @@ pub async fn run(cfg: ServeConfig) -> Result<(), String> {
         "serving the Hugging Face cache"
     );
 
-    let engine = Arc::new(Engine::spawn(cfg.queue, cfg.ctx, cfg.runtime.trunk_config()));
+    let engine = Arc::new(Engine::spawn(
+        cfg.queue,
+        cfg.ctx,
+        cfg.runtime.trunk_config(),
+    ));
     let ready = Arc::new(AtomicBool::new(false));
     let state = Arc::new(AppState::new(
         engine,

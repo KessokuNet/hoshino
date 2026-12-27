@@ -8,7 +8,9 @@ fn host_route(logits: &[f32], k: usize) -> (Vec<usize>, Vec<f32>) {
     let top = logits[order[0]];
     let mut w: Vec<f32> = order.iter().map(|&e| (logits[e] - top).exp()).collect();
     let sum: f32 = w.iter().sum();
-    for v in &mut w { *v /= sum; }
+    for v in &mut w {
+        *v /= sum;
+    }
     (order, w)
 }
 
@@ -17,11 +19,19 @@ fn main() {
     let n = 256usize;
     let k = 8usize;
     // deterministic pseudo-random logits with a few ties
-    let mut logits: Vec<f32> = (0..n).map(|i| ((((i as u32).wrapping_mul(2654435761u32)) >> 8) % 1000) as f32 * 0.013 - 6.0).collect();
+    let mut logits: Vec<f32> = (0..n)
+        .map(|i| ((((i as u32).wrapping_mul(2654435761u32)) >> 8) % 1000) as f32 * 0.013 - 6.0)
+        .collect();
     logits[3] = logits[7];
     logits[200] = 3.0;
     let lt = backend::upload_f32(&device, &logits);
-    let (sel_t, wt_t) = backend::routed_topk(lt, backend::alloc_f32(&device, k), backend::alloc_f32(&device, k), n, k);
+    let (sel_t, wt_t) = backend::routed_topk(
+        lt,
+        backend::alloc_f32(&device, k),
+        backend::alloc_f32(&device, k),
+        n,
+        k,
+    );
     let sel = backend::read_f32(&sel_t, k).unwrap();
     let wt = backend::read_f32(&wt_t, k).unwrap();
     let got_e: Vec<usize> = sel.iter().map(|v| *v as usize).collect();

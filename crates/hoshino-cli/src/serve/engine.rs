@@ -125,7 +125,8 @@ fn load(
 ) -> Result<Box<dyn ModelArch>, String> {
     tracing::info_span!("model_load", model = %model.id).in_scope(|| {
         let gguf = hoshino_gguf::open_gguf(&model.path)?;
-        let family = hoshino_gguf::metadata_str(&gguf.metadata, "general.architecture").unwrap_or("");
+        let family =
+            hoshino_gguf::metadata_str(&gguf.metadata, "general.architecture").unwrap_or("");
         let arch = crate::load_arch(&gguf, family, ctx, cfg)?;
         tracing::info!(model = %model.id, "model resident");
         Ok(arch)

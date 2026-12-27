@@ -506,7 +506,8 @@ impl Trunk {
         // bytes fit in the arena budget (i.e. a split with enough host layers).
         let gpu_expert_bytes: usize = (cpu_expert_layers..layers)
             .map(|l| {
-                banks[l].gate.max_slice_bytes() + banks[l].up.max_slice_bytes()
+                banks[l].gate.max_slice_bytes()
+                    + banks[l].up.max_slice_bytes()
                     + banks[l].down.max_slice_bytes()
             })
             .sum::<usize>()
@@ -522,7 +523,10 @@ impl Trunk {
                     let _ = cached_weight(&mut experts, layer, 2, expert, dg);
                 }
             }
-            tracing::debug!(gpu_expert_bytes, "statically uploaded all GPU-layer expert slices");
+            tracing::debug!(
+                gpu_expert_bytes,
+                "statically uploaded all GPU-layer expert slices"
+            );
         }
         Ok(Self {
             head_mix: HcMix::load_head(file, hp.hc, hp.n_embd, hp.hc_low_rank, hp.eps)?,
@@ -670,19 +674,17 @@ impl Trunk {
                 .as_ref()
                 .expect("an attention layer has its weights");
             let keep = match &self.indexer[layer] {
-                Some(ix) => Some(
-                    tracing::debug_span!("indexer").in_scope(|| {
-                        ix.select_tensor(
-                            &attn_dst,
-                            &mut state.idx_k[layer],
-                            &mut state.idx_k_dev[layer],
-                            &mut state.idx_pos[layer],
-                            pos,
-                            &self.hp,
-                            &mut self.dense,
-                        )
-                    })?,
-                ),
+                Some(ix) => Some(tracing::debug_span!("indexer").in_scope(|| {
+                    ix.select_tensor(
+                        &attn_dst,
+                        &mut state.idx_k[layer],
+                        &mut state.idx_k_dev[layer],
+                        &mut state.idx_pos[layer],
+                        pos,
+                        &self.hp,
+                        &mut self.dense,
+                    )
+                })?),
                 None => None,
             };
             attention_tensor(
@@ -695,9 +697,8 @@ impl Trunk {
                 &mut self.dense,
             )?
         };
-        res_t = tracing::debug_span!("combine").in_scope(|| {
-            combine_tensor(res_t, &sub, &attn_inject, self.hp.hc, self.hp.n_embd)
-        });
+        res_t = tracing::debug_span!("combine")
+            .in_scope(|| combine_tensor(res_t, &sub, &attn_inject, self.hp.hc, self.hp.n_embd));
 
         let (ffn_dst, ffn_inject) = mix_tensor(&res_t, &self.hc_ffn[layer], &mut self.dense)?;
         let ffn_inject = ffn_inject.expect("a block mixer has inject rows");
@@ -719,9 +720,8 @@ impl Trunk {
                 &mut self.dense,
             )?
         };
-        let res_t = tracing::debug_span!("combine").in_scope(|| {
-            combine_tensor(res_t, &sub, &ffn_inject, self.hp.hc, self.hp.n_embd)
-        });
+        let res_t = tracing::debug_span!("combine")
+            .in_scope(|| combine_tensor(res_t, &sub, &ffn_inject, self.hp.hc, self.hp.n_embd));
         Ok(res_t)
     }
 }
@@ -730,15 +730,15 @@ impl AttnWeights {
     fn load(file: &GgufFile, layer: usize, hp: &Hparams) -> Result<Self, String> {
         let p = |s: &str| format!("blk.{layer}.{s}");
         Ok(Self {
-            q_gate: crate::arch::dense::load(file, &p("attn_q.weight"), 2 * hp.q_rows(), hp.n_embd)?,
+            q_gate: crate::arch::dense::load(
+                file,
+                &p("attn_q.weight"),
+                2 * hp.q_rows(),
+                hp.n_embd,
+            )?,
             k: crate::arch::dense::load(file, &p("attn_k.weight"), hp.kv_rows(), hp.n_embd)?,
             v: crate::arch::dense::load(file, &p("attn_v.weight"), hp.kv_rows(), hp.n_embd)?,
-            out: crate::arch::dense::load(
-                file,
-                &p("attn_output.weight"),
-                hp.n_embd,
-                hp.q_rows(),
-            )?,
+            out: crate::arch::dense::load(file, &p("attn_output.weight"), hp.n_embd, hp.q_rows())?,
             q_norm: dense(file, &p("attn_q_norm.weight"), hp.head_dim, 1)?,
             k_norm: dense(file, &p("attn_k_norm.weight"), hp.head_dim, 1)?,
         })
@@ -772,7 +772,12 @@ impl IndexerWeights {
         let q_rows = hp.indexer_heads * hp.indexer_dim;
         Ok(Self {
             q: crate::arch::dense::load(file, &p("indexer.q_proj.weight"), q_rows, hp.n_embd)?,
-            k: crate::arch::dense::load(file, &p("indexer.k_proj.weight"), hp.indexer_dim, hp.n_embd)?,
+            k: crate::arch::dense::load(
+                file,
+                &p("indexer.k_proj.weight"),
+                hp.indexer_dim,
+                hp.n_embd,
+            )?,
             q_norm: dense(file, &p("indexer.q_norm.weight"), hp.indexer_dim, 1)?,
             k_norm: dense(file, &p("indexer.k_norm.weight"), hp.indexer_dim, 1)?,
             kpool,
@@ -1009,7 +1014,16 @@ fn attention_tensor(
             cache.dev = Some(dev);
         }
         let q8x = crate::arch::dense::q8_activation(&device, x_t, hp.n_embd);
-        let qg = f32_matvec_q(&device, dense, &ys, &w.q_gate, x_t, Some(&q8x), 2 * q_rows, hp.n_embd);
+        let qg = f32_matvec_q(
+            &device,
+            dense,
+            &ys,
+            &w.q_gate,
+            x_t,
+            Some(&q8x),
+            2 * q_rows,
+            hp.n_embd,
+        );
         let qn = backend::rope_tail_apply(
             backend::rms_norm_heads(
                 qg.clone(),
@@ -1028,7 +1042,16 @@ fn attention_tensor(
         );
         let kn = backend::rope_tail_apply(
             backend::rms_norm_heads(
-                f32_matvec_q(&device, dense, &ys, &w.k, x_t, Some(&q8x), kv_rows, hp.n_embd),
+                f32_matvec_q(
+                    &device,
+                    dense,
+                    &ys,
+                    &w.k,
+                    x_t,
+                    Some(&q8x),
+                    kv_rows,
+                    hp.n_embd,
+                ),
                 dense.get(&device, &w.k_norm),
                 backend::alloc_f32(&device, kv_rows),
                 hp.n_kv,
@@ -1042,7 +1065,16 @@ fn attention_tensor(
             pos,
             hp.rope_base,
         );
-        let v_t = f32_matvec_q(&device, dense, &ys, &w.v, x_t, Some(&q8x), kv_rows, hp.n_embd);
+        let v_t = f32_matvec_q(
+            &device,
+            dense,
+            &ys,
+            &w.v,
+            x_t,
+            Some(&q8x),
+            kv_rows,
+            hp.n_embd,
+        );
         let dev = cache.dev.as_mut().expect("dev kv");
         dev.push(kn, v_t, pos, hp.n_kv, hp.head_dim)?;
         cache.tokens = n;
@@ -1083,7 +1115,9 @@ fn attention_tensor(
             hp.n_head,
             hp.head_dim,
         );
-        return Ok(f32_matvec(&device, dense, &ys, &w.out, &gated, hp.n_embd, q_rows));
+        return Ok(f32_matvec(
+            &device, dense, &ys, &w.out, &gated, hp.n_embd, q_rows,
+        ));
     }
     // Partial keep-set: the host scoring path needs the host pages. If the
     // device store was active, export it once and continue on the host.
@@ -1098,7 +1132,16 @@ fn attention_tensor(
     // per head), then q/gate/k/v ride back in ONE packed sync instead of
     // five: packed = [q_normed_rope | gate | k_normed_rope | v].
     let q8x = crate::arch::dense::q8_activation(&device, x_t, hp.n_embd);
-    let qg = f32_matvec_q(&device, dense, &ys, &w.q_gate, x_t, Some(&q8x), 2 * q_rows, hp.n_embd);
+    let qg = f32_matvec_q(
+        &device,
+        dense,
+        &ys,
+        &w.q_gate,
+        x_t,
+        Some(&q8x),
+        2 * q_rows,
+        hp.n_embd,
+    );
     let q_gate = backend::read_f32(&qg, 2 * q_rows)?;
     let (q, gate) = split_q_gate(&q_gate, hp);
     let qn = backend::rope_tail_apply(
@@ -1119,7 +1162,16 @@ fn attention_tensor(
     );
     let kn = backend::rope_tail_apply(
         backend::rms_norm_heads(
-            f32_matvec_q(&device, dense, &ys, &w.k, x_t, Some(&q8x), kv_rows, hp.n_embd),
+            f32_matvec_q(
+                &device,
+                dense,
+                &ys,
+                &w.k,
+                x_t,
+                Some(&q8x),
+                kv_rows,
+                hp.n_embd,
+            ),
             dense.get(&device, &w.k_norm),
             backend::alloc_f32(&device, kv_rows),
             hp.n_kv,
@@ -1133,7 +1185,16 @@ fn attention_tensor(
         pos,
         hp.rope_base,
     );
-    let v_t = f32_matvec_q(&device, dense, &ys, &w.v, x_t, Some(&q8x), kv_rows, hp.n_embd);
+    let v_t = f32_matvec_q(
+        &device,
+        dense,
+        &ys,
+        &w.v,
+        x_t,
+        Some(&q8x),
+        kv_rows,
+        hp.n_embd,
+    );
     let gate_t = backend::upload_f32(&device, &gate);
     // One packed staging buffer, one sync: [qn | gate | kn | v].
     let packed = backend::alloc_f32(&device, q_rows + q_rows + kv_rows + kv_rows);
@@ -1149,7 +1210,9 @@ fn attention_tensor(
     // routing through the no-rope path: q/k are already rotated.
     let ctx = cached_context_norope(q, k, &v, &gate, cache, hp, pos, keep)?;
     let ctx_t = backend::upload_f32(&device, &ctx);
-    Ok(f32_matvec(&device, dense, &ys, &w.out, &ctx_t, hp.n_embd, q_rows))
+    Ok(f32_matvec(
+        &device, dense, &ys, &w.out, &ctx_t, hp.n_embd, q_rows,
+    ))
 }
 
 /// Host-input wrapper around [`attention_tensor`].

@@ -177,15 +177,17 @@ impl ExpertGroup {
         // Faults are disk waits; eight experts in series pay eight latencies.
         // Independent windows readahead in parallel, the faults overlap the
         // shared-expert launches already queued ahead of this call.
-        experts.par_iter().try_for_each(|&expert| -> Result<(), String> {
-            let Some(slice) = self.slice(expert) else {
-                return Ok(());
-            };
-            self.map
-                .readahead(slice.offset, slice.bytes)
-                .map_err(|e| format!("prefetch of expert {expert} failed: {e}"))?;
-            Ok(())
-        })
+        experts
+            .par_iter()
+            .try_for_each(|&expert| -> Result<(), String> {
+                let Some(slice) = self.slice(expert) else {
+                    return Ok(());
+                };
+                self.map
+                    .readahead(slice.offset, slice.bytes)
+                    .map_err(|e| format!("prefetch of expert {expert} failed: {e}"))?;
+                Ok(())
+            })
     }
 
     /// Pin one expert's pages so a later fault stays resident.

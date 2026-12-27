@@ -29,8 +29,8 @@ pub mod u81_1;
 
 pub use eq::*;
 pub use iq::*;
-pub use iq4_nl::*;
 pub use iq_cube::*;
+pub use iq4_nl::*;
 pub use p5_1::*;
 pub use pq2_0::*;
 pub use pq2_0m::*;
@@ -110,8 +110,13 @@ pub fn elems_per_block(kind: u32) -> Option<usize> {
         ggml::U81_1 => Some(QK_U81_1),
         ggml::EQ1 | ggml::EQ2 | ggml::EQ3 | ggml::EQ4 | ggml::EQ6 | ggml::EQ8 => Some(QK_EQ),
         ggml::IQ4_NL => Some(QK4_NL),
-        ggml::IQ2_XXS | ggml::IQ2_XS | ggml::IQ2_S | ggml::IQ3_XXS | ggml::IQ3_S
-        | ggml::IQ1_S | ggml::IQ4_XS => Some(QK_IQ),
+        ggml::IQ2_XXS
+        | ggml::IQ2_XS
+        | ggml::IQ2_S
+        | ggml::IQ3_XXS
+        | ggml::IQ3_S
+        | ggml::IQ1_S
+        | ggml::IQ4_XS => Some(QK_IQ),
         ggml::Q4_K | ggml::Q5_K | ggml::Q6_K => Some(QK_K),
         _ => None,
     }
@@ -318,55 +323,17 @@ pub fn dequant_row(kind: u32, bytes: &[u8], in_dim: usize) -> Result<Vec<f32>, S
                 dequant_iq4_nl(c, &mut out[i * QK4_NL..(i + 1) * QK4_NL]);
             }
         }
-        ggml::IQ2_XXS => dequant_blocks(
-            bytes,
-            &mut out,
-            QK_IQ,
-            IQ2_XXS_BLOCK_BYTES,
-            dequant_iq2_xxs,
-        ),
-        ggml::IQ2_XS => dequant_blocks(
-            bytes,
-            &mut out,
-            QK_IQ,
-            IQ2_XS_BLOCK_BYTES,
-            dequant_iq2_xs,
-        ),
-        ggml::IQ2_S => dequant_blocks(
-            bytes,
-            &mut out,
-            QK_IQ,
-            IQ2_S_BLOCK_BYTES,
-            dequant_iq2_s,
-        ),
-        ggml::IQ3_XXS => dequant_blocks(
-            bytes,
-            &mut out,
-            QK_IQ,
-            IQ3_XXS_BLOCK_BYTES,
-            dequant_iq3_xxs,
-        ),
-        ggml::IQ3_S => dequant_blocks(
-            bytes,
-            &mut out,
-            QK_IQ,
-            IQ3_S_BLOCK_BYTES,
-            dequant_iq3_s,
-        ),
-        ggml::IQ1_S => dequant_blocks(
-            bytes,
-            &mut out,
-            QK_IQ,
-            IQ1_S_BLOCK_BYTES,
-            dequant_iq1_s,
-        ),
-        ggml::IQ4_XS => dequant_blocks(
-            bytes,
-            &mut out,
-            QK_IQ,
-            IQ4_XS_BLOCK_BYTES,
-            dequant_iq4_xs,
-        ),
+        ggml::IQ2_XXS => {
+            dequant_blocks(bytes, &mut out, QK_IQ, IQ2_XXS_BLOCK_BYTES, dequant_iq2_xxs)
+        }
+        ggml::IQ2_XS => dequant_blocks(bytes, &mut out, QK_IQ, IQ2_XS_BLOCK_BYTES, dequant_iq2_xs),
+        ggml::IQ2_S => dequant_blocks(bytes, &mut out, QK_IQ, IQ2_S_BLOCK_BYTES, dequant_iq2_s),
+        ggml::IQ3_XXS => {
+            dequant_blocks(bytes, &mut out, QK_IQ, IQ3_XXS_BLOCK_BYTES, dequant_iq3_xxs)
+        }
+        ggml::IQ3_S => dequant_blocks(bytes, &mut out, QK_IQ, IQ3_S_BLOCK_BYTES, dequant_iq3_s),
+        ggml::IQ1_S => dequant_blocks(bytes, &mut out, QK_IQ, IQ1_S_BLOCK_BYTES, dequant_iq1_s),
+        ggml::IQ4_XS => dequant_blocks(bytes, &mut out, QK_IQ, IQ4_XS_BLOCK_BYTES, dequant_iq4_xs),
         ggml::Q4_K => {
             for (i, c) in bytes[..need].chunks_exact(Q4_K_BLOCK_BYTES).enumerate() {
                 dequant_q4_k(c, &mut out[i * QK_K..(i + 1) * QK_K]);
@@ -434,7 +401,11 @@ pub fn dequant_matvec_q8_0(weights: &[u8], x: &[f32], out: &mut [f32]) -> Result
 /// fused host matvec. Scalar kinds (`BF16`, `F16`, `F32`) are `None`.
 fn block_decoder(kind: u32) -> Option<(usize, usize, fn(&[u8], &mut [f32]))> {
     Some(match kind {
-        ggml::Q4_0 => (QK4_0, Q4_0_BLOCK_BYTES, dequant_q4_0 as fn(&[u8], &mut [f32])),
+        ggml::Q4_0 => (
+            QK4_0,
+            Q4_0_BLOCK_BYTES,
+            dequant_q4_0 as fn(&[u8], &mut [f32]),
+        ),
         ggml::Q8_0 => (QK8_0, Q8_0_BLOCK_BYTES, dequant_q8_0),
         ggml::Q2_0 => (QK2_0, Q2_0_BLOCK_BYTES, dequant_q2_0),
         ggml::PQ2_0 => (QK_PQ2_0, PQ2_0_BLOCK_BYTES, dequant_pq2_0),
@@ -478,9 +449,8 @@ pub fn dequant_matvec(
     cols: usize,
 ) -> Result<(), String> {
     use rayon::prelude::*;
-    let need = row_bytes(kind, cols).ok_or_else(|| {
-        format!("unsupported ggml kind {kind} or cols {cols} not block-aligned")
-    })?;
+    let need = row_bytes(kind, cols)
+        .ok_or_else(|| format!("unsupported ggml kind {kind} or cols {cols} not block-aligned"))?;
     if weights.len() < need * rows {
         return Err(format!(
             "packed matvec has {} bytes for {rows} rows of {need}",
@@ -494,30 +464,23 @@ pub fn dequant_matvec(
         ));
     }
     if out.len() < rows {
-        return Err(format!("packed matvec out is {} for {rows} rows", out.len()));
+        return Err(format!(
+            "packed matvec out is {} for {rows} rows",
+            out.len()
+        ));
     }
     if let Some((elems, bbytes, decode)) = block_decoder(kind) {
         let nb = cols / elems;
-        out[..rows]
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(r, o)| {
-                let row = &weights[r * need..(r + 1) * need];
-                let mut block = [0.0f32; 256];
-                let mut acc = 0.0f32;
-                for b in 0..nb {
-                    decode(
-                        &row[b * bbytes..(b + 1) * bbytes],
-                        &mut block[..elems],
-                    );
-                    acc = dot_ordered(
-                        &block[..elems],
-                        &x[b * elems..(b + 1) * elems],
-                        acc,
-                    );
-                }
-                *o = acc;
-            });
+        out[..rows].par_iter_mut().enumerate().for_each(|(r, o)| {
+            let row = &weights[r * need..(r + 1) * need];
+            let mut block = [0.0f32; 256];
+            let mut acc = 0.0f32;
+            for b in 0..nb {
+                decode(&row[b * bbytes..(b + 1) * bbytes], &mut block[..elems]);
+                acc = dot_ordered(&block[..elems], &x[b * elems..(b + 1) * elems], acc);
+            }
+            *o = acc;
+        });
         return Ok(());
     }
     // Scalar kinds store one value per element.

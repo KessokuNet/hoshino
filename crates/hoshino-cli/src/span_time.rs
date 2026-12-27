@@ -107,8 +107,7 @@ where
         let Some(span) = ctx.span(&id) else { return };
         let name = span.name();
         let under_decode = span.scope().any(|s| s.name() == "decode");
-        let wanted =
-            REPORTED_ANY.contains(&name) || (under_decode && REPORTED.contains(&name));
+        let wanted = REPORTED_ANY.contains(&name) || (under_decode && REPORTED.contains(&name));
         if !wanted {
             return;
         }

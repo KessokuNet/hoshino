@@ -828,13 +828,49 @@ mod tests {
             let t0 = std::time::Instant::now();
             if chunked {
                 prefill(
-                    &client, &qkv_h, &z_h, &beta_h, &alpha_h, &ring, &w_h, &dt_h, &a_h, &state,
-                    &n_h, &out, start, count, channels, key_dim, n_v, eps, qscale, gate_sigmoid,
+                    &client,
+                    &qkv_h,
+                    &z_h,
+                    &beta_h,
+                    &alpha_h,
+                    &ring,
+                    &w_h,
+                    &dt_h,
+                    &a_h,
+                    &state,
+                    &n_h,
+                    &out,
+                    start,
+                    count,
+                    channels,
+                    key_dim,
+                    n_v,
+                    eps,
+                    qscale,
+                    gate_sigmoid,
                 );
             } else {
                 Ops::gdn_chunk_serial(
-                    &client, &qkv_h, &z_h, &beta_h, &alpha_h, &ring, &w_h, &dt_h, &a_h, &state,
-                    &n_h, &out, start, count, channels, key_dim, n_v, eps, qscale, gate_sigmoid,
+                    &client,
+                    &qkv_h,
+                    &z_h,
+                    &beta_h,
+                    &alpha_h,
+                    &ring,
+                    &w_h,
+                    &dt_h,
+                    &a_h,
+                    &state,
+                    &n_h,
+                    &out,
+                    start,
+                    count,
+                    channels,
+                    key_dim,
+                    n_v,
+                    eps,
+                    qscale,
+                    gate_sigmoid,
                 );
             }
             let out_v = read(&client, out);

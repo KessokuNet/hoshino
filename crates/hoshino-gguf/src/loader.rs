@@ -3,8 +3,8 @@ use hoshino_num::ggml as ggml_kind;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::path::{Path, PathBuf};
 use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const TOKENIZER_ARRAY_BOUND: u64 = 1_000_000;

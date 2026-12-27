@@ -264,7 +264,11 @@ impl ExpertArena {
 
     fn view_at(&self, slot: usize) -> backend::Tensor<1> {
         let (chunk, local) = self.chunk_of(slot);
-        backend::view_words_at(&self.chunks[chunk], local * self.slot_words, self.slot_words)
+        backend::view_words_at(
+            &self.chunks[chunk],
+            local * self.slot_words,
+            self.slot_words,
+        )
     }
 
     /// Write every pending slice of one layer in one queued pass, the way
@@ -670,7 +674,16 @@ pub fn moe_ffn_device(
     // Skip the on-device top-k kernel: read the router logits back (one sync)
     // and select on the host. Cheaper than routed_topk + sync on this driver.
     let router_t = tracing::debug_span!("moe_router_t").in_scope(|| {
-        f32_matvec_q(&device, dense, &ys, &w.router, x_t, Some(&q8x), w.n_expert, w.n_embd)
+        f32_matvec_q(
+            &device,
+            dense,
+            &ys,
+            &w.router,
+            x_t,
+            Some(&q8x),
+            w.n_expert,
+            w.n_embd,
+        )
     });
     // On-device top-k: the sort runs on the GPU and only the k selected ids
     // and renormalized weights come back (2k numbers, not n_expert logits).
@@ -682,9 +695,8 @@ pub fn moe_ffn_device(
     let router_logits = tracing::debug_span!("moe_route_sync")
         .in_scope(|| backend::read_f32(&router_t, w.n_expert))?;
     let r = route(&router_logits, n_used)?;
-    let (shared, glyph) = tracing::debug_span!("moe_shared").in_scope(|| {
-        shared_expert_launch(&device, dense, &ys, x_t, w, Some(&q8x))
-    });
+    let (shared, glyph) = tracing::debug_span!("moe_shared")
+        .in_scope(|| shared_expert_launch(&device, dense, &ys, x_t, w, Some(&q8x)));
     // Resolve every expert weight (and thus every arena upload) before any
     // matvec is launched, so the uploads drain in one batch instead of
     // stalling the queue between kernels.
@@ -722,46 +734,47 @@ pub fn moe_ffn_device(
     // Magnitude orders it the same way: issue the transfer hint, then queue
     // independent compute while pages land.
     tracing::debug_span!("moe_prefetch").in_scope(|| banks.prefetch(&missing))?;
-    let (pending, resolved) = tracing::debug_span!("moe_resolve").in_scope(|| -> Result<_, String> {
-        let mut pending: Vec<(usize, &[u8])> = Vec::new();
-        let mut resolved: Vec<Resolved> = Vec::with_capacity(r.experts.len());
-        for (&expert, &weight) in r.experts.iter().zip(r.weights.iter()) {
-        let (gate_group, gate_slice) = banks.gate.locate(expert)?;
-        let (gate_kind, gate_slot, gate_bytes) =
-            cached_weight_pending(arena, (layer, 0, expert), gate_group, expert)?;
-        let (up_group, up_slice) = banks.up.locate(expert)?;
-        let (up_kind, up_slot, up_bytes) =
-            cached_weight_pending(arena, (layer, 1, expert), up_group, expert)?;
-        let (down_group, down_slice) = banks.down.locate(expert)?;
-        let (down_kind, down_slot, down_bytes) =
-            cached_weight_pending(arena, (layer, 2, expert), down_group, expert)?;
-        if let Some(bytes) = gate_bytes {
-            pending.push((gate_slot, bytes));
-        }
-        if let Some(bytes) = up_bytes {
-            pending.push((up_slot, bytes));
-        }
-        if let Some(bytes) = down_bytes {
-            pending.push((down_slot, bytes));
-        }
-        resolved.push(Resolved {
-            gate_kind,
-            gate_slot,
-            gate_rows: gate_slice.rows,
-            gate_cols: gate_slice.cols,
-            up_kind,
-            up_slot,
-            up_rows: up_slice.rows,
-            up_cols: up_slice.cols,
-            down_kind,
-            down_slot,
-            down_rows: down_slice.rows,
-            down_cols: down_slice.cols,
-            weight,
-        });
-        }
-        Ok((pending, resolved))
-    })?;
+    let (pending, resolved) =
+        tracing::debug_span!("moe_resolve").in_scope(|| -> Result<_, String> {
+            let mut pending: Vec<(usize, &[u8])> = Vec::new();
+            let mut resolved: Vec<Resolved> = Vec::with_capacity(r.experts.len());
+            for (&expert, &weight) in r.experts.iter().zip(r.weights.iter()) {
+                let (gate_group, gate_slice) = banks.gate.locate(expert)?;
+                let (gate_kind, gate_slot, gate_bytes) =
+                    cached_weight_pending(arena, (layer, 0, expert), gate_group, expert)?;
+                let (up_group, up_slice) = banks.up.locate(expert)?;
+                let (up_kind, up_slot, up_bytes) =
+                    cached_weight_pending(arena, (layer, 1, expert), up_group, expert)?;
+                let (down_group, down_slice) = banks.down.locate(expert)?;
+                let (down_kind, down_slot, down_bytes) =
+                    cached_weight_pending(arena, (layer, 2, expert), down_group, expert)?;
+                if let Some(bytes) = gate_bytes {
+                    pending.push((gate_slot, bytes));
+                }
+                if let Some(bytes) = up_bytes {
+                    pending.push((up_slot, bytes));
+                }
+                if let Some(bytes) = down_bytes {
+                    pending.push((down_slot, bytes));
+                }
+                resolved.push(Resolved {
+                    gate_kind,
+                    gate_slot,
+                    gate_rows: gate_slice.rows,
+                    gate_cols: gate_slice.cols,
+                    up_kind,
+                    up_slot,
+                    up_rows: up_slice.rows,
+                    up_cols: up_slice.cols,
+                    down_kind,
+                    down_slot,
+                    down_rows: down_slice.rows,
+                    down_cols: down_slice.cols,
+                    weight,
+                });
+            }
+            Ok((pending, resolved))
+        })?;
     let arena_cubes = arena.arena_cubes();
     let mut routed = backend::zero(backend::alloc_f32(&device, w.n_embd), w.n_embd);
     let _ls = tracing::debug_span!("moe_launch").entered();
@@ -851,46 +864,46 @@ pub fn moe_ffn_device(
             w.n_embd,
         );
     } else {
-    for res in &resolved {
-        let gate = launch_expert(
-            res.gate_kind,
-            arena.view_of_slot_cube(&arena_cubes, res.gate_slot),
-            x_t,
-            &ys,
-            &qx,
-            &qs,
-            res.gate_rows,
-            res.gate_cols,
-        );
-        let up = launch_expert(
-            res.up_kind,
-            arena.view_of_slot_cube(&arena_cubes, res.up_slot),
-            x_t,
-            &ys,
-            &qx,
-            &qs,
-            res.up_rows,
-            res.up_cols,
-        );
-        let act = backend::swiglu(gate, up);
-        let (qa, qas) = q8(&device, &act, w.n_ff)?;
-        let down = launch_expert(
-            res.down_kind,
-            arena.view_of_slot_cube(&arena_cubes, res.down_slot),
-            &act,
-            &ys,
-            &qa,
-            &qas,
-            res.down_rows,
-            res.down_cols,
-        );
-        routed = backend::axpy(routed, down, res.weight, w.n_embd);
-    }
+        for res in &resolved {
+            let gate = launch_expert(
+                res.gate_kind,
+                arena.view_of_slot_cube(&arena_cubes, res.gate_slot),
+                x_t,
+                &ys,
+                &qx,
+                &qs,
+                res.gate_rows,
+                res.gate_cols,
+            );
+            let up = launch_expert(
+                res.up_kind,
+                arena.view_of_slot_cube(&arena_cubes, res.up_slot),
+                x_t,
+                &ys,
+                &qx,
+                &qs,
+                res.up_rows,
+                res.up_cols,
+            );
+            let act = backend::swiglu(gate, up);
+            let (qa, qas) = q8(&device, &act, w.n_ff)?;
+            let down = launch_expert(
+                res.down_kind,
+                arena.view_of_slot_cube(&arena_cubes, res.down_slot),
+                &act,
+                &ys,
+                &qa,
+                &qas,
+                res.down_rows,
+                res.down_cols,
+            );
+            routed = backend::axpy(routed, down, res.weight, w.n_embd);
+        }
     }
     drop(_ls);
     // The gate is folded into the last add: the routed sum, the shared expert
     // and the gate scalar stay on the device for the caller's combine.
-        Ok(backend::gated_add(routed, shared, glyph, w.n_embd))
+    Ok(backend::gated_add(routed, shared, glyph, w.n_embd))
 }
 
 /// Queues the shared expert and its router head on the device. The two
@@ -904,10 +917,36 @@ fn shared_expert_launch(
     w: &MoeWeights,
     q8: Option<&(backend::Tensor<1>, backend::Tensor<1>)>,
 ) -> (backend::Tensor<1>, backend::Tensor<1>) {
-    let gate = f32_matvec_q(device, dense, ys, &w.shexp_gate, x_t, q8, w.n_ff_shexp, w.n_embd);
-    let up = f32_matvec_q(device, dense, ys, &w.shexp_up, x_t, q8, w.n_ff_shexp, w.n_embd);
+    let gate = f32_matvec_q(
+        device,
+        dense,
+        ys,
+        &w.shexp_gate,
+        x_t,
+        q8,
+        w.n_ff_shexp,
+        w.n_embd,
+    );
+    let up = f32_matvec_q(
+        device,
+        dense,
+        ys,
+        &w.shexp_up,
+        x_t,
+        q8,
+        w.n_ff_shexp,
+        w.n_embd,
+    );
     let act = backend::swiglu(gate, up);
-    let shared = f32_matvec(device, dense, ys, &w.shexp_down, &act, w.n_embd, w.n_ff_shexp);
+    let shared = f32_matvec(
+        device,
+        dense,
+        ys,
+        &w.shexp_down,
+        &act,
+        w.n_embd,
+        w.n_ff_shexp,
+    );
     let glyph = f32_matvec_q(device, dense, ys, &w.router_shexp, x_t, q8, 1, w.n_embd);
     (shared, glyph)
 }
@@ -1264,9 +1303,18 @@ mod tests {
         let w = MoeWeights {
             router: vec![0.0; n].into(),
             router_shexp: vec![0.25, -0.5, 0.125, 0.0].into(),
-            shexp_gate: (0..ff * n).map(|i| i as f32 * 0.01).collect::<Vec<_>>().into(),
-            shexp_up: (0..ff * n).map(|i| 0.02 * i as f32 - 0.1).collect::<Vec<_>>().into(),
-            shexp_down: (0..n * ff).map(|i| 0.03 * ((i * 3) % 7) as f32).collect::<Vec<_>>().into(),
+            shexp_gate: (0..ff * n)
+                .map(|i| i as f32 * 0.01)
+                .collect::<Vec<_>>()
+                .into(),
+            shexp_up: (0..ff * n)
+                .map(|i| 0.02 * i as f32 - 0.1)
+                .collect::<Vec<_>>()
+                .into(),
+            shexp_down: (0..n * ff)
+                .map(|i| 0.03 * ((i * 3) % 7) as f32)
+                .collect::<Vec<_>>()
+                .into(),
             n_embd: n,
             n_ff: ff,
             n_expert: 1,

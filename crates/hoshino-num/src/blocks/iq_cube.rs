@@ -63,14 +63,17 @@ pub fn iq2_xxs_chunk(
         #[unroll]
         for e in 0..4usize {
             let byte = (lo >> u32::cast_from(e * 8usize)) & 0xFFu32;
-            let sgn = f32::reinterpret(0x3F80_0000u32 | (((s >> u32::cast_from(e)) & 1u32) << 31u32));
+            let sgn =
+                f32::reinterpret(0x3F80_0000u32 | (((s >> u32::cast_from(e)) & 1u32) << 31u32));
             acc += f32::cast_from(byte) * sgn * f32::cast_from(v0.extract(e));
         }
         let v1 = y[yb + l * 2usize + 1usize];
         #[unroll]
         for e in 0..4usize {
             let byte = (hi >> u32::cast_from(e * 8usize)) & 0xFFu32;
-            let sgn = f32::reinterpret(0x3F80_0000u32 | (((s >> u32::cast_from(e + 4usize)) & 1u32) << 31u32));
+            let sgn = f32::reinterpret(
+                0x3F80_0000u32 | (((s >> u32::cast_from(e + 4usize)) & 1u32) << 31u32),
+            );
             acc += f32::cast_from(byte) * sgn * f32::cast_from(v1.extract(e));
         }
     }
@@ -152,9 +155,7 @@ pub fn iq2_s_chunk(
     let swords = word_at(w, base + 34usize + chunk * 4usize);
     for l in 0..4usize {
         let qb = (qwords >> u32::cast_from(l * 8usize)) & 0xFFu32;
-        let idx = usize::cast_from(
-            qb | ((qh << u32::cast_from(8usize - 2usize * l)) & 0x300u32),
-        );
+        let idx = usize::cast_from(qb | ((qh << u32::cast_from(8usize - 2usize * l)) & 0x300u32));
         let s = (swords >> u32::cast_from(l * 8usize)) & 0xFFu32;
         let lo = grid[idx * 2usize];
         let hi = grid[idx * 2usize + 1usize];
@@ -262,12 +263,8 @@ pub fn iq3_s_chunk(
         let qq = iq_u16(w, qsi + 2usize * l);
         let q1 = qq & 0xFFu32;
         let q2 = qq >> 8u32;
-        let i1 = usize::cast_from(
-            q1 | ((h << u32::cast_from(8usize - 2usize * l)) & 256u32),
-        );
-        let i2 = usize::cast_from(
-            q2 | ((h << u32::cast_from(7usize - 2usize * l)) & 256u32),
-        );
+        let i1 = usize::cast_from(q1 | ((h << u32::cast_from(8usize - 2usize * l)) & 256u32));
+        let i2 = usize::cast_from(q2 | ((h << u32::cast_from(7usize - 2usize * l)) & 256u32));
         let g1 = grid[i1];
         let g2 = grid[i2];
         let mask = (masks >> u32::cast_from(l * 8usize)) & 0xFFu32;
@@ -317,9 +314,7 @@ pub fn iq1_s_chunk(
     let qwords = word_at(w, base + 2usize + chunk * 4usize);
     for l in 0..4usize {
         let qb = (qwords >> u32::cast_from(l * 8usize)) & 0xFFu32;
-        let idx = usize::cast_from(
-            qb | (((hw >> u32::cast_from(3usize * l)) & 7u32) << 8u32),
-        );
+        let idx = usize::cast_from(qb | (((hw >> u32::cast_from(3usize * l)) & 7u32) << 8u32));
         let lo = grid[idx * 2usize];
         let hi = grid[idx * 2usize + 1usize];
         let v0 = y[yb + l * 2usize];
@@ -363,7 +358,11 @@ pub fn iq4_xs_chunk(
     let sc_l = iq_byte(w, base + 4usize + chunk / 2usize);
     let lo_nib = sc_l & 0x0Fu32;
     let hi_nib = sc_l >> 4u32;
-    let nib = if chunk % 2usize == 0usize { lo_nib } else { hi_nib };
+    let nib = if chunk % 2usize == 0usize {
+        lo_nib
+    } else {
+        hi_nib
+    };
     let ls = nib | (((sc_h >> u32::cast_from(2usize * chunk)) & 3u32) << 4u32);
     let dl = d * (f32::cast_from(ls) - 32.0f32);
     let yb = xbase / 4usize;
@@ -381,8 +380,7 @@ pub fn iq4_xs_chunk(
             let b = (wj >> u32::cast_from(e * 8usize)) & 0xFFu32;
             let lo = vals[usize::cast_from(b & 0x0Fu32)];
             let hi = vals[usize::cast_from(b >> 4u32)];
-            acc += dl
-                * (lo * f32::cast_from(vlo.extract(e)) + hi * f32::cast_from(vhi.extract(e)));
+            acc += dl * (lo * f32::cast_from(vlo.extract(e)) + hi * f32::cast_from(vhi.extract(e)));
         }
     }
     ys[xbase / 32usize] * acc
@@ -409,8 +407,7 @@ pub fn iq4_nl_chunk(
             let b = iq_byte(w, base + 2usize + j * 4usize + e);
             let lo = vals[usize::cast_from(b & 0x0Fu32)];
             let hi = vals[usize::cast_from(b >> 4u32)];
-            acc += d
-                * (lo * f32::cast_from(vlo.extract(e)) + hi * f32::cast_from(vhi.extract(e)));
+            acc += d * (lo * f32::cast_from(vlo.extract(e)) + hi * f32::cast_from(vhi.extract(e)));
         }
     }
     ys[xbase / 32usize] * acc

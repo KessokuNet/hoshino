@@ -85,7 +85,6 @@ impl Dense {
             .expect("materialize just initialized the f32 rows")
             .truncate(len);
     }
-
 }
 
 impl Deref for Dense {
@@ -121,12 +120,7 @@ impl From<Vec<f32>> for Dense {
 
 /// One dense matrix from the file, dequantized on the host and kept packed
 /// for the device when its codec has a device matvec.
-pub fn load(
-    file: &GgufFile,
-    name: &str,
-    out_dim: usize,
-    in_dim: usize,
-) -> Result<Dense, String> {
+pub fn load(file: &GgufFile, name: &str, out_dim: usize, in_dim: usize) -> Result<Dense, String> {
     load_rows(file, name, 0, out_dim, in_dim)
 }
 
@@ -237,7 +231,9 @@ impl DenseCache {
         let out = backend::alloc_f32(device, out_dim);
         if w.packed.is_some() {
             match q8 {
-                Some((y, ys)) => backend::matvec(w.kind, weights, y.clone(), ys.clone(), out, out_dim, in_dim),
+                Some((y, ys)) => {
+                    backend::matvec(w.kind, weights, y.clone(), ys.clone(), out, out_dim, in_dim)
+                }
                 None => {
                     let (y, ys) = q8_activation(device, x, in_dim);
                     backend::matvec(w.kind, weights, y, ys, out, out_dim, in_dim)

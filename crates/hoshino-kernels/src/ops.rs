@@ -10,10 +10,10 @@ use hoshino_num::blocks::{
     VALUES, iq1s_grid, iq2s_grid, iq2xs_grid, iq2xxs_grid, iq3s_grid, iq3xxs_grid, ksigns_iq2xs,
 };
 use hoshino_num::{
-    eq_slice_dot, iq1_s_chunk, iq2_s_chunk, iq2_xs_chunk, iq2_xxs_chunk, iq3_s_chunk,
+    QuantFormat, eq_slice_dot, iq1_s_chunk, iq2_s_chunk, iq2_xs_chunk, iq2_xxs_chunk, iq3_s_chunk,
     iq3_xxs_chunk, iq4_nl_chunk, iq4_xs_chunk, load_pq2_slice, load_q4_0_word, load_q4k_chunk,
     load_q5k_chunk, load_q6k_word, load_q8_0_word, p5_slice_dot, store_pq2_slice, t3_slice_dot,
-    u27_slice_dot, u81_slice_dot, QuantFormat,
+    u27_slice_dot, u81_slice_dot,
 };
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -1059,14 +1059,7 @@ pub fn hc_lo_act(buf: &mut [f32], scale: f32, n: usize) {
 /// `out[i] = scale * sum_s xn[s, i] * sigmoid(gate[s, i])`: the gated mean of
 /// the streams that collapses the widened residual.
 #[cube(launch)]
-pub fn hc_gate_sum(
-    xn: &[f32],
-    gate: &[f32],
-    out: &mut [f32],
-    hc: usize,
-    ne: usize,
-    scale: f32,
-) {
+pub fn hc_gate_sum(xn: &[f32], gate: &[f32], out: &mut [f32], hc: usize, ne: usize, scale: f32) {
     let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
     if i < ne {
         let mut acc = 0.0f32;
@@ -1082,14 +1075,7 @@ pub fn hc_gate_sum(
 /// `res[s, i] += sub[i] * 2 * sigmoid(inject[s] * inv_hc)`: the combine that
 /// scatters a sublayer output back over every stream.
 #[cube(launch)]
-pub fn hc_combine(
-    res: &mut [f32],
-    sub: &[f32],
-    inject: &[f32],
-    hc: usize,
-    ne: usize,
-    inv_hc: f32,
-) {
+pub fn hc_combine(res: &mut [f32], sub: &[f32], inject: &[f32], hc: usize, ne: usize, inv_hc: f32) {
     let idx = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
     if idx < hc * ne {
         let s = idx / ne;
@@ -1160,26 +1146,55 @@ pub fn routed_topk(logits: &[f32], sel: &mut [f32], wt: &mut [f32], n: usize, k:
                 let v = logits[i];
                 let ii = i as i32;
                 let mut excluded = false;
-                if r > 0usize && p0 == ii { excluded = true; }
-                if r > 1usize && p1 == ii { excluded = true; }
-                if r > 2usize && p2 == ii { excluded = true; }
-                if r > 3usize && p3 == ii { excluded = true; }
-                if r > 4usize && p4 == ii { excluded = true; }
-                if r > 5usize && p5 == ii { excluded = true; }
-                if r > 6usize && p6 == ii { excluded = true; }
+                if r > 0usize && p0 == ii {
+                    excluded = true;
+                }
+                if r > 1usize && p1 == ii {
+                    excluded = true;
+                }
+                if r > 2usize && p2 == ii {
+                    excluded = true;
+                }
+                if r > 3usize && p3 == ii {
+                    excluded = true;
+                }
+                if r > 4usize && p4 == ii {
+                    excluded = true;
+                }
+                if r > 5usize && p5 == ii {
+                    excluded = true;
+                }
+                if r > 6usize && p6 == ii {
+                    excluded = true;
+                }
                 if !excluded && v > bv {
                     bv = v;
                     bi = ii;
                 }
                 i += 1usize;
             }
-            if r == 0usize { p0 = bi; top = bv; }
-            if r == 1usize { p1 = bi; }
-            if r == 2usize { p2 = bi; }
-            if r == 3usize { p3 = bi; }
-            if r == 4usize { p4 = bi; }
-            if r == 5usize { p5 = bi; }
-            if r == 6usize { p6 = bi; }
+            if r == 0usize {
+                p0 = bi;
+                top = bv;
+            }
+            if r == 1usize {
+                p1 = bi;
+            }
+            if r == 2usize {
+                p2 = bi;
+            }
+            if r == 3usize {
+                p3 = bi;
+            }
+            if r == 4usize {
+                p4 = bi;
+            }
+            if r == 5usize {
+                p5 = bi;
+            }
+            if r == 6usize {
+                p6 = bi;
+            }
             sel[r] = bi as f32;
             wt[r] = (bv - top).exp();
             r += 1usize;
@@ -2115,8 +2130,12 @@ pub fn matvec_iq(
             let off0 = base0 + b * block_bytes;
             let off1 = base1 + b * block_bytes;
             let x = b * 256usize + chunk * 32usize;
-            acc0 += iq_chunk_dot(w, off0, chunk, y, ys, x, kind, grid64, grid32, &ssigns, &svals);
-            acc1 += iq_chunk_dot(w, off1, chunk, y, ys, x, kind, grid64, grid32, &ssigns, &svals);
+            acc0 += iq_chunk_dot(
+                w, off0, chunk, y, ys, x, kind, grid64, grid32, &ssigns, &svals,
+            );
+            acc1 += iq_chunk_dot(
+                w, off1, chunk, y, ys, x, kind, grid64, grid32, &ssigns, &svals,
+            );
             b += 8usize;
         }
         let s0 = plane_sum(acc0);
@@ -2181,14 +2200,42 @@ pub fn matvec_iq_slots(
         let chunk = lane % 8usize;
         let base0 = base + row * nb * block_bytes;
         let base1 = base + row2 * nb * block_bytes;
-        let act = if act_stride == 0usize { 0usize } else { e * in_dim };
+        let act = if act_stride == 0usize {
+            0usize
+        } else {
+            e * in_dim
+        };
         let mut acc0 = 0.0f32;
         let mut acc1 = 0.0f32;
         let mut b = lane / 8usize;
         while b < nb {
             let x = act + b * 256usize + chunk * 32usize;
-            acc0 += iq_chunk_dot(w, base0 + b * block_bytes, chunk, y, ys, x, kind, grid64, grid32, &ssigns, &svals);
-            acc1 += iq_chunk_dot(w, base1 + b * block_bytes, chunk, y, ys, x, kind, grid64, grid32, &ssigns, &svals);
+            acc0 += iq_chunk_dot(
+                w,
+                base0 + b * block_bytes,
+                chunk,
+                y,
+                ys,
+                x,
+                kind,
+                grid64,
+                grid32,
+                &ssigns,
+                &svals,
+            );
+            acc1 += iq_chunk_dot(
+                w,
+                base1 + b * block_bytes,
+                chunk,
+                y,
+                ys,
+                x,
+                kind,
+                grid64,
+                grid32,
+                &ssigns,
+                &svals,
+            );
             b += 8usize;
         }
         let s0 = plane_sum(acc0);
@@ -2326,11 +2373,7 @@ fn ternary_slice(
 /// instead of reading past the weights.
 #[cube]
 fn clamp_row(row: usize, out_dim: usize) -> usize {
-    if row < out_dim {
-        row
-    } else {
-        out_dim - 1usize
-    }
+    if row < out_dim { row } else { out_dim - 1usize }
 }
 
 fn grid(n: usize) -> (CubeCount, CubeDim) {
@@ -2592,8 +2635,12 @@ fn launch_matvec(
                     fmt.kind,
                 )
             }
-            QuantFormat::EQ1 | QuantFormat::EQ2 | QuantFormat::EQ3 | QuantFormat::EQ4
-            | QuantFormat::EQ6 | QuantFormat::EQ8 => {
+            QuantFormat::EQ1
+            | QuantFormat::EQ2
+            | QuantFormat::EQ3
+            | QuantFormat::EQ4
+            | QuantFormat::EQ6
+            | QuantFormat::EQ8 => {
                 let tab = eq_tab(client);
                 matvec_eq::launch(
                     client,
@@ -2851,7 +2898,11 @@ impl Ops {
         let gx = groups.min(65535);
         let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, 1);
         let dim = CubeDim::new_1d(64 * ROWS_PER_GROUP as u32);
-        let y_len = if act_stride == 0 { in_dim } else { n_experts * in_dim };
+        let y_len = if act_stride == 0 {
+            in_dim
+        } else {
+            n_experts * in_dim
+        };
         unsafe {
             matvec_iq_slots::launch(
                 client,
@@ -3257,13 +3308,7 @@ impl Ops {
         }
     }
 
-    pub fn gated_add(
-        client: &Client,
-        routed: &Handle,
-        shared: &Handle,
-        glyph: &Handle,
-        n: usize,
-    ) {
+    pub fn gated_add(client: &Client, routed: &Handle, shared: &Handle, glyph: &Handle, n: usize) {
         let (count, block) = grid(n);
         unsafe {
             gated_add::launch(
@@ -3907,8 +3952,26 @@ impl Ops {
         gate_sigmoid: u32,
     ) {
         crate::gdn::prefill(
-            client, qkv, z, beta_in, alpha_in, ring, wconv, dt_bias, a, state, norm_w, out, start,
-            count, channels, key_dim, n_v_heads, eps, qscale, gate_sigmoid,
+            client,
+            qkv,
+            z,
+            beta_in,
+            alpha_in,
+            ring,
+            wconv,
+            dt_bias,
+            a,
+            state,
+            norm_w,
+            out,
+            start,
+            count,
+            channels,
+            key_dim,
+            n_v_heads,
+            eps,
+            qscale,
+            gate_sigmoid,
         );
     }
 

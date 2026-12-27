@@ -230,17 +230,33 @@ pub fn gdn_block_tensor(
             w.conv_kernel
         ));
     }
-    if st.ring.dims()[0] != 4 * channels
-        || st.s.dims()[0] != w.n_v_heads * w.gdn_dim * w.gdn_dim
-    {
+    if st.ring.dims()[0] != 4 * channels || st.s.dims()[0] != w.n_v_heads * w.gdn_dim * w.gdn_dim {
         return Err("the DeltaNet state does not match this layer".into());
     }
 
     let device = backend::vulkan_device();
     let ys = backend::upload_f32(&device, &[0.0]);
     let q8x = crate::arch::dense::q8_activation(&device, x_t, w.n_embd);
-    let conv_in = f32_matvec_q(&device, dense, &ys, &w.conv_rows, x_t, Some(&q8x), channels, w.n_embd);
-    let z = f32_matvec_q(&device, dense, &ys, &w.gate_rows, x_t, Some(&q8x), value_dim, w.n_embd);
+    let conv_in = f32_matvec_q(
+        &device,
+        dense,
+        &ys,
+        &w.conv_rows,
+        x_t,
+        Some(&q8x),
+        channels,
+        w.n_embd,
+    );
+    let z = f32_matvec_q(
+        &device,
+        dense,
+        &ys,
+        &w.gate_rows,
+        x_t,
+        Some(&q8x),
+        value_dim,
+        w.n_embd,
+    );
     let beta_in = f32_matvec_q(
         &device,
         dense,
@@ -326,7 +342,9 @@ pub fn gdn_block_tensor(
         w.eps,
         gate,
     );
-    let proj = f32_matvec(&device, dense, &ys, &w.ssm_out, &normed, w.n_embd, value_dim);
+    let proj = f32_matvec(
+        &device, dense, &ys, &w.ssm_out, &normed, w.n_embd, value_dim,
+    );
 
     st.ring = ring;
     st.s = state;
@@ -579,7 +597,13 @@ impl GdnWeights {
             conv_rows: crate::arch::dense::load_rows(file, &qkv, 0, conv_channels, n_embd)?,
             gate_rows: crate::arch::dense::load_rows(file, &qkv, conv_channels, value_dim, n_embd)?,
             beta_rows: crate::arch::dense::load_rows(file, &ba, 0, time_step_rank, n_embd)?,
-            alpha_rows: crate::arch::dense::load_rows(file, &ba, time_step_rank, time_step_rank, n_embd)?,
+            alpha_rows: crate::arch::dense::load_rows(
+                file,
+                &ba,
+                time_step_rank,
+                time_step_rank,
+                n_embd,
+            )?,
             conv: dense_rows(file, &p("ssm_conv1d.weight"), 0, conv_channels, conv_kernel)?,
             a: dense(file, &p("ssm_a"))?,
             dt_bias: dense(file, &p("ssm_dt.bias"))?,

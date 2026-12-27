@@ -7,8 +7,8 @@
 // read the same block layouts (consts from `hoshino-num`).
 
 pub use hoshino_num::{
+    Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK_K, QK8_0,
     dequant_q4_k, dequant_q5_k, dequant_q6_k, dequant_q8_0, f16_at, f16_to_f32, scale_min_k4,
-    Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK8_0, QK_K,
 };
 
 pub fn dequant_row(kind: u32, bytes: &[u8], in_dim: usize) -> Vec<f32> {

@@ -111,7 +111,9 @@ mod tests {
         let w: Vec<f32> = (0..out_dim * in_dim)
             .map(|i| ((i % 29) as f32 - 14.0) * 0.031)
             .collect();
-        let x: Vec<f32> = (0..in_dim).map(|i| ((i % 13) as f32 - 6.0) * 0.017).collect();
+        let x: Vec<f32> = (0..in_dim)
+            .map(|i| ((i % 13) as f32 - 6.0) * 0.017)
+            .collect();
         let mut scalar = vec![0.0f32; out_dim];
         let mut avx2 = vec![0.0f32; out_dim];
         matvec_f32_scalar(&w, &x, &mut scalar, out_dim, in_dim);

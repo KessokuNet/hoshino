@@ -163,8 +163,10 @@ impl GGUFWriter {
         if self.alignment != DEFAULT_ALIGNMENT && !self.metadata.contains_key("general.alignment") {
             let aligned_u32 = u32::try_from(self.alignment)
                 .map_err(|_| anyhow!("alignment {} too large for u32", self.alignment))?;
-            self.metadata
-                .insert("general.alignment".to_string(), MetadataValue::Uint32(aligned_u32));
+            self.metadata.insert(
+                "general.alignment".to_string(),
+                MetadataValue::Uint32(aligned_u32),
+            );
         }
 
         let mut tensor_offsets = Vec::with_capacity(self.tensors.len());
@@ -566,7 +568,10 @@ mod tests {
     fn test_writer_nested_array_error() {
         let path = tmp_path("nested");
         let mut w = GGUFWriter::new(&path, 3).unwrap();
-        w.add_metadata_array("nested", vec![MetadataValue::Array(vec![MetadataValue::Uint8(1)])]);
+        w.add_metadata_array(
+            "nested",
+            vec![MetadataValue::Array(vec![MetadataValue::Uint8(1)])],
+        );
         let err = w.write().err().unwrap();
         assert!(err.to_string().contains("nested arrays"));
         let _ = std::fs::remove_file(&path);
@@ -788,7 +793,11 @@ mod tests {
                 shape: vec![256],
                 dtype: k,
             };
-            assert!(calculate_tensor_size(&t).is_ok(), "kind {} should compute a size", k);
+            assert!(
+                calculate_tensor_size(&t).is_ok(),
+                "kind {} should compute a size",
+                k
+            );
         }
     }
 }

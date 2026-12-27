@@ -1,11 +1,11 @@
 //! SwiGLU. Vulkan launches the existing cube kernel; Flex has no cube runtime.
 
-use burn::backend::{backend_extension, tensor::FloatTensor, Dispatch, Flex, TensorMetadata};
+use burn::backend::{Dispatch, Flex, TensorMetadata, backend_extension, tensor::FloatTensor};
 use burn::tensor::DType;
 pub use burn::tensor::Tensor;
+use burn_cubecl::CubeBackend;
 use burn_cubecl::kernel::into_contiguous;
 use burn_cubecl::tensor::CubeTensor;
-use burn_cubecl::CubeBackend;
 use hoshino_num::QuantFormat;
 
 use crate::Ops;
@@ -449,7 +449,18 @@ pub trait Backend: burn::backend::Backend {
         block_tokens: usize,
     ) -> FloatTensor<Self> {
         let _ = (
-            q, kcache, scores, table, n_heads, n_kv, head_dim, seq_len, ctx, scale, t0, block_tokens,
+            q,
+            kcache,
+            scores,
+            table,
+            n_heads,
+            n_kv,
+            head_dim,
+            seq_len,
+            ctx,
+            scale,
+            t0,
+            block_tokens,
         );
         unimplemented!("attn_scores_paged runs on the cube backend")
     }
@@ -469,7 +480,17 @@ pub trait Backend: burn::backend::Backend {
         block_tokens: usize,
     ) -> FloatTensor<Self> {
         let _ = (
-            scores, vcache, out, table, n_heads, n_kv, head_dim, seq_len, ctx, t0, block_tokens,
+            scores,
+            vcache,
+            out,
+            table,
+            n_heads,
+            n_kv,
+            head_dim,
+            seq_len,
+            ctx,
+            t0,
+            block_tokens,
         );
         unimplemented!("attn_output_paged runs on the cube backend")
     }
@@ -656,8 +677,25 @@ pub trait Backend: burn::backend::Backend {
         gate_sigmoid: u32,
     ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
         let _ = (
-            qkv, z, beta_in, alpha_in, ring, wconv, dt_bias, a, state, norm_w, out, start, count,
-            channels, key_dim, n_v_heads, eps, qscale, gate_sigmoid,
+            qkv,
+            z,
+            beta_in,
+            alpha_in,
+            ring,
+            wconv,
+            dt_bias,
+            a,
+            state,
+            norm_w,
+            out,
+            start,
+            count,
+            channels,
+            key_dim,
+            n_v_heads,
+            eps,
+            qscale,
+            gate_sigmoid,
         );
         unimplemented!("gdn_chunk runs on the cube backend")
     }
@@ -1751,10 +1789,8 @@ pub fn write_owned_at_many(arena: &Tensor<1>, items: Vec<(usize, Vec<u8>)>) {
             .clone()
             .offset_start(offset as u64)
             .offset_end(total.saturating_sub(offset + bytes.len()) as u64);
-        cube.client.write(
-            &handle,
-            burn::cubecl::bytes::Bytes::from_bytes_vec(bytes),
-        );
+        cube.client
+            .write(&handle, burn::cubecl::bytes::Bytes::from_bytes_vec(bytes));
     }
 }
 
@@ -1774,7 +1810,12 @@ pub fn arena_cube(arena: &Tensor<1>) -> CubeTensor {
         .expect("arena is a cube tensor")
 }
 
-pub fn view_words_at_cube(arena: &CubeTensor, word_offset: usize, words: usize, total_bytes: u64) -> Tensor<1> {
+pub fn view_words_at_cube(
+    arena: &CubeTensor,
+    word_offset: usize,
+    words: usize,
+    total_bytes: u64,
+) -> Tensor<1> {
     let start = (word_offset * 4) as u64;
     let mut cube = arena.clone();
     cube.handle = cube
@@ -1808,8 +1849,7 @@ pub fn view_words_at(arena: &Tensor<1>, word_offset: usize, words: usize) -> Ten
 }
 
 pub fn read_f32(buf: &Tensor<1>, n: usize) -> Result<Vec<f32>, String> {
-    let data = tracing::debug_span!("read_f32.into_data")
-        .in_scope(|| buf.clone().into_data());
+    let data = tracing::debug_span!("read_f32.into_data").in_scope(|| buf.clone().into_data());
     let all = tracing::debug_span!("read_f32.as_slice")
         .in_scope(|| data.as_slice::<f32>().map(|s| s.to_vec()))
         .map_err(|e| e.to_string())?;
@@ -1901,12 +1941,7 @@ pub fn axpy_rows(
 }
 
 /// routed + sigmoid(glyph[0]) * shared, with the gate applied on the device.
-pub fn gated_add(
-    routed: Tensor<1>,
-    shared: Tensor<1>,
-    glyph: Tensor<1>,
-    n: usize,
-) -> Tensor<1> {
+pub fn gated_add(routed: Tensor<1>, shared: Tensor<1>, glyph: Tensor<1>, n: usize) -> Tensor<1> {
     float(Dispatch::gated_add(
         routed.into_dispatch(),
         shared.into_dispatch(),

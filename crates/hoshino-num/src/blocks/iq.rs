@@ -96,8 +96,7 @@ pub fn dequant_iq2_s(block: &[u8], out: &mut [f32]) {
         let db0 = d * (0.5 + (scales[ib] & 0x0f) as f32) * 0.25;
         let db1 = d * (0.5 + (scales[ib] >> 4) as f32) * 0.25;
         for l in 0..4usize {
-            let idx = (qs[4 * ib + l] as u32
-                | (((qh[ib] as u32) << (8 - 2 * l)) & 0x300)) as usize;
+            let idx = (qs[4 * ib + l] as u32 | (((qh[ib] as u32) << (8 - 2 * l)) & 0x300)) as usize;
             let signs = qs[32 + 4 * ib + l];
             let g = iq2s_grid[idx];
             let db = if l < 2 { db0 } else { db1 };
@@ -170,8 +169,7 @@ pub fn dequant_iq1_s(block: &[u8], out: &mut [f32]) {
         let dl = d * (2.0 * ((h >> 12) & 7) as f32 + 1.0);
         let delta = if h & 0x8000 != 0 { -0.125 } else { 0.125 };
         for l in 0..4usize {
-            let idx = (qs[4 * ib + l] as u32
-                | ((((h >> (3 * l)) & 7) as u32) << 8)) as usize;
+            let idx = (qs[4 * ib + l] as u32 | ((((h >> (3 * l)) & 7) as u32) << 8)) as usize;
             let g = iq1s_grid[idx];
             for j in 0..8usize {
                 let v = ((g >> (8 * j)) & 0xff) as u8 as i8 as f32;
