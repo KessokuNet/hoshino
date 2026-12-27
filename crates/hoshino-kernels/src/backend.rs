@@ -54,6 +54,24 @@ pub trait Backend: burn::backend::Backend {
         unimplemented!("add_inplace runs on the cube backend")
     }
 
+    #[fusion(meta = |logits, sel, wt, n, k| {
+        let _ = (logits, sel, wt, n, k);
+        (
+            burn::backend::fusion::custom::TensorSpec::new(sel.shape.clone(), sel.dtype),
+            burn::backend::fusion::custom::TensorSpec::new(wt.shape.clone(), wt.dtype),
+        )
+    })]
+    fn routed_topk(
+        logits: FloatTensor<Self>,
+        sel: FloatTensor<Self>,
+        wt: FloatTensor<Self>,
+        n: usize,
+        k: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        let _ = (logits, sel, wt, n, k);
+        unimplemented!("routed_topk runs on the cube backend")
+    }
+
     #[fusion(dtype = acc, shape = acc)]
     fn axpy(
         acc: FloatTensor<Self>,
@@ -618,6 +636,17 @@ impl Backend for CubeBackend {
     ) -> FloatTensor<Self> {
         Ops::add_inplace(&out.client, &out.handle, &delta.handle, n);
         out
+    }
+
+    fn routed_topk(
+        logits: FloatTensor<Self>,
+        sel: FloatTensor<Self>,
+        wt: FloatTensor<Self>,
+        n: usize,
+        k: usize,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>) {
+        Ops::routed_topk(&sel.client, &logits.handle, &sel.handle, &wt.handle, n, k);
+        (sel, wt)
     }
 
     fn axpy(
@@ -1458,6 +1487,27 @@ pub fn add_inplace(out: Tensor<1>, delta: Tensor<1>, n: usize) -> Tensor<1> {
         delta.into_dispatch(),
         n,
     ))
+}
+
+/// On-device top-k over `n` router logits: returns `k` (expert id, weight)
+/// pairs ranked heaviest first, weights renormalized over the selected set.
+/// Equivalent to reading the logits back and calling `route()`, except the
+/// sort runs on the device and the readback is `2k` numbers.
+pub fn routed_topk(
+    logits: Tensor<1>,
+    sel: Tensor<1>,
+    wt: Tensor<1>,
+    n: usize,
+    k: usize,
+) -> (Tensor<1>, Tensor<1>) {
+    let (a, b) = Dispatch::routed_topk(
+        logits.into_dispatch(),
+        sel.into_dispatch(),
+        wt.into_dispatch(),
+        n,
+        k,
+    );
+    (float(a), float(b))
 }
 
 pub fn axpy(acc: Tensor<1>, src: Tensor<1>, weight: f32, n: usize) -> Tensor<1> {

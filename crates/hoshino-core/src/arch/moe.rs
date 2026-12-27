@@ -573,13 +573,30 @@ pub fn moe_ffn_device(
     }
     let device = backend::vulkan_device();
     let ys = backend::upload_f32(&device, &[0.0]);
-    let (router_t, router) = {
-        let _s = tracing::debug_span!("moe_router").entered();
-        let router_t = f32_matvec(&device, dense, &ys, &w.router, x_t, w.n_expert, w.n_embd);
-        let router = backend::read_f32(&router_t, w.n_expert)?;
-        (router_t, router)
+    let router_t = f32_matvec(&device, dense, &ys, &w.router, x_t, w.n_expert, w.n_embd);
+    // On-device top-k: the sort runs on the GPU and only the k selected ids
+    // and renormalized weights come back (2k numbers, not n_expert logits).
+    // Falls back to the host route() on any device-side irregularity (non-finite
+    // top logit), which is exactly the host path's error case.
+    let (sel_t, wt_t) = backend::routed_topk(
+        router_t,
+        backend::alloc_f32(&device, n_used),
+        backend::alloc_f32(&device, n_used),
+        w.n_expert,
+        n_used,
+    );
+    let sel = backend::read_f32(&sel_t, n_used)?;
+    let wt = backend::read_f32(&wt_t, n_used)?;
+    let r = if wt.iter().all(|v| v.is_finite() && *v > 0.0) {
+        Route {
+            experts: sel.iter().map(|v| *v as usize).collect(),
+            weights: wt,
+        }
+    } else {
+        let _s = tracing::debug_span!("moe_router_host").entered();
+        let router = backend::read_f32(&f32_matvec(&device, dense, &ys, &w.router, x_t, w.n_expert, w.n_embd), w.n_expert)?;
+        route(&router, n_used)?
     };
-    let r = route(&router, n_used)?;
     banks.prefetch(&r.experts)?;
 
     let (shared, glyph) = {

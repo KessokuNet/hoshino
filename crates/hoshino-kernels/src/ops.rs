@@ -1058,6 +1058,81 @@ pub fn axpy(acc: &mut [f32], src: &[f32], weight: f32, n: usize) {
     }
 }
 
+/// On-device top-k over router logits. Lane 0 does the `k` argmax rounds
+/// serially (256 experts x 8 rounds is ~2k reads, nothing next to a matvec);
+/// the eight picks live in eight scalars, ties go to the lower expert index
+/// so selection matches the host `route()` ordering. `sel` holds the picks as
+/// f32 values, `wt` the shift-softmax values over the selected set,
+/// renormalized by [`routed_norm`]. The host readback shrinks from
+/// `n_expert` logits to `2k` numbers and the sort never leaves the device.
+/// Loop counters start from the lane/runtime position (expand-typed), the
+/// cube frontend's rule for mutable counters in `while` loops.
+#[cube(launch)]
+pub fn routed_topk(logits: &[f32], sel: &mut [f32], wt: &mut [f32], n: usize, k: usize) {
+    let lane = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    if lane == 0usize {
+        let mut p0: i32 = lane as i32 * 0 - 1;
+        let mut p1: i32 = lane as i32 * 0 - 1;
+        let mut p2: i32 = lane as i32 * 0 - 1;
+        let mut p3: i32 = lane as i32 * 0 - 1;
+        let mut p4: i32 = lane as i32 * 0 - 1;
+        let mut p5: i32 = lane as i32 * 0 - 1;
+        let mut p6: i32 = lane as i32 * 0 - 1;
+        let mut top = logits[0];
+        let mut r: usize = lane;
+        while r < k {
+            let mut bi: i32 = lane as i32 * 0 - 1;
+            let mut bv = logits[lane * 0usize];
+            let mut i: usize = lane;
+            while i < n {
+                let v = logits[i];
+                let ii = i as i32;
+                let mut excluded = false;
+                if r > 0usize && p0 == ii { excluded = true; }
+                if r > 1usize && p1 == ii { excluded = true; }
+                if r > 2usize && p2 == ii { excluded = true; }
+                if r > 3usize && p3 == ii { excluded = true; }
+                if r > 4usize && p4 == ii { excluded = true; }
+                if r > 5usize && p5 == ii { excluded = true; }
+                if r > 6usize && p6 == ii { excluded = true; }
+                if !excluded && v > bv {
+                    bv = v;
+                    bi = ii;
+                }
+                i += 1usize;
+            }
+            if r == 0usize { p0 = bi; top = bv; }
+            if r == 1usize { p1 = bi; }
+            if r == 2usize { p2 = bi; }
+            if r == 3usize { p3 = bi; }
+            if r == 4usize { p4 = bi; }
+            if r == 5usize { p5 = bi; }
+            if r == 6usize { p6 = bi; }
+            sel[r] = bi as f32;
+            wt[r] = (bv - top).exp();
+            r += 1usize;
+        }
+    }
+}
+
+/// Renormalize `k` softmax weights in place: divide by their sum so the
+/// routed half keeps its scale. Runs after [`routed_topk`] on the device;
+/// the host then reads back only the `2k` selected ids and weights.
+#[cube(launch)]
+pub fn routed_norm(wt: &mut [f32], k: usize) {
+    let slot = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    if slot < k {
+        let mut sum = wt[slot * 0usize] * 0.0f32;
+        let mut j: usize = slot * 0usize;
+        while j < k {
+            sum += wt[j];
+            j += 1usize;
+        }
+        let inv = 1.0f32 / sum;
+        wt[slot] = wt[slot] * inv;
+    }
+}
+
 /// routed + sigmoid(glyph[0]) * shared, the shared-expert gate folded into the
 /// last add so the FFN output never needs a readback to compute it.
 #[cube(launch)]
@@ -2824,6 +2899,33 @@ impl Ops {
                 arg(out, n),
                 n,
             );
+        }
+    }
+
+    pub fn routed_topk(
+        client: &Client,
+        logits: &Handle,
+        sel: &Handle,
+        wt: &Handle,
+        n: usize,
+        k: usize,
+    ) {
+        let (count, block) = grid(k.max(1));
+        unsafe {
+            routed_topk::launch(
+                client,
+                count,
+                block,
+                arg(logits, n),
+                arg(sel, k),
+                arg(wt, k),
+                n,
+                k,
+            );
+        }
+        let (count2, block2) = grid(k.max(1));
+        unsafe {
+            routed_norm::launch(client, count2, block2, arg(wt, k), k);
         }
     }
 
