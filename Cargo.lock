@@ -4097,6 +4097,7 @@ dependencies = [
  "tower",
  "tower-http",
  "tracing",
+ "tracing-profile",
  "tracing-subscriber",
  "tracing-tracy",
 ]
@@ -5133,6 +5134,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "linear-map"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bfae20f6b19ad527b550c223fddc3077a547fc70cda94b9b566575423fd303ee"
+
+[[package]]
 name = "linkme"
 version = "0.3.40"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5866,6 +5873,18 @@ name = "new_debug_unreachable"
 version = "1.0.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
+
+[[package]]
+name = "nix"
+version = "0.29.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71e2746dc3a24dd78b3cfcb7be93368c6de9963d30f43a6a73998a9cf4b17b46"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
 
 [[package]]
 name = "no_std_io2"
@@ -8833,6 +8852,20 @@ dependencies = [
  "log",
  "once_cell",
  "tracing-core",
+]
+
+[[package]]
+name = "tracing-profile"
+version = "0.10.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c509ff1014226f573c309a63a856b6d4515c993880ba57d20ae56f402698da88"
+dependencies = [
+ "cfg-if",
+ "linear-map",
+ "nix",
+ "thiserror 2.0.24",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
