@@ -379,7 +379,9 @@ impl Trunk {
         // Packed dense weights leave most of the 8 GB card free for expert
         // slices, so the cache can hold several routes' worth of hot experts
         // instead of one.
-        let expert_slots = hp.n_expert_used * 3 * layers * 5;
+        // The arena is capped in bytes: a codec whose slice is 450 KB would
+        // otherwise ask for 2.16 GB in one buffer and fail.
+        const ARENA_BUDGET_BYTES: usize = 1 << 30;
         let expert_byte_slots = hp.n_expert_used * 3 * layers * 32;
         let slot_bytes = banks
             .iter()
@@ -392,6 +394,9 @@ impl Trunk {
             })
             .max()
             .unwrap_or(4);
+        let expert_slots = (ARENA_BUDGET_BYTES / slot_bytes.max(4))
+            .max(1)
+            .min(hp.n_expert_used * 3 * layers * 5);
         let head = Head::load(file, hp.n_embd)?;
         let head_dev = head.to_device(&backend::vulkan_device())?;
         Ok(Self {
@@ -774,7 +779,6 @@ fn attention(
 /// rotates adjacent pairs at the tail, so [`rope_tail`] stays. The score kernel
 /// only has a window start, and the indexer keep-set is not a window, so the
 /// masked dots stay here too.
-#[tracing::instrument(skip_all, fields(pos))]
 #[tracing::instrument(skip_all, fields(pos))]
 fn attention_tensor(
     x_t: &backend::Tensor<1>,
