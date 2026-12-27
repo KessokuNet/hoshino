@@ -1367,6 +1367,36 @@ pub fn write_bytes_at(arena: &Tensor<1>, offset: usize, bytes: &[u8]) {
     );
 }
 
+/// Batched form of [`write_bytes_at`]: one cube-tensor conversion for the
+/// whole batch, then one queued write per region. The copies still ride the
+/// client queue in order; what disappears is the per-slice buffer clone and
+/// primitive conversion that preceded every expert-slice upload.
+pub fn write_bytes_at_many(arena: &Tensor<1>, items: &[(usize, &[u8])]) {
+    if items.is_empty() {
+        return;
+    }
+    if items.len() == 1 {
+        write_bytes_at(arena, items[0].0, items[0].1);
+        return;
+    }
+    let cube: CubeTensor = arena
+        .clone()
+        .try_into_primitive::<burn_cubecl::Cube>()
+        .expect("arena is a cube tensor");
+    let total = arena.dims()[0] * 4;
+    for (offset, bytes) in items {
+        let handle = cube
+            .handle
+            .clone()
+            .offset_start(*offset as u64)
+            .offset_end(total.saturating_sub(offset + bytes.len()) as u64);
+        cube.client.write(
+            &handle,
+            burn::cubecl::bytes::Bytes::from_bytes_vec(bytes.to_vec()),
+        );
+    }
+}
+
 /// A view of `words` f32 words of an existing buffer at a word offset.
 ///
 pub fn view_words_at(arena: &Tensor<1>, word_offset: usize, words: usize) -> Tensor<1> {

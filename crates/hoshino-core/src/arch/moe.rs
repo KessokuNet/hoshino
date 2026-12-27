@@ -134,6 +134,12 @@ impl ExpertArena {
         }
     }
 
+    /// Slot for `key` if resident, else `None`. The batched path counts its
+    /// own lookups here; [`ExpertArena::get`] counts its via `slots.get`.
+    pub fn peek_slot(&mut self, key: ExpertKey) -> Option<usize> {
+        self.slots.get(key)
+    }
+
     fn get(
         &mut self,
         key: ExpertKey,
@@ -143,29 +149,69 @@ impl ExpertArena {
         let slot = match self.slots.get(key) {
             Some(s) => s,
             None => {
-                let s = if self.slots.len() >= self.cap {
-                    self.slots.pop_lru().map(|(_, s)| s).unwrap_or(0)
-                } else {
-                    let s = self.next_slot;
-                    self.next_slot += 1;
-                    s
-                };
-                let mut padded = bytes.to_vec();
-                padded.extend(std::iter::repeat_n(0, (4 - padded.len() % 4) % 4));
-                if padded.len() > self.slot_bytes {
-                    return Err(format!(
-                        "expert slice is {} bytes, arena slot is {}",
-                        padded.len(),
-                        self.slot_bytes
-                    ));
-                }
-                backend::write_bytes_at(&self.buf, s * self.slot_bytes, &padded);
-                self.slots.insert(key, s);
+                let (s, _) = self.insert_pending(key, bytes)?;
+                backend::write_bytes_at(&self.buf, s * self.slot_bytes, bytes);
                 s
             }
         };
         let view = backend::view_words_at(&self.buf, slot * self.slot_words, self.slot_words);
         Ok((kind, view))
+    }
+
+    /// Allocate a slot for `bytes` without writing them. The `usize` is the
+    /// slot index; the view is rebuilt on demand because the batched path
+    /// holds the borrow across the whole layer's writes.
+    fn insert_pending(
+        &mut self,
+        key: ExpertKey,
+        bytes: &[u8],
+    ) -> Result<(usize, usize), String> {
+        let s = if self.slots.len() >= self.cap {
+            self.slots.pop_lru().map(|(_, s)| s).unwrap_or(0)
+        } else {
+            let s = self.next_slot;
+            self.next_slot += 1;
+            s
+        };
+        let padded = bytes.len().div_ceil(4) * 4;
+        if padded > self.slot_bytes {
+            return Err(format!(
+                "expert slice is {} bytes, arena slot is {}",
+                padded, self.slot_bytes
+            ));
+        }
+        self.slots.insert(key, s);
+        Ok((s, s * self.slot_bytes))
+    }
+
+    pub fn slot_bytes_of(&self, _slot: usize) -> usize {
+        self.slot_bytes
+    }
+
+    /// One resident slice as a device view, for the batched path to launch.
+    pub fn view_of_slot(&self, slot: usize) -> backend::Tensor<1> {
+        self.view_at(slot)
+    }
+
+    fn view_at(&self, slot: usize) -> backend::Tensor<1> {
+        backend::view_words_at(&self.buf, slot * self.slot_words, self.slot_words)
+    }
+
+    /// Write every pending slice of one layer in one queued pass, the way
+    /// Magnitude batches a transfer run: one conversion, then one write per
+    /// region, in order, before any matvec of the layer reads them.
+    fn flush_pending(&self, pending: &[(usize, &[u8])]) {
+        let owned: Vec<(usize, Vec<u8>)> = pending
+            .iter()
+            .map(|(offset, bytes)| {
+                let mut padded = bytes.to_vec();
+                padded.extend(std::iter::repeat_n(0, (4 - padded.len() % 4) % 4));
+                (*offset, padded)
+            })
+            .collect();
+        let refs: Vec<(usize, &[u8])> =
+            owned.iter().map(|(o, b)| (*o, b.as_slice())).collect();
+        backend::write_bytes_at_many(&self.buf, &refs);
     }
 }
 
@@ -546,51 +592,71 @@ pub fn moe_ffn_device(
     // stalling the queue between kernels.
     struct Resolved {
         gate_kind: u32,
-        gate_w: backend::Tensor<1>,
+        gate_slot: usize,
         gate_rows: usize,
         gate_cols: usize,
         up_kind: u32,
-        up_w: backend::Tensor<1>,
+        up_slot: usize,
         up_rows: usize,
         up_cols: usize,
         down_kind: u32,
-        down_w: backend::Tensor<1>,
+        down_slot: usize,
         down_rows: usize,
         down_cols: usize,
         weight: f32,
     }
     let mut resolved: Vec<Resolved> = Vec::with_capacity(r.experts.len());
     let _rs = tracing::debug_span!("moe_resolve").entered();
+    let mut pending: Vec<(usize, Arc<Vec<u8>>)> = Vec::new();
     for (&expert, &weight) in r.experts.iter().zip(r.weights.iter()) {
         let (gate_group, gate_slice) = banks.gate.locate(expert)?;
-        let (gate_kind, gate_w) = cached_weight(arena, bytes_cache, layer, 0, expert, gate_group)?;
+        let (gate_kind, gate_slot, gate_off, gate_bytes) =
+            cached_weight_pending(arena, bytes_cache, layer, 0, expert, gate_group)?;
         let (up_group, up_slice) = banks.up.locate(expert)?;
-        let (up_kind, up_w) = cached_weight(arena, bytes_cache, layer, 1, expert, up_group)?;
+        let (up_kind, up_slot, up_off, up_bytes) =
+            cached_weight_pending(arena, bytes_cache, layer, 1, expert, up_group)?;
         let (down_group, down_slice) = banks.down.locate(expert)?;
-        let (down_kind, down_w) = cached_weight(arena, bytes_cache, layer, 2, expert, down_group)?;
+        let (down_kind, down_slot, down_off, down_bytes) =
+            cached_weight_pending(arena, bytes_cache, layer, 2, expert, down_group)?;
+        if !gate_bytes.is_empty() {
+            pending.push((gate_off, gate_bytes));
+        }
+        if !up_bytes.is_empty() {
+            pending.push((up_off, up_bytes));
+        }
+        if !down_bytes.is_empty() {
+            pending.push((down_off, down_bytes));
+        }
         resolved.push(Resolved {
             gate_kind,
-            gate_w,
+            gate_slot,
             gate_rows: gate_slice.rows,
             gate_cols: gate_slice.cols,
             up_kind,
-            up_w,
+            up_slot,
             up_rows: up_slice.rows,
             up_cols: up_slice.cols,
             down_kind,
-            down_w,
+            down_slot,
             down_rows: down_slice.rows,
             down_cols: down_slice.cols,
             weight,
         });
     }
     drop(_rs);
+    if !pending.is_empty() {
+        let refs: Vec<(usize, &[u8])> = pending
+            .iter()
+            .map(|(o, b)| (*o, b.as_slice()))
+            .collect();
+        arena.flush_pending(&refs);
+    }
     let mut routed = backend::zero(backend::alloc_f32(&device, w.n_embd), w.n_embd);
     let _ls = tracing::debug_span!("moe_launch").entered();
     for res in &resolved {
         let gate = launch_expert(
             res.gate_kind,
-            res.gate_w.clone(),
+            arena.view_of_slot(res.gate_slot),
             x_t,
             &ys,
             &qx,
@@ -600,7 +666,7 @@ pub fn moe_ffn_device(
         );
         let up = launch_expert(
             res.up_kind,
-            res.up_w.clone(),
+            arena.view_of_slot(res.up_slot),
             x_t,
             &ys,
             &qx,
@@ -612,7 +678,7 @@ pub fn moe_ffn_device(
         let (qa, qas) = q8(&device, &act, w.n_ff)?;
         let down = launch_expert(
             res.down_kind,
-            res.down_w.clone(),
+            arena.view_of_slot(res.down_slot),
             &act,
             &ys,
             &qa,
@@ -625,7 +691,7 @@ pub fn moe_ffn_device(
     drop(_ls);
     // The gate is folded into the last add: the routed sum, the shared expert
     // and the gate scalar stay on the device for the caller's combine.
-    Ok(backend::gated_add(routed, shared, glyph, w.n_embd))
+        Ok(backend::gated_add(routed, shared, glyph, w.n_embd))
 }
 
 /// Queues the shared expert and its router head on the device. The two
@@ -696,6 +762,40 @@ fn is_trellis(kind: u32) -> bool {
 }
 
 /// The uploaded packed weight and the kind the matvec should launch. Every
+/// Like [`cached_weight`] but without writing: returns the slot and the
+/// resident byte length the caller must queue in the layer's batch. A hit
+/// returns the slot with an empty slice; a miss allocates the slot.
+pub(crate) fn cached_weight_pending(
+    arena: &mut ExpertArena,
+    bytes_cache: &mut KeyCache<Arc<Vec<u8>>>,
+    layer: usize,
+    proj: usize,
+    expert: usize,
+    group: &crate::experts::ExpertGroup,
+) -> Result<(u32, usize, usize, std::sync::Arc<Vec<u8>>), String> {
+    let key = (layer, proj, expert);
+    let slice = group
+        .slice(expert)
+        .ok_or_else(|| format!("expert {expert} is not in this group"))?;
+    if let Some(slot) = arena.peek_slot(key) {
+        return Ok((slice.kind, slot, arena.slot_bytes_of(slot), Arc::new(Vec::new())));
+    }
+    let bytes = if let Some(bytes) = bytes_cache.get(key) {
+        bytes
+    } else {
+        let _s = tracing::debug_span!("cw_fetch").entered();
+        let read = group
+            .bytes(expert)
+            .ok_or_else(|| format!("expert {expert} is not in this group"))?
+            .to_vec();
+        let bytes = Arc::new(read);
+        bytes_cache.insert(key, bytes.clone());
+        bytes
+    };
+    let (slot, offset) = arena.insert_pending(key, &bytes)?;
+    Ok((slice.kind, slot, offset, bytes))
+}
+
 /// codec the expert banks use has a device word now, so the packed bytes go
 /// to the device as they are read and stay there in the slice cache.
 #[tracing::instrument(skip_all, level = "debug", fields(layer, proj, expert))]
