@@ -5,11 +5,18 @@ use cubecl::prelude::*;
 use cubecl_runtime::client::Client;
 use cubecl_runtime::server::Handle;
 
-use hoshino_num::{
-    eq_slice_dot, load_pq2_slice, load_q4_0_word, load_q4k_chunk, load_q5k_chunk, load_q6k_word,
-    load_q8_0_word, p5_slice_dot, store_pq2_slice, t3_slice_dot, u27_slice_dot, u81_slice_dot,
-    QuantFormat,
+use cubecl_common::device::ServiceId;
+use hoshino_num::blocks::{
+    VALUES, iq1s_grid, iq2s_grid, iq2xs_grid, iq2xxs_grid, iq3s_grid, iq3xxs_grid, ksigns_iq2xs,
 };
+use hoshino_num::{
+    eq_slice_dot, iq1_s_chunk, iq2_s_chunk, iq2_xs_chunk, iq2_xxs_chunk, iq3_s_chunk,
+    iq3_xxs_chunk, iq4_nl_chunk, iq4_xs_chunk, load_pq2_slice, load_q4_0_word, load_q4k_chunk,
+    load_q5k_chunk, load_q6k_word, load_q8_0_word, p5_slice_dot, store_pq2_slice, t3_slice_dot,
+    u27_slice_dot, u81_slice_dot, QuantFormat,
+};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 
 /// Rows a single matvec workgroup computes: one 64-lane plane per row, four
 /// planes per workgroup so the CU can hold more waves (gfx803 caps workgroups
@@ -1655,6 +1662,184 @@ pub fn matvec_eq(
 }
 
 #[cube]
+fn iq_chunk_dot(
+    w: &[u32],
+    base: usize,
+    chunk: usize,
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    xbase: usize,
+    kind: u32,
+    grid64: &[u32],
+    grid32: &[u32],
+    signs: &[u32],
+    vals: &[f32],
+) -> f32 {
+    if kind == 16u32 {
+        iq2_xxs_chunk(w, base, chunk, y, ys, xbase, grid64, signs)
+    } else if kind == 17u32 {
+        iq2_xs_chunk(w, base, chunk, y, ys, xbase, grid64, signs)
+    } else if kind == 18u32 {
+        iq3_xxs_chunk(w, base, chunk, y, ys, xbase, grid32, signs)
+    } else if kind == 19u32 {
+        iq1_s_chunk(w, base, chunk, y, ys, xbase, grid64)
+    } else if kind == 21u32 {
+        iq3_s_chunk(w, base, chunk, y, ys, xbase, grid32)
+    } else if kind == 22u32 {
+        iq2_s_chunk(w, base, chunk, y, ys, xbase, grid64)
+    } else {
+        iq4_xs_chunk(w, base, chunk, y, ys, xbase, vals)
+    }
+}
+
+#[cube(launch)]
+pub fn matvec_iq(
+    w: &[u32],
+    grid64: &[u32],
+    grid32: &[u32],
+    signs: &[u32],
+    vals: &[f32],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+    kind: u32,
+    block_bytes: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+        * ROWS_PER_GROUP
+        + tid / 64usize)
+        * ROWS_PER_LANE;
+    if row < out_dim {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        let nb = in_dim / 256usize;
+        let chunk = lane % 8usize;
+        let base0 = row * nb * block_bytes;
+        let base1 = row2 * nb * block_bytes;
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut b = lane / 8usize;
+        while b < nb {
+            let off0 = base0 + b * block_bytes;
+            let off1 = base1 + b * block_bytes;
+            let x = b * 256usize + chunk * 32usize;
+            acc0 += iq_chunk_dot(w, off0, chunk, y, ys, x, kind, grid64, grid32, signs, vals);
+            acc1 += iq_chunk_dot(w, off1, chunk, y, ys, x, kind, grid64, grid32, signs, vals);
+            b += 8usize;
+        }
+        let s0 = plane_sum(acc0);
+        let s1 = plane_sum(acc1);
+        if lane == 0usize {
+            out[row] = s0;
+            out[row2] = s1;
+        }
+    }
+}
+
+#[cube(launch)]
+pub fn matvec_iq4_nl(
+    w: &[u32],
+    vals: &[f32],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+        * ROWS_PER_GROUP
+        + tid / 64usize)
+        * ROWS_PER_LANE;
+    if row < out_dim {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        let nb = in_dim / 32usize;
+        let base0 = row * nb * 18usize;
+        let base1 = row2 * nb * 18usize;
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut b = lane;
+        while b < nb {
+            acc0 += iq4_nl_chunk(w, base0 + b * 18usize, y, ys, b * 32usize, vals);
+            acc1 += iq4_nl_chunk(w, base1 + b * 18usize, y, ys, b * 32usize, vals);
+            b += 64usize;
+        }
+        let s0 = plane_sum(acc0);
+        let s1 = plane_sum(acc1);
+        if lane == 0usize {
+            out[row] = s0;
+            out[row2] = s1;
+        }
+    }
+}
+
+#[cube(launch)]
+pub fn matvec_bf16(
+    w: &[u32],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+        * ROWS_PER_GROUP
+        + tid / 64usize)
+        * ROWS_PER_LANE;
+    if row < out_dim {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        let nb = in_dim / 32usize;
+        let base0 = row * nb * 16usize;
+        let base1 = row2 * nb * 16usize;
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut wi = lane;
+        while wi < nb * 8usize {
+            let b = wi / 8usize;
+            let w0 = wi % 8usize;
+            let v = y[b * 8usize + w0];
+            let a = w[base0 + b * 16usize + w0 * 2usize];
+            let bb = w[base0 + b * 16usize + w0 * 2usize + 1usize];
+            let f0 = f32::reinterpret(a << 16u32);
+            let f1 = f32::reinterpret(a & 0xFFFF0000u32);
+            let f2 = f32::reinterpret(bb << 16u32);
+            let f3 = f32::reinterpret(bb & 0xFFFF0000u32);
+            let mut s0 = 0.0f32;
+            s0 += f0 * f32::cast_from(v.extract(0usize));
+            s0 += f1 * f32::cast_from(v.extract(1usize));
+            s0 += f2 * f32::cast_from(v.extract(2usize));
+            s0 += f3 * f32::cast_from(v.extract(3usize));
+            acc0 += ys[b] * s0;
+            let c = w[base1 + b * 16usize + w0 * 2usize];
+            let d = w[base1 + b * 16usize + w0 * 2usize + 1usize];
+            let g0 = f32::reinterpret(c << 16u32);
+            let g1 = f32::reinterpret(c & 0xFFFF0000u32);
+            let g2 = f32::reinterpret(d << 16u32);
+            let g3 = f32::reinterpret(d & 0xFFFF0000u32);
+            let mut s1 = 0.0f32;
+            s1 += g0 * f32::cast_from(v.extract(0usize));
+            s1 += g1 * f32::cast_from(v.extract(1usize));
+            s1 += g2 * f32::cast_from(v.extract(2usize));
+            s1 += g3 * f32::cast_from(v.extract(3usize));
+            acc1 += ys[b] * s1;
+            wi += 64usize;
+        }
+        let s0 = plane_sum(acc0);
+        let s1 = plane_sum(acc1);
+        if lane == 0usize {
+            out[row] = s0;
+            out[row2] = s1;
+        }
+    }
+}
+
+#[cube]
 fn ternary_slice(
     w: &[u32],
     base: usize,
@@ -1707,6 +1892,102 @@ pub(crate) fn arg(handle: &Handle, _len: usize) -> BufferArg {
             shape: cubecl_zspace::Shape::new([1]),
             tiling: cubecl_zspace::Tiling::UNTILED,
         }),
+    }
+}
+
+struct IqTableSet {
+    grid64: Handle,
+    grid32: Handle,
+    signs: Handle,
+    vals: Handle,
+}
+
+fn upload_words(client: &Client, words: &[u32]) -> Handle {
+    let mut bytes = Vec::with_capacity(words.len() * 4);
+    for &w in words {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    client.create_from_slice(&bytes)
+}
+
+fn grid64_words(grid: &[u64]) -> Vec<u32> {
+    let mut out = Vec::with_capacity(grid.len() * 2);
+    for &v in grid {
+        out.push(v as u32);
+        out.push((v >> 32) as u32);
+    }
+    out
+}
+
+fn bytes_words(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .chunks(4)
+        .map(|c| {
+            let mut b = [0u8; 4];
+            b[..c.len()].copy_from_slice(c);
+            u32::from_le_bytes(b)
+        })
+        .collect()
+}
+
+fn iq_tables(client: &Client, kind: u32) -> IqTableSet {
+    static CACHE: OnceLock<Mutex<HashMap<(ServiceId, u32), IqTableSet>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (client.service_id(), kind);
+    if let Some(t) = cache.lock().unwrap().get(&key) {
+        return IqTableSet {
+            grid64: t.grid64.clone(),
+            grid32: t.grid32.clone(),
+            signs: t.signs.clone(),
+            vals: t.vals.clone(),
+        };
+    }
+    let vals_f: Vec<f32> = VALUES.iter().map(|&v| v as f32).collect();
+    let mut vals_bytes = Vec::with_capacity(vals_f.len() * 4);
+    for &v in &vals_f {
+        vals_bytes.extend_from_slice(&v.to_le_bytes());
+    }
+    let vals = client.create_from_slice(&vals_bytes);
+    let signs = upload_words(client, &bytes_words(&ksigns_iq2xs));
+    let (grid64, grid32) = match kind {
+        16 => {
+            let g = upload_words(client, &grid64_words(&iq2xxs_grid));
+            (g.clone(), g)
+        }
+        17 => {
+            let g = upload_words(client, &grid64_words(&iq2xs_grid));
+            (g.clone(), g)
+        }
+        18 => {
+            let g = upload_words(client, &iq3xxs_grid);
+            (g.clone(), g)
+        }
+        19 => {
+            let g = upload_words(client, &grid64_words(&iq1s_grid));
+            (g.clone(), g)
+        }
+        21 => {
+            let g = upload_words(client, &iq3s_grid);
+            (g.clone(), g)
+        }
+        22 => {
+            let g = upload_words(client, &grid64_words(&iq2s_grid));
+            (g.clone(), g)
+        }
+        _ => (signs.clone(), signs.clone()),
+    };
+    let t = IqTableSet {
+        grid64: grid64.clone(),
+        grid32: grid32.clone(),
+        signs: signs.clone(),
+        vals: vals.clone(),
+    };
+    cache.lock().unwrap().insert(key, t);
+    IqTableSet {
+        grid64,
+        grid32,
+        signs,
+        vals,
     }
 }
 
@@ -1855,6 +2136,58 @@ fn launch_matvec(
                     fmt.block_elems,
                     fmt.block_bytes,
                     fmt.kind,
+                )
+            }
+            QuantFormat::BF16 => matvec_bf16::launch(
+                client,
+                count,
+                dim,
+                arg(w, words),
+                arg(y, in_dim),
+                arg(ys, in_dim / 32),
+                arg(out, out_dim),
+                out_dim,
+                in_dim,
+            ),
+            QuantFormat::IQ4_NL => {
+                let t = iq_tables(client, fmt.kind);
+                matvec_iq4_nl::launch(
+                    client,
+                    count,
+                    dim,
+                    arg(w, words),
+                    arg(&t.vals, 16),
+                    arg(y, in_dim),
+                    arg(ys, in_dim / 32),
+                    arg(out, out_dim),
+                    out_dim,
+                    in_dim,
+                )
+            }
+            QuantFormat::IQ2_XXS
+            | QuantFormat::IQ2_XS
+            | QuantFormat::IQ2_S
+            | QuantFormat::IQ3_XXS
+            | QuantFormat::IQ3_S
+            | QuantFormat::IQ1_S
+            | QuantFormat::IQ4_XS => {
+                let t = iq_tables(client, fmt.kind);
+                matvec_iq::launch(
+                    client,
+                    count,
+                    dim,
+                    arg(w, words),
+                    arg(&t.grid64, 1),
+                    arg(&t.grid32, 1),
+                    arg(&t.signs, 32),
+                    arg(&t.vals, 16),
+                    arg(y, in_dim),
+                    arg(ys, in_dim / 32),
+                    arg(out, out_dim),
+                    out_dim,
+                    in_dim,
+                    fmt.kind,
+                    fmt.block_bytes,
                 )
             }
             other => panic!("unsupported weight format {}", other.name),

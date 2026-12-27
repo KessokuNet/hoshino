@@ -9,7 +9,7 @@ pub const QK4_NL: usize = 32;
 pub const IQ4_NL_BLOCK_BYTES: usize = 18;
 
 /// `kvalues_iq4nl` from ggml. The low nibble is the first half of the block.
-pub(crate) const VALUES: [i8; 16] = [
+pub const VALUES: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
 

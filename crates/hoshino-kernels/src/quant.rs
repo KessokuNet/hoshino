@@ -560,4 +560,122 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn cube_matvec_iq_matches_num_oracle_on_vulkan() {
+        let client = crate::probe_client();
+        let cases = [
+            (hoshino_num::QuantFormat::IQ2_XXS, 66usize, 256usize),
+            (hoshino_num::QuantFormat::IQ2_XS, 74, 256),
+            (hoshino_num::QuantFormat::IQ2_S, 82, 256),
+            (hoshino_num::QuantFormat::IQ3_XXS, 98, 256),
+            (hoshino_num::QuantFormat::IQ3_S, 110, 256),
+            (hoshino_num::QuantFormat::IQ1_S, 50, 256),
+            (hoshino_num::QuantFormat::IQ4_XS, 136, 256),
+            (hoshino_num::QuantFormat::IQ4_NL, 18, 32),
+        ];
+        for (fmt, block, elems) in cases {
+            let nblocks = 2usize;
+            let in_dim = elems * nblocks;
+            let mut rows = Vec::new();
+            for r in 0..2usize {
+                for b in 0..nblocks {
+                    let mut blk = vec![0u8; block];
+                    for (i, v) in blk.iter_mut().enumerate() {
+                        *v = ((i * 13 + b * 29 + r * 7 + 5) & 0xff) as u8;
+                    }
+                    let scale = hoshino_num::f32_to_f16(0.5).to_le_bytes();
+                    blk[0..2].copy_from_slice(&scale);
+                    rows.extend_from_slice(&blk);
+                }
+            }
+            rows.extend_from_slice(&[0u8; 4]);
+            let x: Vec<f32> = (0..in_dim).map(|i| (i as f32) * 0.01 - 0.3).collect();
+            let xbytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let w = client.create_from_slice(&rows);
+            let xh = client.create_from_slice(&xbytes);
+            let y = client.empty(in_dim * 4);
+            let ys = client.empty(in_dim / 32 * 4);
+            let out = client.empty(2 * 4);
+            crate::ops::Ops::quantize_q8(&client, &xh, &y, &ys, in_dim);
+            crate::ops::Ops::matvec(&client, fmt, &w, &y, &ys, &out, 2, in_dim);
+            let got: Vec<f32> = client
+                .read_one(out)
+                .expect("read out")
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            for (r, g) in got.iter().enumerate() {
+                let start = r * nblocks * block;
+                let row = hoshino_num::dequant_row(
+                    fmt.kind,
+                    &rows[start..start + nblocks * block],
+                    in_dim,
+                )
+                .unwrap();
+                let abs: f32 = row.iter().zip(&x).map(|(w, v)| (w * v).abs()).sum();
+                let want: f32 = row.iter().zip(&x).map(|(w, v)| w * v).sum();
+                assert!(
+                    (g - want).abs() <= 2e-3 * abs.max(1.0),
+                    "{} row {r}: cube {g} vs oracle {want}",
+                    fmt.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn cube_matvec_bf16_matches_num_oracle_on_vulkan() {
+        let client = crate::probe_client();
+        let in_dim = 512usize;
+        let mut rows = Vec::new();
+        for r in 0..2usize {
+            for i in 0..in_dim {
+                let v = ((i * 37 + r * 11 + 3) % 199) as f32 * 0.01 - 1.0;
+                rows.extend_from_slice(&hoshino_num::f32_to_bf16(v).to_le_bytes());
+            }
+        }
+        rows.extend_from_slice(&[0u8; 4]);
+        let x: Vec<f32> = (0..in_dim).map(|i| (i as f32) * 0.01 - 0.3).collect();
+        let xbytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let w = client.create_from_slice(&rows);
+        let xh = client.create_from_slice(&xbytes);
+        let y = client.empty(in_dim * 4);
+        let ys = client.empty(in_dim / 32 * 4);
+        let out = client.empty(2 * 4);
+        crate::ops::Ops::quantize_q8(&client, &xh, &y, &ys, in_dim);
+        crate::ops::Ops::matvec(
+            &client,
+            hoshino_num::QuantFormat::BF16,
+            &w,
+            &y,
+            &ys,
+            &out,
+            2,
+            in_dim,
+        );
+        let got: Vec<f32> = client
+            .read_one(out)
+            .expect("read out")
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for (r, g) in got.iter().enumerate() {
+            let start = r * in_dim * 2;
+            let row = hoshino_num::dequant_row(
+                hoshino_num::ggml::BF16,
+                &rows[start..start + in_dim * 2],
+                in_dim,
+            )
+            .unwrap();
+            let abs: f32 = row.iter().zip(&x).map(|(w, v)| (w * v).abs()).sum();
+            let want: f32 = row.iter().zip(&x).map(|(w, v)| w * v).sum();
+            assert!(
+                (g - want).abs() <= 2e-3 * abs.max(1.0),
+                "BF16 row {r}: cube {g} vs oracle {want}"
+            );
+        }
+    }
 }

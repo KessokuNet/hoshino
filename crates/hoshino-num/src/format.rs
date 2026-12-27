@@ -57,9 +57,9 @@ impl QuantFormat {
     pub const EQ4: Self = Self::new(ggml::EQ4, "EQ4", QK_EQ, EQ4_BLOCK_BYTES);
     pub const EQ6: Self = Self::new(ggml::EQ6, "EQ6", QK_EQ, EQ6_BLOCK_BYTES);
     pub const EQ8: Self = Self::new(ggml::EQ8, "EQ8", QK_EQ, EQ8_BLOCK_BYTES);
-    /// IQ4_NL. Host decode only: the n-gram table is read a row at a time.
+    /// IQ4_NL. The device matvec reads the n-gram table from a device buffer.
     pub const IQ4_NL: Self = Self::new(ggml::IQ4_NL, "IQ4_NL", QK4_NL, IQ4_NL_BLOCK_BYTES);
-    /// IQ2/IQ3/IQ1/IQ4 family. Host decode only for now.
+    /// IQ2/IQ3/IQ1/IQ4 family. The device matvec reads the grid table from a device buffer.
     pub const IQ2_XXS: Self = Self::new(ggml::IQ2_XXS, "IQ2_XXS", QK_IQ, IQ2_XXS_BLOCK_BYTES);
     pub const IQ2_XS: Self = Self::new(ggml::IQ2_XS, "IQ2_XS", QK_IQ, IQ2_XS_BLOCK_BYTES);
     pub const IQ2_S: Self = Self::new(ggml::IQ2_S, "IQ2_S", QK_IQ, IQ2_S_BLOCK_BYTES);

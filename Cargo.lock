@@ -876,7 +876,6 @@ dependencies = [
  "burn-cuda",
  "burn-derive",
  "burn-dispatch",
- "burn-fusion",
  "burn-instrument",
  "burn-ir",
  "burn-pack",
@@ -904,7 +903,6 @@ checksum = "ffd825d5774767f90f14fc43df3b0610da6acd4af985c629222a87c227ff8654"
 dependencies = [
  "burn-backend",
  "burn-cubecl",
- "burn-fusion",
  "cubecl",
 ]
 
@@ -956,7 +954,6 @@ checksum = "6c465bbcd86e16b74075f37cb030cecfb4a6c01a593f117562a365717cd786e1"
 dependencies = [
  "burn-backend",
  "burn-cubecl",
- "burn-fusion",
  "cubecl",
 ]
 
@@ -1138,7 +1135,6 @@ checksum = "92f8fb5e836712fcae4414233eac3b40c37aad78855ba80bc0aa28784c4e3bff"
 dependencies = [
  "blake3",
  "burn-backend",
- "burn-fusion",
  "burn-ir",
  "burn-router",
  "burn-std",
@@ -1166,7 +1162,6 @@ checksum = "6f624b7b3a29f03dd4f04757d99613b7c3d62a1b62c16bfe88a2522954d27e0b"
 dependencies = [
  "burn-backend",
  "burn-cubecl",
- "burn-fusion",
  "cubecl",
 ]
 
@@ -1177,13 +1172,11 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "82686f1bdb3143cc74558448b1ebbaa972f5beca29616ae64a3d2fc6faf92f22"
 dependencies = [
  "burn-backend",
- "burn-fusion",
  "burn-ir",
  "burn-std",
  "hashbrown 0.17.2",
  "log",
  "portable-atomic",
- "serde",
  "spin 0.12.3",
 ]
 
@@ -1274,7 +1267,6 @@ dependencies = [
  "bon",
  "burn-core",
  "burn-cubecl",
- "burn-fusion",
  "burn-std",
  "bytemuck",
  "cubecl",
@@ -1294,7 +1286,6 @@ checksum = "e17f18b505bdd47db73af783be745600a575c8937df453f02c16a9c76c010a42"
 dependencies = [
  "burn-backend",
  "burn-cubecl",
- "burn-fusion",
  "cubecl",
 ]
 
@@ -4152,6 +4143,7 @@ dependencies = [
  "burn",
  "burn-cubecl",
  "cubecl",
+ "cubecl-common",
  "cubecl-runtime",
  "cubecl-zspace",
  "cubek",
