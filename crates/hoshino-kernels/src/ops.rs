@@ -1440,23 +1440,22 @@ pub fn attn_scores_paged(
     let t = CUBE_POS_X as usize;
     let h = CUBE_POS_Y as usize;
     let lane = UNIT_POS_X as usize;
-    if h < n_heads && t < seq_len
-        && t >= t0 {
-            let kh = h / (n_heads / n_kv);
-            let slot = table[t / block_tokens] as usize;
-            let off = t % block_tokens;
-            let kbase = (slot * block_tokens + off) * n_kv * head_dim + kh * head_dim;
-            let mut acc = 0.0f32;
-            let mut d = lane;
-            while d < head_dim {
-                acc += q[h * head_dim + d] * kcache[kbase + d];
-                d += 64usize;
-            }
-            let s = plane_sum(acc);
-            if lane == 0usize {
-                scores[h * ctx + t] = s * scale;
-            }
+    if h < n_heads && t < seq_len && t >= t0 {
+        let kh = h / (n_heads / n_kv);
+        let slot = table[t / block_tokens] as usize;
+        let off = t % block_tokens;
+        let kbase = (slot * block_tokens + off) * n_kv * head_dim + kh * head_dim;
+        let mut acc = 0.0f32;
+        let mut d = lane;
+        while d < head_dim {
+            acc += q[h * head_dim + d] * kcache[kbase + d];
+            d += 64usize;
         }
+        let s = plane_sum(acc);
+        if lane == 0usize {
+            scores[h * ctx + t] = s * scale;
+        }
+    }
 }
 
 /// Paged attention output: `scores * vcache` addressed through the block
@@ -2532,37 +2531,95 @@ fn launch_matvec(
     // `hoshino_num` word loaders), so the length is the byte length rounded up.
     let words = out_dim * fmt.row_words(in_dim);
     let vectors = out_dim * fmt.row_vectors(in_dim);
-    
-        match fmt {
-            QuantFormat::F32 => {
-                // One plane writes one row. The quantized kernels pack two,
-                // so their grid is half of this one.
-                let groups = out_dim.div_ceil(ROWS_PER_GROUP);
-                let gx = groups.min(65535);
-                let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, 1);
-                matvec_f32::launch(
-                    client,
-                    count,
-                    dim,
-                    arg(w, out_dim * in_dim),
-                    arg(y, in_dim),
-                    arg(out, out_dim),
-                    out_dim,
-                    in_dim,
-                )
-            }
-            QuantFormat::Q4_0 => matvec_q4_0::launch(
+
+    match fmt {
+        QuantFormat::F32 => {
+            // One plane writes one row. The quantized kernels pack two,
+            // so their grid is half of this one.
+            let groups = out_dim.div_ceil(ROWS_PER_GROUP);
+            let gx = groups.min(65535);
+            let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, 1);
+            matvec_f32::launch(
                 client,
                 count,
                 dim,
-                arg(w, words),
+                arg(w, out_dim * in_dim),
                 arg(y, in_dim),
-                arg(ys, in_dim / 32),
                 arg(out, out_dim),
                 out_dim,
                 in_dim,
-            ),
-            QuantFormat::Q2_0 | QuantFormat::PQ2_0 => matvec_q2bits::launch(
+            )
+        }
+        QuantFormat::Q4_0 => matvec_q4_0::launch(
+            client,
+            count,
+            dim,
+            arg(w, words),
+            arg(y, in_dim),
+            arg(ys, in_dim / 32),
+            arg(out, out_dim),
+            out_dim,
+            in_dim,
+        ),
+        QuantFormat::Q2_0 | QuantFormat::PQ2_0 => matvec_q2bits::launch(
+            client,
+            count,
+            dim,
+            arg(w, words),
+            arg(y, in_dim),
+            arg(ys, in_dim / 32),
+            arg(out, out_dim),
+            out_dim,
+            in_dim,
+            fmt.block_elems,
+            fmt.block_bytes,
+        ),
+        QuantFormat::Q8_0 => matvec_q8_0::launch(
+            client,
+            count,
+            dim,
+            arg(w, words),
+            arg(y, in_dim),
+            arg(ys, in_dim / 32),
+            arg(out, out_dim),
+            out_dim,
+            in_dim,
+        ),
+        QuantFormat::Q4_K => matvec_q4k::launch(
+            client,
+            count,
+            dim,
+            arg(w, vectors),
+            arg(y, in_dim),
+            arg(ys, in_dim / 32),
+            arg(out, out_dim),
+            out_dim,
+            in_dim,
+        ),
+        QuantFormat::Q5_K => matvec_q5k::launch(
+            client,
+            count,
+            dim,
+            arg(w, vectors),
+            arg(y, in_dim),
+            arg(ys, in_dim / 32),
+            arg(out, out_dim),
+            out_dim,
+            in_dim,
+        ),
+        QuantFormat::Q6_K => matvec_q6k::launch(
+            client,
+            count,
+            dim,
+            arg(w, words),
+            arg(y, in_dim),
+            arg(ys, in_dim / 32),
+            arg(out, out_dim),
+            out_dim,
+            in_dim,
+        ),
+        QuantFormat::P5_1 | QuantFormat::U27_1 | QuantFormat::T3_2 | QuantFormat::U81_1 => {
+            matvec_ternary::launch(
                 client,
                 count,
                 dim,
@@ -2574,145 +2631,86 @@ fn launch_matvec(
                 in_dim,
                 fmt.block_elems,
                 fmt.block_bytes,
-            ),
-            QuantFormat::Q8_0 => matvec_q8_0::launch(
-                client,
-                count,
-                dim,
-                arg(w, words),
-                arg(y, in_dim),
-                arg(ys, in_dim / 32),
-                arg(out, out_dim),
-                out_dim,
-                in_dim,
-            ),
-            QuantFormat::Q4_K => matvec_q4k::launch(
-                client,
-                count,
-                dim,
-                arg(w, vectors),
-                arg(y, in_dim),
-                arg(ys, in_dim / 32),
-                arg(out, out_dim),
-                out_dim,
-                in_dim,
-            ),
-            QuantFormat::Q5_K => matvec_q5k::launch(
-                client,
-                count,
-                dim,
-                arg(w, vectors),
-                arg(y, in_dim),
-                arg(ys, in_dim / 32),
-                arg(out, out_dim),
-                out_dim,
-                in_dim,
-            ),
-            QuantFormat::Q6_K => matvec_q6k::launch(
-                client,
-                count,
-                dim,
-                arg(w, words),
-                arg(y, in_dim),
-                arg(ys, in_dim / 32),
-                arg(out, out_dim),
-                out_dim,
-                in_dim,
-            ),
-            QuantFormat::P5_1 | QuantFormat::U27_1 | QuantFormat::T3_2 | QuantFormat::U81_1 => {
-                matvec_ternary::launch(
-                    client,
-                    count,
-                    dim,
-                    arg(w, words),
-                    arg(y, in_dim),
-                    arg(ys, in_dim / 32),
-                    arg(out, out_dim),
-                    out_dim,
-                    in_dim,
-                    fmt.block_elems,
-                    fmt.block_bytes,
-                    fmt.kind,
-                )
-            }
-            QuantFormat::EQ1
-            | QuantFormat::EQ2
-            | QuantFormat::EQ3
-            | QuantFormat::EQ4
-            | QuantFormat::EQ6
-            | QuantFormat::EQ8 => {
-                let tab = eq_tab(client);
-                matvec_eq::launch(
-                    client,
-                    count,
-                    dim,
-                    arg(w, words),
-                    arg(&tab, 512),
-                    arg(y, in_dim),
-                    arg(ys, in_dim / 32),
-                    arg(out, out_dim),
-                    out_dim,
-                    in_dim,
-                    fmt.block_elems,
-                    fmt.block_bytes,
-                    fmt.kind,
-                )
-            }
-            QuantFormat::BF16 => matvec_bf16::launch(
-                client,
-                count,
-                dim,
-                arg(w, words),
-                arg(y, in_dim),
-                arg(ys, in_dim / 32),
-                arg(out, out_dim),
-                out_dim,
-                in_dim,
-            ),
-            QuantFormat::IQ4_NL => {
-                let t = iq_tables(client, fmt.kind);
-                matvec_iq4_nl::launch(
-                    client,
-                    count,
-                    dim,
-                    arg(w, words),
-                    arg(&t.vals, 16),
-                    arg(y, in_dim),
-                    arg(ys, in_dim / 32),
-                    arg(out, out_dim),
-                    out_dim,
-                    in_dim,
-                )
-            }
-            QuantFormat::IQ2_XXS
-            | QuantFormat::IQ2_XS
-            | QuantFormat::IQ2_S
-            | QuantFormat::IQ3_XXS
-            | QuantFormat::IQ3_S
-            | QuantFormat::IQ1_S
-            | QuantFormat::IQ4_XS => {
-                let t = iq_tables(client, fmt.kind);
-                matvec_iq::launch(
-                    client,
-                    count,
-                    dim,
-                    arg(w, words),
-                    arg(&t.grid64, 1),
-                    arg(&t.grid32, 1),
-                    arg(&t.signs, 32),
-                    arg(&t.vals, 16),
-                    arg(y, in_dim),
-                    arg(ys, in_dim / 32),
-                    arg(out, out_dim),
-                    out_dim,
-                    in_dim,
-                    fmt.kind,
-                    fmt.block_bytes,
-                )
-            }
-            other => panic!("unsupported weight format {}", other.name),
+                fmt.kind,
+            )
         }
-    
+        QuantFormat::EQ1
+        | QuantFormat::EQ2
+        | QuantFormat::EQ3
+        | QuantFormat::EQ4
+        | QuantFormat::EQ6
+        | QuantFormat::EQ8 => {
+            let tab = eq_tab(client);
+            matvec_eq::launch(
+                client,
+                count,
+                dim,
+                arg(w, words),
+                arg(&tab, 512),
+                arg(y, in_dim),
+                arg(ys, in_dim / 32),
+                arg(out, out_dim),
+                out_dim,
+                in_dim,
+                fmt.block_elems,
+                fmt.block_bytes,
+                fmt.kind,
+            )
+        }
+        QuantFormat::BF16 => matvec_bf16::launch(
+            client,
+            count,
+            dim,
+            arg(w, words),
+            arg(y, in_dim),
+            arg(ys, in_dim / 32),
+            arg(out, out_dim),
+            out_dim,
+            in_dim,
+        ),
+        QuantFormat::IQ4_NL => {
+            let t = iq_tables(client, fmt.kind);
+            matvec_iq4_nl::launch(
+                client,
+                count,
+                dim,
+                arg(w, words),
+                arg(&t.vals, 16),
+                arg(y, in_dim),
+                arg(ys, in_dim / 32),
+                arg(out, out_dim),
+                out_dim,
+                in_dim,
+            )
+        }
+        QuantFormat::IQ2_XXS
+        | QuantFormat::IQ2_XS
+        | QuantFormat::IQ2_S
+        | QuantFormat::IQ3_XXS
+        | QuantFormat::IQ3_S
+        | QuantFormat::IQ1_S
+        | QuantFormat::IQ4_XS => {
+            let t = iq_tables(client, fmt.kind);
+            matvec_iq::launch(
+                client,
+                count,
+                dim,
+                arg(w, words),
+                arg(&t.grid64, 1),
+                arg(&t.grid32, 1),
+                arg(&t.signs, 32),
+                arg(&t.vals, 16),
+                arg(y, in_dim),
+                arg(ys, in_dim / 32),
+                arg(out, out_dim),
+                out_dim,
+                in_dim,
+                fmt.kind,
+                fmt.block_bytes,
+            )
+        }
+        other => panic!("unsupported weight format {}", other.name),
+    }
 }
 
 fn launch_matmul_q4k(
@@ -2731,20 +2729,19 @@ fn launch_matmul_q4k(
     let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, tiles);
     let dim = CubeDim::new_1d(64 * ROWS_PER_GROUP as u32);
     let vectors = out_dim * QuantFormat::Q4_K.row_vectors(in_dim);
-    
-        matmul_q4k::launch(
-            client,
-            count,
-            dim,
-            arg(w, vectors),
-            arg(y, in_dim * m),
-            arg(ys, in_dim / 32 * m),
-            arg(out, out_dim * m),
-            out_dim,
-            in_dim,
-            m,
-        );
-    
+
+    matmul_q4k::launch(
+        client,
+        count,
+        dim,
+        arg(w, vectors),
+        arg(y, in_dim * m),
+        arg(ys, in_dim / 32 * m),
+        arg(out, out_dim * m),
+        out_dim,
+        in_dim,
+        m,
+    );
 }
 
 fn launch_matmul(
@@ -2765,93 +2762,92 @@ fn launch_matmul(
     let dim = CubeDim::new_1d(64 * ROWS_PER_GROUP as u32);
     let words = out_dim * fmt.row_words(in_dim);
     let vectors = out_dim * fmt.row_vectors(in_dim);
-    
-        match fmt {
-            QuantFormat::Q4_K => matmul_q4k::launch(
-                client,
-                count,
-                dim,
-                arg(w, vectors),
-                arg(y, in_dim * m),
-                arg(ys, in_dim / 32 * m),
-                arg(out, out_dim * m),
-                out_dim,
-                in_dim,
-                m,
-            ),
-            QuantFormat::Q5_K => matmul_q5k::launch(
-                client,
-                count,
-                dim,
-                arg(w, vectors),
-                arg(y, in_dim * m),
-                arg(ys, in_dim / 32 * m),
-                arg(out, out_dim * m),
-                out_dim,
-                in_dim,
-                m,
-            ),
-            QuantFormat::Q6_K => matmul_q6k::launch(
-                client,
-                count,
-                dim,
-                arg(w, words),
-                arg(y, in_dim * m),
-                arg(ys, in_dim / 32 * m),
-                arg(out, out_dim * m),
-                out_dim,
-                in_dim,
-                m,
-            ),
-            QuantFormat::Q8_0 => matmul_q8_0::launch(
-                client,
-                count,
-                dim,
-                arg(w, words),
-                arg(y, in_dim * m),
-                arg(ys, in_dim / 32 * m),
-                arg(out, out_dim * m),
-                out_dim,
-                in_dim,
-                m,
-            ),
-            QuantFormat::Q4_0 => matmul_q4_0::launch(
-                client,
-                count,
-                dim,
-                arg(w, words),
-                arg(y, in_dim * m),
-                arg(ys, in_dim / 32 * m),
-                arg(out, out_dim * m),
-                out_dim,
-                in_dim,
-                m,
-            ),
-            QuantFormat::Q2_0 | QuantFormat::PQ2_0 => matmul_q2bits::launch(
-                client,
-                count,
-                dim,
-                arg(w, words),
-                arg(y, in_dim * m),
-                arg(ys, in_dim / 32 * m),
-                arg(out, out_dim * m),
-                out_dim,
-                in_dim,
-                m,
-                fmt.block_elems,
-                fmt.block_bytes,
-            ),
-            // F32: no batched kernel yet; decode stays GEMV and prefill can fall back.
-            QuantFormat::F32 => {
-                let _ = (client, w, y, ys, out, out_dim, in_dim, m);
-                panic!("batched matmul not implemented for F32");
-            }
-            _ => {
-                let _ = (client, w, y, ys, out, out_dim, in_dim, m);
-                panic!("batched matmul not implemented for this format");
-            }
-        };
-    
+
+    match fmt {
+        QuantFormat::Q4_K => matmul_q4k::launch(
+            client,
+            count,
+            dim,
+            arg(w, vectors),
+            arg(y, in_dim * m),
+            arg(ys, in_dim / 32 * m),
+            arg(out, out_dim * m),
+            out_dim,
+            in_dim,
+            m,
+        ),
+        QuantFormat::Q5_K => matmul_q5k::launch(
+            client,
+            count,
+            dim,
+            arg(w, vectors),
+            arg(y, in_dim * m),
+            arg(ys, in_dim / 32 * m),
+            arg(out, out_dim * m),
+            out_dim,
+            in_dim,
+            m,
+        ),
+        QuantFormat::Q6_K => matmul_q6k::launch(
+            client,
+            count,
+            dim,
+            arg(w, words),
+            arg(y, in_dim * m),
+            arg(ys, in_dim / 32 * m),
+            arg(out, out_dim * m),
+            out_dim,
+            in_dim,
+            m,
+        ),
+        QuantFormat::Q8_0 => matmul_q8_0::launch(
+            client,
+            count,
+            dim,
+            arg(w, words),
+            arg(y, in_dim * m),
+            arg(ys, in_dim / 32 * m),
+            arg(out, out_dim * m),
+            out_dim,
+            in_dim,
+            m,
+        ),
+        QuantFormat::Q4_0 => matmul_q4_0::launch(
+            client,
+            count,
+            dim,
+            arg(w, words),
+            arg(y, in_dim * m),
+            arg(ys, in_dim / 32 * m),
+            arg(out, out_dim * m),
+            out_dim,
+            in_dim,
+            m,
+        ),
+        QuantFormat::Q2_0 | QuantFormat::PQ2_0 => matmul_q2bits::launch(
+            client,
+            count,
+            dim,
+            arg(w, words),
+            arg(y, in_dim * m),
+            arg(ys, in_dim / 32 * m),
+            arg(out, out_dim * m),
+            out_dim,
+            in_dim,
+            m,
+            fmt.block_elems,
+            fmt.block_bytes,
+        ),
+        // F32: no batched kernel yet; decode stays GEMV and prefill can fall back.
+        QuantFormat::F32 => {
+            let _ = (client, w, y, ys, out, out_dim, in_dim, m);
+            panic!("batched matmul not implemented for F32");
+        }
+        _ => {
+            let _ = (client, w, y, ys, out, out_dim, in_dim, m);
+            panic!("batched matmul not implemented for this format");
+        }
+    };
 }
 
 pub struct Ops;
@@ -2903,29 +2899,28 @@ impl Ops {
         } else {
             n_experts * in_dim
         };
-        
-            matvec_iq_slots::launch(
-                client,
-                count,
-                dim,
-                arg(w, total_rows * fmt.row_words(in_dim)),
-                arg(&t.grid64, 1),
-                arg(&t.grid32, 1),
-                arg(&t.signs, 32),
-                arg(&t.vals, 16),
-                arg(slots, n_experts),
-                arg(y, y_len),
-                arg(ys, y_len / 32),
-                arg(out, total_rows),
-                n_experts,
-                out_dim,
-                in_dim,
-                fmt.kind,
-                fmt.block_bytes,
-                slot_bytes,
-                act_stride,
-            );
-        
+
+        matvec_iq_slots::launch(
+            client,
+            count,
+            dim,
+            arg(w, total_rows * fmt.row_words(in_dim)),
+            arg(&t.grid64, 1),
+            arg(&t.grid32, 1),
+            arg(&t.signs, 32),
+            arg(&t.vals, 16),
+            arg(slots, n_experts),
+            arg(y, y_len),
+            arg(ys, y_len / 32),
+            arg(out, total_rows),
+            n_experts,
+            out_dim,
+            in_dim,
+            fmt.kind,
+            fmt.block_bytes,
+            slot_bytes,
+            act_stride,
+        );
     }
 
     /// Batched quantized matmul (prefill GEMM shape): `out[t * out_dim + r] =
@@ -3017,34 +3012,32 @@ impl Ops {
     /// in i32 lanes) and `ys` (one f32 scale per 32-element block).
     pub fn quantize_q8(client: &Client, x: &Handle, y: &Handle, ys: &Handle, n: usize) {
         let (count, block) = grid(n / 32);
-        
-            quantize_q8::launch(
-                client,
-                count,
-                block,
-                arg(x, n),
-                arg(y, n / 4),
-                arg(ys, n / 32),
-                n,
-            );
-        
+
+        quantize_q8::launch(
+            client,
+            count,
+            block,
+            arg(x, n),
+            arg(y, n / 4),
+            arg(ys, n / 32),
+            n,
+        );
     }
 
     /// Write the f32 values [`Self::quantize_q8`] rounded to. `n` is a multiple
     /// of 32, the same count that was quantized.
     pub fn dequant_q8(client: &Client, y: &Handle, ys: &Handle, out: &Handle, n: usize) {
         let (count, block) = grid(n);
-        
-            dequant_q8::launch(
-                client,
-                count,
-                block,
-                arg(y, n),
-                arg(ys, n / 32),
-                arg(out, n),
-                n,
-            );
-        
+
+        dequant_q8::launch(
+            client,
+            count,
+            block,
+            arg(y, n),
+            arg(ys, n / 32),
+            arg(out, n),
+            n,
+        );
     }
 
     /// Q2_0 or PQ2_0 embedding row. `fmt` supplies the block geometry.
@@ -3063,20 +3056,19 @@ impl Ops {
         let groups = nslice.div_ceil(64).max(1);
         let gx = groups.min(65535);
         let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, 1);
-        
-            embed_q2bits::launch(
-                client,
-                count,
-                CubeDim::new_1d(64),
-                arg(ids, ids_len),
-                idx,
-                arg(w, w_words),
-                arg(out, dim),
-                dim,
-                fmt.block_elems,
-                fmt.block_bytes,
-            );
-        
+
+        embed_q2bits::launch(
+            client,
+            count,
+            CubeDim::new_1d(64),
+            arg(ids, ids_len),
+            idx,
+            arg(w, w_words),
+            arg(out, dim),
+            dim,
+            fmt.block_elems,
+            fmt.block_bytes,
+        );
     }
 
     pub fn embed_q6k(
@@ -3090,18 +3082,17 @@ impl Ops {
         dim: usize,
     ) {
         let (count, dim_block) = grid(dim / 8);
-        
-            embed_q6k::launch(
-                client,
-                count,
-                dim_block,
-                arg(ids, ids_len),
-                idx,
-                arg(w, w_words),
-                arg(out, dim),
-                dim,
-            );
-        
+
+        embed_q6k::launch(
+            client,
+            count,
+            dim_block,
+            arg(ids, ids_len),
+            idx,
+            arg(w, w_words),
+            arg(out, dim),
+            dim,
+        );
     }
 
     pub fn rms_norm_heads(
@@ -3116,20 +3107,19 @@ impl Ops {
     ) {
         let count = CubeCount::Static(n_heads as u32, 1, 1);
         let block = CubeDim::new_1d(64);
-        
-            rms_norm_heads::launch(
-                client,
-                count,
-                block,
-                arg(x, n_heads * in_stride),
-                arg(w, dim),
-                arg(out, n_heads * dim),
-                n_heads,
-                dim,
-                in_stride,
-                eps,
-            );
-        
+
+        rms_norm_heads::launch(
+            client,
+            count,
+            block,
+            arg(x, n_heads * in_stride),
+            arg(w, dim),
+            arg(out, n_heads * dim),
+            n_heads,
+            dim,
+            in_stride,
+            eps,
+        );
     }
 
     pub fn l2norm_heads(
@@ -3143,19 +3133,18 @@ impl Ops {
     ) {
         let count = CubeCount::Static(n_heads as u32, 1, 1);
         let block = CubeDim::new_1d(64);
-        
-            l2norm_heads::launch(
-                client,
-                count,
-                block,
-                arg(x, n_heads * dim),
-                arg(out, n_heads * dim),
-                n_heads,
-                dim,
-                eps,
-                scale,
-            );
-        
+
+        l2norm_heads::launch(
+            client,
+            count,
+            block,
+            arg(x, n_heads * dim),
+            arg(out, n_heads * dim),
+            n_heads,
+            dim,
+            eps,
+            scale,
+        );
     }
 
     pub fn hc_rms_norm(
@@ -3169,19 +3158,18 @@ impl Ops {
     ) {
         let count = CubeCount::Static(hc as u32, 1, 1);
         let block = CubeDim::new_1d(64);
-        
-            hc_rms_norm::launch(
-                client,
-                count,
-                block,
-                arg(x, hc * ne),
-                arg(norm, hc * ne),
-                arg(out, hc * ne),
-                hc,
-                ne,
-                eps,
-            );
-        
+
+        hc_rms_norm::launch(
+            client,
+            count,
+            block,
+            arg(x, hc * ne),
+            arg(norm, hc * ne),
+            arg(out, hc * ne),
+            hc,
+            ne,
+            eps,
+        );
     }
 
     pub fn hc_rms_norm_q8(
@@ -3197,28 +3185,26 @@ impl Ops {
     ) {
         let count = CubeCount::Static(hc as u32, 1, 1);
         let block = CubeDim::new_1d(64);
-        
-            hc_rms_norm_q8::launch(
-                client,
-                count,
-                block,
-                arg(x, hc * ne),
-                arg(norm, hc * ne),
-                arg(out, hc * ne),
-                arg(y, hc * ne),
-                arg(ys, hc * ne / 32),
-                hc,
-                ne,
-                eps,
-            );
-        
+
+        hc_rms_norm_q8::launch(
+            client,
+            count,
+            block,
+            arg(x, hc * ne),
+            arg(norm, hc * ne),
+            arg(out, hc * ne),
+            arg(y, hc * ne),
+            arg(ys, hc * ne / 32),
+            hc,
+            ne,
+            eps,
+        );
     }
 
     pub fn hc_lo_act(client: &Client, buf: &Handle, scale: f32, n: usize) {
         let (count, block) = grid(n);
-        
-            hc_lo_act::launch(client, count, block, arg(buf, n), scale, n);
-        
+
+        hc_lo_act::launch(client, count, block, arg(buf, n), scale, n);
     }
 
     pub fn hc_gate_sum(
@@ -3231,19 +3217,18 @@ impl Ops {
         scale: f32,
     ) {
         let (count, block) = grid(ne);
-        
-            hc_gate_sum::launch(
-                client,
-                count,
-                block,
-                arg(xn, hc * ne),
-                arg(gate, hc * ne),
-                arg(out, ne),
-                hc,
-                ne,
-                scale,
-            );
-        
+
+        hc_gate_sum::launch(
+            client,
+            count,
+            block,
+            arg(xn, hc * ne),
+            arg(gate, hc * ne),
+            arg(out, ne),
+            hc,
+            ne,
+            scale,
+        );
     }
 
     pub fn hc_combine(
@@ -3256,33 +3241,30 @@ impl Ops {
         inv_hc: f32,
     ) {
         let (count, block) = grid(hc * ne);
-        
-            hc_combine::launch(
-                client,
-                count,
-                block,
-                arg(res, hc * ne),
-                arg(sub, ne),
-                arg(inject, hc),
-                hc,
-                ne,
-                inv_hc,
-            );
-        
+
+        hc_combine::launch(
+            client,
+            count,
+            block,
+            arg(res, hc * ne),
+            arg(sub, ne),
+            arg(inject, hc),
+            hc,
+            ne,
+            inv_hc,
+        );
     }
 
     pub fn add_inplace(client: &Client, buf: &Handle, delta: &Handle, n: usize) {
         let (count, block) = grid(n);
-        
-            add_inplace::launch(client, count, block, arg(buf, n), arg(delta, n), n);
-        
+
+        add_inplace::launch(client, count, block, arg(buf, n), arg(delta, n), n);
     }
 
     pub fn axpy(client: &Client, acc: &Handle, src: &Handle, weight: f32, n: usize) {
         let (count, block) = grid(n);
-        
-            axpy::launch(client, count, block, arg(acc, n), arg(src, n), weight, n);
-        
+
+        axpy::launch(client, count, block, arg(acc, n), arg(src, n), weight, n);
     }
 
     pub fn axpy_rows(
@@ -3294,48 +3276,45 @@ impl Ops {
         rows: usize,
     ) {
         let (count, block) = grid(rows);
-        
-            axpy_rows::launch(
-                client,
-                count,
-                block,
-                arg(acc, rows),
-                arg(src, n_exp * rows),
-                arg(weights, n_exp),
-                n_exp,
-                rows,
-            );
-        
+
+        axpy_rows::launch(
+            client,
+            count,
+            block,
+            arg(acc, rows),
+            arg(src, n_exp * rows),
+            arg(weights, n_exp),
+            n_exp,
+            rows,
+        );
     }
 
     pub fn gated_add(client: &Client, routed: &Handle, shared: &Handle, glyph: &Handle, n: usize) {
         let (count, block) = grid(n);
-        
-            gated_add::launch(
-                client,
-                count,
-                block,
-                arg(routed, n),
-                arg(shared, n),
-                arg(glyph, 1),
-                n,
-            );
-        
+
+        gated_add::launch(
+            client,
+            count,
+            block,
+            arg(routed, n),
+            arg(shared, n),
+            arg(glyph, 1),
+            n,
+        );
     }
 
     pub fn swiglu(client: &Client, gate: &Handle, up: &Handle, out: &Handle, n: usize) {
         let (count, block) = grid(n);
-        
-            swiglu::launch(
-                client,
-                count,
-                block,
-                arg(gate, n),
-                arg(up, n),
-                arg(out, n),
-                n,
-            );
-        
+
+        swiglu::launch(
+            client,
+            count,
+            block,
+            arg(gate, n),
+            arg(up, n),
+            arg(out, n),
+            n,
+        );
     }
 
     pub fn routed_topk(
@@ -3347,18 +3326,17 @@ impl Ops {
         k: usize,
     ) {
         let (count, block) = grid(k.max(1));
-        
-            routed_topk::launch(
-                client,
-                count,
-                block,
-                arg(logits, n),
-                arg(sel, k),
-                arg(wt, k),
-                n,
-                k,
-            );
-        
+
+        routed_topk::launch(
+            client,
+            count,
+            block,
+            arg(logits, n),
+            arg(sel, k),
+            arg(wt, k),
+            n,
+            k,
+        );
     }
 
     pub fn rope_apply(
@@ -3372,19 +3350,18 @@ impl Ops {
     ) {
         let total = n_heads * (rope_dim / 2);
         let (count, block) = grid(total);
-        
-            rope_apply::launch(
-                client,
-                count,
-                block,
-                arg(x, n_heads * head_dim),
-                n_heads,
-                head_dim,
-                rope_dim,
-                pos,
-                freq_base,
-            );
-        
+
+        rope_apply::launch(
+            client,
+            count,
+            block,
+            arg(x, n_heads * head_dim),
+            n_heads,
+            head_dim,
+            rope_dim,
+            pos,
+            freq_base,
+        );
     }
 
     pub fn rope_tail_apply(
@@ -3398,19 +3375,18 @@ impl Ops {
     ) {
         let total = n_heads * (rope_dim / 2);
         let (count, block) = grid(total);
-        
-            rope_tail_apply::launch(
-                client,
-                count,
-                block,
-                arg(x, n_heads * head_dim),
-                n_heads,
-                head_dim,
-                rope_dim,
-                pos,
-                freq_base,
-            );
-        
+
+        rope_tail_apply::launch(
+            client,
+            count,
+            block,
+            arg(x, n_heads * head_dim),
+            n_heads,
+            head_dim,
+            rope_dim,
+            pos,
+            freq_base,
+        );
     }
 
     pub fn kv_store(
@@ -3426,20 +3402,19 @@ impl Ops {
     ) {
         let total = n_kv * head_dim;
         let (count, block) = grid(total);
-        
-            kv_store::launch(
-                client,
-                count,
-                block,
-                arg(k, total),
-                arg(v, total),
-                arg(kcache, ctx * total),
-                arg(vcache, ctx * total),
-                pos,
-                n_kv,
-                head_dim,
-            );
-        
+
+        kv_store::launch(
+            client,
+            count,
+            block,
+            arg(k, total),
+            arg(v, total),
+            arg(kcache, ctx * total),
+            arg(vcache, ctx * total),
+            pos,
+            n_kv,
+            head_dim,
+        );
     }
 
     pub fn attn_scores(
@@ -3457,23 +3432,22 @@ impl Ops {
     ) {
         let count = CubeCount::Static(seq_len as u32, n_heads as u32, 1);
         let block = CubeDim::new_1d(64);
-        
-            attn_scores::launch(
-                client,
-                count,
-                block,
-                arg(q, n_heads * head_dim),
-                arg(kcache, ctx * n_kv * head_dim),
-                arg(scores, n_heads * ctx),
-                n_heads,
-                n_kv,
-                head_dim,
-                seq_len,
-                ctx,
-                scale,
-                t0,
-            );
-        
+
+        attn_scores::launch(
+            client,
+            count,
+            block,
+            arg(q, n_heads * head_dim),
+            arg(kcache, ctx * n_kv * head_dim),
+            arg(scores, n_heads * ctx),
+            n_heads,
+            n_kv,
+            head_dim,
+            seq_len,
+            ctx,
+            scale,
+            t0,
+        );
     }
 
     pub fn attn_softmax(
@@ -3485,18 +3459,17 @@ impl Ops {
         t0: usize,
     ) {
         let (count, block) = grid(n_heads);
-        
-            attn_softmax::launch(
-                client,
-                count,
-                block,
-                arg(scores, n_heads * ctx),
-                n_heads,
-                seq_len,
-                ctx,
-                t0,
-            );
-        
+
+        attn_softmax::launch(
+            client,
+            count,
+            block,
+            arg(scores, n_heads * ctx),
+            n_heads,
+            seq_len,
+            ctx,
+            t0,
+        );
     }
 
     pub fn attn_output(
@@ -3513,22 +3486,21 @@ impl Ops {
     ) {
         let total = n_heads * head_dim;
         let (count, block) = grid(total);
-        
-            attn_output::launch(
-                client,
-                count,
-                block,
-                arg(scores, n_heads * ctx),
-                arg(vcache, ctx * n_kv * head_dim),
-                arg(out, total),
-                n_heads,
-                n_kv,
-                head_dim,
-                seq_len,
-                ctx,
-                t0,
-            );
-        
+
+        attn_output::launch(
+            client,
+            count,
+            block,
+            arg(scores, n_heads * ctx),
+            arg(vcache, ctx * n_kv * head_dim),
+            arg(out, total),
+            n_heads,
+            n_kv,
+            head_dim,
+            seq_len,
+            ctx,
+            t0,
+        );
     }
 
     /// Paged attention scores: keys read through `table` (logical block ->
@@ -3550,25 +3522,24 @@ impl Ops {
     ) {
         let count = CubeCount::Static(seq_len as u32, n_heads as u32, 1);
         let block = CubeDim::new_1d(64);
-        
-            attn_scores_paged::launch(
-                client,
-                count,
-                block,
-                arg(q, n_heads * head_dim),
-                arg(kcache, ctx * n_kv * head_dim),
-                arg(scores, n_heads * ctx),
-                arg(table, 0),
-                n_heads,
-                n_kv,
-                head_dim,
-                seq_len,
-                ctx,
-                scale,
-                t0,
-                block_tokens,
-            );
-        
+
+        attn_scores_paged::launch(
+            client,
+            count,
+            block,
+            arg(q, n_heads * head_dim),
+            arg(kcache, ctx * n_kv * head_dim),
+            arg(scores, n_heads * ctx),
+            arg(table, 0),
+            n_heads,
+            n_kv,
+            head_dim,
+            seq_len,
+            ctx,
+            scale,
+            t0,
+            block_tokens,
+        );
     }
 
     /// Paged attention output: `scores * vcache` through `table`.
@@ -3588,24 +3559,23 @@ impl Ops {
     ) {
         let total = n_heads * head_dim;
         let (count, block) = grid(total);
-        
-            attn_output_paged::launch(
-                client,
-                count,
-                block,
-                arg(scores, n_heads * ctx),
-                arg(vcache, ctx * n_kv * head_dim),
-                arg(out, total),
-                arg(table, 0),
-                n_heads,
-                n_kv,
-                head_dim,
-                seq_len,
-                ctx,
-                t0,
-                block_tokens,
-            );
-        
+
+        attn_output_paged::launch(
+            client,
+            count,
+            block,
+            arg(scores, n_heads * ctx),
+            arg(vcache, ctx * n_kv * head_dim),
+            arg(out, total),
+            arg(table, 0),
+            n_heads,
+            n_kv,
+            head_dim,
+            seq_len,
+            ctx,
+            t0,
+            block_tokens,
+        );
     }
 
     /// Gated short convolution for one token. See [`crate::lfm3`].
@@ -3788,18 +3758,17 @@ impl Ops {
     ) {
         let total = n_heads * head_dim;
         let (count, block) = grid(total);
-        
-            attn_gate::launch(
-                client,
-                count,
-                block,
-                arg(attn, total),
-                arg(qfull, n_heads * head_dim * 2),
-                arg(out, total),
-                n_heads,
-                head_dim,
-            );
-        
+
+        attn_gate::launch(
+            client,
+            count,
+            block,
+            arg(attn, total),
+            arg(qfull, n_heads * head_dim * 2),
+            arg(out, total),
+            n_heads,
+            head_dim,
+        );
     }
 
     pub fn conv1d_silu(
@@ -3815,22 +3784,21 @@ impl Ops {
         key_dim: usize,
     ) {
         let (count, block) = grid(channels);
-        
-            conv1d_silu::launch(
-                client,
-                count,
-                block,
-                arg(qkv, channels),
-                arg(ring, 4 * channels),
-                arg(wconv, 4 * channels),
-                arg(qout, key_dim),
-                arg(kout, key_dim),
-                arg(vout, channels - 2 * key_dim),
-                pos,
-                channels,
-                key_dim,
-            );
-        
+
+        conv1d_silu::launch(
+            client,
+            count,
+            block,
+            arg(qkv, channels),
+            arg(ring, 4 * channels),
+            arg(wconv, 4 * channels),
+            arg(qout, key_dim),
+            arg(kout, key_dim),
+            arg(vout, channels - 2 * key_dim),
+            pos,
+            channels,
+            key_dim,
+        );
     }
 
     pub fn gdn_gates(
@@ -3844,20 +3812,19 @@ impl Ops {
         n_heads: usize,
     ) {
         let (count, block) = grid(n_heads);
-        
-            gdn_gates::launch(
-                client,
-                count,
-                block,
-                arg(beta_in, n_heads),
-                arg(alpha_in, n_heads),
-                arg(dt_bias, n_heads),
-                arg(a, n_heads),
-                arg(decay, n_heads),
-                arg(beta, n_heads),
-                n_heads,
-            );
-        
+
+        gdn_gates::launch(
+            client,
+            count,
+            block,
+            arg(beta_in, n_heads),
+            arg(alpha_in, n_heads),
+            arg(dt_bias, n_heads),
+            arg(a, n_heads),
+            arg(decay, n_heads),
+            arg(beta, n_heads),
+            n_heads,
+        );
     }
 
     pub fn gdn_step(
@@ -3875,23 +3842,22 @@ impl Ops {
     ) {
         let total = n_v_heads * head_dim;
         let (count, block) = grid(total);
-        
-            gdn_step::launch(
-                client,
-                count,
-                block,
-                arg(q, total),
-                arg(k, total),
-                arg(v, total),
-                arg(state, n_v_heads * head_dim * head_dim),
-                arg(out, total),
-                arg(decay, n_v_heads),
-                arg(beta, n_v_heads),
-                n_v_heads,
-                n_k_heads,
-                head_dim,
-            );
-        
+
+        gdn_step::launch(
+            client,
+            count,
+            block,
+            arg(q, total),
+            arg(k, total),
+            arg(v, total),
+            arg(state, n_v_heads * head_dim * head_dim),
+            arg(out, total),
+            arg(decay, n_v_heads),
+            arg(beta, n_v_heads),
+            n_v_heads,
+            n_k_heads,
+            head_dim,
+        );
     }
 
     pub fn gdn_norm(
@@ -3908,21 +3874,20 @@ impl Ops {
     ) {
         let count = CubeCount::Static(n_heads as u32, 1, 1);
         let block = CubeDim::new_1d(64);
-        
-            gdn_norm_fused::launch(
-                client,
-                count,
-                block,
-                arg(y, n_heads * dim),
-                arg(weight, dim),
-                arg(z, n_heads * dim),
-                arg(out, n_heads * dim),
-                n_heads,
-                dim,
-                eps,
-                gate_sigmoid,
-            );
-        
+
+        gdn_norm_fused::launch(
+            client,
+            count,
+            block,
+            arg(y, n_heads * dim),
+            arg(weight, dim),
+            arg(z, n_heads * dim),
+            arg(out, n_heads * dim),
+            n_heads,
+            dim,
+            eps,
+            gate_sigmoid,
+        );
     }
 
     /// Whole-chunk Gated DeltaNet. The conv is still per token; the state
@@ -4036,20 +4001,19 @@ impl Ops {
         n_vocab: usize,
     ) {
         let (count, block) = grid(n_vocab);
-        
-            head_gather_scale::launch(
-                client,
-                count,
-                block,
-                arg(lo, lo_rows),
-                arg(hi, 0),
-                arg(perm, n_vocab),
-                arg(scale, 0),
-                arg(out, n_vocab),
-                lo_rows,
-                n_vocab,
-            );
-        
+
+        head_gather_scale::launch(
+            client,
+            count,
+            block,
+            arg(lo, lo_rows),
+            arg(hi, 0),
+            arg(perm, n_vocab),
+            arg(scale, 0),
+            arg(out, n_vocab),
+            lo_rows,
+            n_vocab,
+        );
     }
 
     pub fn argmax(
@@ -4062,42 +4026,38 @@ impl Ops {
         chunks: usize,
     ) {
         let (count, block) = grid(chunks);
-        
-            argmax1::launch(
-                client,
-                count,
-                block,
-                arg(logits, n),
-                arg(vals, chunks),
-                arg(idxs, chunks),
-                n,
-                chunks,
-            );
-        
-        
-            argmax2::launch(
-                client,
-                CubeCount::Static(1, 1, 1),
-                CubeDim::new_1d(1),
-                arg(vals, chunks),
-                arg(idxs, chunks),
-                arg(tok_out, 1),
-                chunks,
-            );
-        
+
+        argmax1::launch(
+            client,
+            count,
+            block,
+            arg(logits, n),
+            arg(vals, chunks),
+            arg(idxs, chunks),
+            n,
+            chunks,
+        );
+
+        argmax2::launch(
+            client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(1),
+            arg(vals, chunks),
+            arg(idxs, chunks),
+            arg(tok_out, 1),
+            chunks,
+        );
     }
 
     pub fn set_id(client: &Client, ids: &Handle, ids_len: usize, pos: usize, val: u32) {
-        
-            set_id::launch(
-                client,
-                CubeCount::Static(1, 1, 1),
-                CubeDim::new_1d(1),
-                arg(ids, ids_len),
-                pos,
-                val,
-            );
-        
+        set_id::launch(
+            client,
+            CubeCount::Static(1, 1, 1),
+            CubeDim::new_1d(1),
+            arg(ids, ids_len),
+            pos,
+            val,
+        );
     }
 
     /// In-place block Hadamard. See [`crate::hadamard`].
@@ -4136,24 +4096,22 @@ impl Ops {
         n: usize,
     ) {
         let (count, block) = grid(n);
-        
-            copy_f32::launch(
-                client,
-                count,
-                block,
-                arg(src, src_off + n),
-                arg(dst, dst_off + n),
-                src_off,
-                dst_off,
-                n,
-            );
-        
+
+        copy_f32::launch(
+            client,
+            count,
+            block,
+            arg(src, src_off + n),
+            arg(dst, dst_off + n),
+            src_off,
+            dst_off,
+            n,
+        );
     }
 
     pub fn zero(client: &Client, buf: &Handle, n: usize) {
         let (count, block) = grid(n);
-        
-            zero_fill::launch(client, count, block, arg(buf, n), n);
-        
+
+        zero_fill::launch(client, count, block, arg(buf, n), n);
     }
 }

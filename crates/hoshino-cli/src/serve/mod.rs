@@ -28,7 +28,11 @@ use crate::serve::registry::Registry;
 /// SIGTERM.
 pub async fn run(cfg: ServeConfig) -> Result<(), String> {
     let store = Arc::new(ModelStore::from_env()?);
-    let startup = match (cfg.model.as_deref(), cfg.repo.as_deref(), cfg.file.as_deref()) {
+    let startup = match (
+        cfg.model.as_deref(),
+        cfg.repo.as_deref(),
+        cfg.file.as_deref(),
+    ) {
         (None, None, None) => None,
         _ => {
             let spec = ModelSpec::from_args(

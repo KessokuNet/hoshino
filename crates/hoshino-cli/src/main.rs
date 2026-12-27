@@ -519,14 +519,15 @@ fn run_chat(args: RunArgs) {
             continue;
         }
         messages.push(ChatMessage::new("user", line));
-        let prompt = match template.render(&messages, true, false, &tok.bos_token(), &tok.eos_token()) {
-            Ok(p) => p,
-            Err(e) => {
-                eprintln!("{e}");
-                messages.pop();
-                continue;
-            }
-        };
+        let prompt =
+            match template.render(&messages, true, false, &tok.bos_token(), &tok.eos_token()) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("{e}");
+                    messages.pop();
+                    continue;
+                }
+            };
         let ids = match tok.encode(&prompt) {
             Ok(ids) => ids,
             Err(e) => {
@@ -535,26 +536,51 @@ fn run_chat(args: RunArgs) {
                 continue;
             }
         };
-        // Stop sequences for the common chat turn terminators. The model's
-        // eos id is not always the template's turn marker, so stop on text too.
-        let stops = ["<|im_end|>", "<|eot_id|>", "</s>"];
+        // Stop sequences: the model's eos token and the common chat turn
+        // terminators; the eos id is not always the template's turn marker.
+        let mut stops: Vec<String> = vec![
+            tok.eos_token(),
+            "<|im_end|>".into(),
+            "<|eot_id|>".into(),
+            "</s>".into(),
+        ];
+        stops.retain(|s| !s.is_empty());
+        stops.sort();
+        stops.dedup();
+
+        let mut parser = hoshino_chat::ChatStream::new(stops.clone(), false);
+        let mut answer = String::new();
         let mut gen_ids: Vec<u32> = Vec::new();
         let opts = hoshino_core::GenerateOptions::greedy(args.max_tokens);
-        let result = model.generate_stream(&ids, &opts, false, &mut |tok_id| {
+        let result = model.generate_stream(&ids, &opts, true, &mut |tok_id| {
             gen_ids.push(tok_id);
-            let text = tok.decode(&gen_ids);
-            !stops.iter().any(|s| text.contains(s))
+            let raw = tok.decode(&gen_ids);
+            let prev = parser.raw().len();
+            if raw.len() > prev {
+                let mut out = String::new();
+                parser.push(&raw[prev..], &mut |d| {
+                    if let hoshino_chat::Delta::Content(c) = d {
+                        out.push_str(&c);
+                    }
+                });
+                if !out.is_empty() {
+                    print!("{out}");
+                    let _ = std::io::stdout().flush();
+                    answer.push_str(&out);
+                }
+            }
+            !stops.iter().any(|s| parser.raw().contains(s.as_str()))
         });
         match result {
-            Ok(report) => {
-                let mut text = tok.decode(&report.generated);
-                for s in &stops {
-                    if let Some(i) = text.find(s) {
-                        text.truncate(i);
+            Ok(_report) => {
+                parser.finish(&mut |d| {
+                    if let hoshino_chat::Delta::Content(c) = d {
+                        print!("{c}");
+                        answer.push_str(&c);
                     }
-                }
-                let text = text.trim().to_string();
-                println!("{text}");
+                });
+                println!();
+                let text = answer.trim().to_string();
                 messages.push(ChatMessage::new("assistant", text));
             }
             Err(e) => {

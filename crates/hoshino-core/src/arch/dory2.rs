@@ -1146,7 +1146,9 @@ fn packed_matvec(fmt: QuantFormat, in_dim: usize) -> bool {
         QuantFormat::Q4_K | QuantFormat::Q5_K | QuantFormat::Q6_K => {
             in_dim.is_multiple_of(256) && in_dim > 0
         }
-        QuantFormat::Q8_0 | QuantFormat::Q4_0 | QuantFormat::Q2_0 => in_dim.is_multiple_of(32) && in_dim > 0,
+        QuantFormat::Q8_0 | QuantFormat::Q4_0 | QuantFormat::Q2_0 => {
+            in_dim.is_multiple_of(32) && in_dim > 0
+        }
         QuantFormat::PQ2_0 => in_dim.is_multiple_of(128) && in_dim > 0,
         _ => false,
     }

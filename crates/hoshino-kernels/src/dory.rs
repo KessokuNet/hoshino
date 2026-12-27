@@ -336,27 +336,26 @@ impl DoryKernels {
         m: usize,
     ) {
         let (count, block) = grid(n_v * sv);
-        
-            gdp_step::launch(
-                client,
-                count,
-                block,
-                arg(q, n_k * sk),
-                arg(k, m * n_k * sk),
-                arg(v, m * n_v * sv),
-                arg(alpha, n_v),
-                arg(dt, n_v),
-                arg(a, n_v),
-                arg(beta, m * n_v),
-                arg(state, n_v * sk * sv),
-                arg(out, n_v * sv),
-                n_v,
-                n_k,
-                sk,
-                sv,
-                m,
-            );
-        
+
+        gdp_step::launch(
+            client,
+            count,
+            block,
+            arg(q, n_k * sk),
+            arg(k, m * n_k * sk),
+            arg(v, m * n_v * sv),
+            arg(alpha, n_v),
+            arg(dt, n_v),
+            arg(a, n_v),
+            arg(beta, m * n_v),
+            arg(state, n_v * sk * sv),
+            arg(out, n_v * sv),
+            n_v,
+            n_k,
+            sk,
+            sv,
+            m,
+        );
     }
 
     pub fn conv_silu(
@@ -370,20 +369,19 @@ impl DoryKernels {
         klen: usize,
     ) {
         let (count, block) = grid(channels);
-        
-            conv_silu::launch(
-                client,
-                count,
-                block,
-                arg(x, channels),
-                arg(ring, klen * channels),
-                arg(w, channels * klen),
-                arg(out, channels),
-                pos,
-                channels,
-                klen,
-            );
-        
+
+        conv_silu::launch(
+            client,
+            count,
+            block,
+            arg(x, channels),
+            arg(ring, klen * channels),
+            arg(w, channels * klen),
+            arg(out, channels),
+            pos,
+            channels,
+            klen,
+        );
     }
 
     pub fn pack_gdp(
@@ -398,20 +396,19 @@ impl DoryKernels {
     ) {
         let n = m * vd + (m + 1) * kd;
         let (count, block) = grid(n);
-        
-            pack_gdp::launch(
-                client,
-                count,
-                block,
-                arg(v, m * vd),
-                arg(k, m * kd),
-                arg(q, kd),
-                arg(out, n),
-                vd,
-                kd,
-                m,
-            );
-        
+
+        pack_gdp::launch(
+            client,
+            count,
+            block,
+            arg(v, m * vd),
+            arg(k, m * kd),
+            arg(q, kd),
+            arg(out, n),
+            vd,
+            kd,
+            m,
+        );
     }
 
     pub fn gdp_out(
@@ -426,41 +423,37 @@ impl DoryKernels {
     ) {
         let count = CubeCount::Static(n_groups as u32, 1, 1);
         let block = CubeDim::new_1d(64);
-        
-            gdp_out::launch(
-                client,
-                count,
-                block,
-                arg(y, n_groups * group),
-                arg(z, n_groups * group),
-                arg(norm, n_groups * group),
-                arg(out, n_groups * group),
-                n_groups,
-                group,
-                eps,
-            );
-        
+
+        gdp_out::launch(
+            client,
+            count,
+            block,
+            arg(y, n_groups * group),
+            arg(z, n_groups * group),
+            arg(norm, n_groups * group),
+            arg(out, n_groups * group),
+            n_groups,
+            group,
+            eps,
+        );
     }
 
     pub fn add_bias(client: &Client, out: &Handle, bias: &Handle, n: usize) {
         let (count, block) = grid(n);
-        
-            add_bias::launch(client, count, block, arg(out, n), arg(bias, n), n);
-        
+
+        add_bias::launch(client, count, block, arg(out, n), arg(bias, n), n);
     }
 
     pub fn silu(client: &Client, x: &Handle, out: &Handle, n: usize) {
         let (count, block) = grid(n);
-        
-            silu::launch(client, count, block, arg(x, n), arg(out, n), n);
-        
+
+        silu::launch(client, count, block, arg(x, n), arg(out, n), n);
     }
 
     pub fn relu2(client: &Client, x: &Handle, out: &Handle, n: usize) {
         let (count, block) = grid(n);
-        
-            relu2::launch(client, count, block, arg(x, n), arg(out, n), n);
-        
+
+        relu2::launch(client, count, block, arg(x, n), arg(out, n), n);
     }
 
     pub fn film(
@@ -472,41 +465,38 @@ impl DoryKernels {
         n: usize,
     ) {
         let (count, block) = grid(n);
-        
-            film::launch(
-                client,
-                count,
-                block,
-                arg(x, n),
-                arg(scale, n),
-                arg(shift, n),
-                arg(out, n),
-                n,
-            );
-        
+
+        film::launch(
+            client,
+            count,
+            block,
+            arg(x, n),
+            arg(scale, n),
+            arg(shift, n),
+            arg(out, n),
+            n,
+        );
     }
 
     pub fn mul_shift(client: &Client, x: &Handle, gate: &Handle, out: &Handle, n: usize, add: f32) {
         let (count, block) = grid(n);
-        
-            mul_shift::launch(
-                client,
-                count,
-                block,
-                arg(x, n),
-                arg(gate, n),
-                arg(out, n),
-                n,
-                add,
-            );
-        
+
+        mul_shift::launch(
+            client,
+            count,
+            block,
+            arg(x, n),
+            arg(gate, n),
+            arg(out, n),
+            n,
+            add,
+        );
     }
 
     pub fn mul(client: &Client, a: &Handle, b: &Handle, out: &Handle, n: usize) {
         let (count, block) = grid(n);
-        
-            mul::launch(client, count, block, arg(a, n), arg(b, n), arg(out, n), n);
-        
+
+        mul::launch(client, count, block, arg(a, n), arg(b, n), arg(out, n), n);
     }
 
     pub fn state_mix(
@@ -519,41 +509,38 @@ impl DoryKernels {
         add: f32,
     ) {
         let (count, block) = grid(n);
-        
-            state_mix::launch(
-                client,
-                count,
-                block,
-                arg(state, n),
-                arg(cur, n),
-                arg(beta, n),
-                arg(gate, n),
-                n,
-                add,
-            );
-        
+
+        state_mix::launch(
+            client,
+            count,
+            block,
+            arg(state, n),
+            arg(cur, n),
+            arg(beta, n),
+            arg(gate, n),
+            n,
+            add,
+        );
     }
 
     pub fn sigmoid_mul(client: &Client, x: &Handle, alpha: &Handle, out: &Handle, n: usize) {
         let (count, block) = grid(n);
-        
-            sigmoid_mul::launch(
-                client,
-                count,
-                block,
-                arg(x, n),
-                arg(alpha, n),
-                arg(out, n),
-                n,
-            );
-        
+
+        sigmoid_mul::launch(
+            client,
+            count,
+            block,
+            arg(x, n),
+            arg(alpha, n),
+            arg(out, n),
+            n,
+        );
     }
 
     pub fn softplus(client: &Client, x: &Handle, out: &Handle, n: usize) {
         let (count, block) = grid(n);
-        
-            softplus_k::launch(client, count, block, arg(x, n), arg(out, n), n);
-        
+
+        softplus_k::launch(client, count, block, arg(x, n), arg(out, n), n);
     }
 }
 

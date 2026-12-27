@@ -4084,8 +4084,6 @@ version = "0.1.0"
 dependencies = [
  "hf-chat-template",
  "hoshino-gguf",
- "minijinja",
- "minijinja-contrib",
  "serde",
  "serde_json",
 ]

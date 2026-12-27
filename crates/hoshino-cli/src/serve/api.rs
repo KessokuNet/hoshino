@@ -529,6 +529,9 @@ struct ChatRequest {
     reasoning_budget: Option<u64>,
     #[serde(default)]
     thinking_budget: Option<u64>,
+    /// OpenAI tool definitions; the model's own chat template renders them.
+    #[serde(default)]
+    tools: Option<Vec<Value>>,
     #[serde(flatten)]
     sampling: SamplingFields,
 }
@@ -545,13 +548,14 @@ async fn chat(
     let thinking = resolve_thinking(req.enable_thinking, effort.as_deref())?;
     let prompt = model
         .template
-        .render_with(
+        .render_tools(
             &req.messages,
             true,
             thinking,
             effort.as_deref(),
             &model.tokenizer.bos_token(),
             &model.tokenizer.eos_token(),
+            req.tools.as_deref().unwrap_or(&[]),
         )
         .map_err(ApiError::invalid)?;
     let ids = encode(&model, &prompt)?;
@@ -583,6 +587,11 @@ async fn chat(
         )))
     } else {
         let out = collect(&model, rx, &cancel, &stops, prepared.thinking).await?;
+        let finish = if out.tool_calls.is_empty() {
+            stop_reason_str(out.stop)
+        } else {
+            "tool_calls"
+        };
         Ok(Json(json!({
             "id": "chatcmpl-hoshino",
             "object": "chat.completion",
@@ -590,7 +599,7 @@ async fn chat(
             "choices": [{
                 "index": 0,
                 "message": assistant_message(&out),
-                "finish_reason": stop_reason_str(out.stop),
+                "finish_reason": finish,
             }],
             "usage": usage(out.prompt_tokens, out.gen_tokens),
         }))
@@ -688,20 +697,33 @@ struct Collected {
     ids: Vec<u32>,
     text: String,
     reasoning: Option<String>,
+    tool_calls: Vec<(String, String)>,
     stop: StopReason,
     prompt_tokens: usize,
     gen_tokens: usize,
 }
 
 fn assistant_message(out: &Collected) -> Value {
-    match &out.reasoning {
-        Some(reasoning) => json!({
-            "role": "assistant",
-            "content": out.text,
-            "reasoning_content": reasoning,
-        }),
-        None => json!({"role": "assistant", "content": out.text}),
+    let mut msg = json!({"role": "assistant", "content": out.text});
+    if let Some(reasoning) = &out.reasoning {
+        msg["reasoning_content"] = json!(reasoning);
     }
+    if !out.tool_calls.is_empty() {
+        let calls: Vec<Value> = out
+            .tool_calls
+            .iter()
+            .enumerate()
+            .map(|(i, (name, arguments))| {
+                json!({
+                    "id": format!("call_{i}"),
+                    "type": "function",
+                    "function": {"name": name, "arguments": arguments},
+                })
+            })
+            .collect();
+        msg["tool_calls"] = json!(calls);
+    }
+    msg
 }
 
 async fn collect(
@@ -713,6 +735,17 @@ async fn collect(
 ) -> Result<Collected, ApiError> {
     let mut ids = Vec::new();
     let mut closed = false;
+    let mut parser = hoshino_chat::ChatStream::new(stops.to_vec(), thinking);
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let mut tool_calls = Vec::new();
+    let mut on_delta = |d: hoshino_chat::Delta| match d {
+        hoshino_chat::Delta::Reasoning(r) => reasoning.push_str(&r),
+        hoshino_chat::Delta::Content(c) => text.push_str(&c),
+        hoshino_chat::Delta::ToolCall { name, arguments } => {
+            tool_calls.push((name, arguments));
+        }
+    };
     while let Some(ev) = rx.recv().await {
         match ev {
             TokenEvent::Token(t) => {
@@ -721,7 +754,14 @@ async fn collect(
                 }
                 ids.push(t);
                 let raw = model.tokenizer.decode(&ids);
-                if visible_parts(&raw, stops, thinking).stop {
+                let prev = parser.raw().len();
+                if raw.len() > prev {
+                    parser.push(&raw[prev..], &mut on_delta);
+                }
+                if stops
+                    .iter()
+                    .any(|s| !s.is_empty() && parser.raw().contains(s))
+                {
                     closed = true;
                     cancel.store(true, Ordering::Relaxed);
                 }
@@ -732,18 +772,19 @@ async fn collect(
                 ..
             } => {
                 let raw = model.tokenizer.decode(&ids);
-                let parts = visible_parts(&raw, stops, thinking);
-                let stop = if parts.stop { StopReason::Eos } else { stop };
-                let (text, reasoning) = if thinking {
-                    (parts.content, Some(parts.reasoning))
-                } else {
-                    (parts.content, None)
-                };
+                let prev = parser.raw().len();
+                if raw.len() > prev {
+                    parser.push(&raw[prev..], &mut on_delta);
+                }
+                parser.finish(&mut on_delta);
+                let stop = if closed { StopReason::Eos } else { stop };
+                let reasoning = if thinking { Some(reasoning) } else { None };
                 return Ok(Collected {
                     gen_tokens: ids.len(),
                     ids,
                     text,
                     reasoning,
+                    tool_calls,
                     stop,
                     prompt_tokens,
                 });
@@ -994,15 +1035,28 @@ fn chat_stream(
                     TokenEvent::Token(t) => {
                         ids.push(t);
                         let raw = model.tokenizer.decode(&ids);
-                        let parts = visible_parts(&raw, &stops, thinking);
-                        if parts.stop {
+                        let mut parser = hoshino_chat::ChatStream::new(stops.clone(), thinking);
+                        let mut new_r = String::new();
+                        let mut new_c = String::new();
+                        {
+                            let mut cb = |d: hoshino_chat::Delta| match d {
+                                hoshino_chat::Delta::Reasoning(x) => new_r.push_str(&x),
+                                hoshino_chat::Delta::Content(x) => new_c.push_str(&x),
+                                hoshino_chat::Delta::ToolCall { .. } => {}
+                            };
+                            parser.push(&raw, &mut cb);
+                        }
+                        if stops
+                            .iter()
+                            .any(|s| !s.is_empty() && raw.contains(s.as_str()))
+                        {
                             closed = true;
                             cancel.store(true, Ordering::Relaxed);
                         }
-                        let reasoning = suffix_delta(&sent_reasoning, &parts.reasoning);
-                        let content = suffix_delta(&sent_content, &parts.content);
-                        sent_reasoning = parts.reasoning;
-                        sent_content = parts.content;
+                        let reasoning = suffix_delta(&sent_reasoning, &new_r);
+                        let content = suffix_delta(&sent_content, &new_c);
+                        sent_reasoning = new_r;
+                        sent_content = new_c;
                         if !reasoning.is_empty() {
                             pending.push_back(chat_event(
                                 &model.id,
@@ -1020,6 +1074,31 @@ fn chat_stream(
                     }
                     TokenEvent::Done { stop, .. } => {
                         let stop = if closed { StopReason::Eos } else { stop };
+                        let raw = model.tokenizer.decode(&ids);
+                        let mut parser = hoshino_chat::ChatStream::new(stops.clone(), thinking);
+                        let mut calls: Vec<(String, String)> = Vec::new();
+                        {
+                            let mut cb = |d: hoshino_chat::Delta| match d {
+                                hoshino_chat::Delta::ToolCall { name, arguments } => {
+                                    calls.push((name, arguments))
+                                }
+                                _ => {}
+                            };
+                            parser.push(&raw, &mut cb);
+                            parser.finish(&mut cb);
+                        }
+                        for (i, (name, arguments)) in calls.iter().enumerate() {
+                            pending.push_back(chat_event(
+                                &model.id,
+                                &json!({"tool_calls": [{
+                                    "index": i,
+                                    "id": format!("call_{i}"),
+                                    "type": "function",
+                                    "function": {"name": name, "arguments": arguments},
+                                }]}),
+                                None,
+                            ));
+                        }
                         pending.push_back(chat_event(
                             &model.id,
                             &json!({}),
@@ -1132,6 +1211,7 @@ mod tests {
             path: PathBuf::from("/models/test-model.gguf"),
             tokenizer: Arc::new(PromptTokenizer::from_json(TINY_TOKENIZER).unwrap()),
             template: Arc::new(ChatTemplate::new("{{ messages|length }}".into()).unwrap()),
+            eos_token: "</s>".into(),
             fim: None,
         });
         let mut contexts = HashMap::new();
