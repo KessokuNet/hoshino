@@ -103,6 +103,50 @@ impl GdnState {
     }
 }
 
+/// The recurrent state of one layer, kept on the device between tokens.
+///
+/// One step reads and writes the ring and the delta matrix every token, so
+/// keeping a host copy would cost two uploads and two readbacks per recurrent
+/// layer. The host mirror only moves for a prefix snapshot or restore.
+pub struct GdnDevState {
+    ring: backend::Tensor<1>,
+    s: backend::Tensor<1>,
+}
+
+impl GdnDevState {
+    pub fn new(w: &GdnWeights) -> Self {
+        let device = backend::vulkan_device();
+        let ring_n = w.conv_kernel * w.conv_channels();
+        let s_n = w.n_v_heads * w.gdn_dim * w.gdn_dim;
+        Self {
+            ring: backend::zero(backend::alloc_f32(&device, ring_n), ring_n),
+            s: backend::zero(backend::alloc_f32(&device, s_n), s_n),
+        }
+    }
+
+    /// The host mirror, for a prefix snapshot. This reads back, so it runs
+    /// only when one is stored.
+    pub fn to_host(&self, w: &GdnWeights) -> Result<GdnState, String> {
+        Ok(GdnState {
+            ring: backend::read_f32(&self.ring, w.conv_kernel * w.conv_channels())?,
+            s: backend::read_f32(&self.s, w.n_v_heads * w.gdn_dim * w.gdn_dim)?,
+        })
+    }
+
+    /// Replace the state from a host mirror, for a prefix restore.
+    pub fn from_host(&mut self, w: &GdnWeights, st: &GdnState) -> Result<(), String> {
+        if st.ring.len() != w.conv_kernel * w.conv_channels()
+            || st.s.len() != w.n_v_heads * w.gdn_dim * w.gdn_dim
+        {
+            return Err("the DeltaNet state does not match this layer".into());
+        }
+        let device = backend::vulkan_device();
+        self.ring = backend::upload_f32(&device, &st.ring);
+        self.s = backend::upload_f32(&device, &st.s);
+        Ok(())
+    }
+}
+
 /// What one token produces before the projection back to the residual.
 #[derive(Debug, Clone)]
 pub struct GdnOut {
@@ -161,42 +205,46 @@ pub fn gdn_block(
     Ok(GdnOut { y: proj })
 }
 
-/// The same block on the device. The convolution kernel is four taps, which is
-/// this file's kernel; a different width is refused rather than run on the host.
+/// The same block on the device, over a device-resident input, leaving the
+/// state on the device and the projected output there for the caller.
+///
+/// The convolution kernel is four taps, which is this file's kernel; a
+/// different width is refused rather than run on the host.
 ///
 /// Query and key are padded out to the value width because the step kernel
 /// declares both buffers that long. The lanes past the key heads are never read.
 #[tracing::instrument(skip_all, fields(pos))]
-pub fn gdn_block_device(
-    x: &[f32],
+pub fn gdn_block_tensor(
+    x_t: &backend::Tensor<1>,
     w: &GdnWeights,
-    st: &mut GdnState,
+    st: &mut GdnDevState,
     pos: usize,
     act: GateAct,
     dense: &mut DenseCache,
-) -> Result<GdnOut, String> {
-    let (channels, key_dim, value_dim) = geometry(x, w)?;
+) -> Result<backend::Tensor<1>, String> {
+    let (channels, key_dim, value_dim) = geometry_width(x_t.dims()[0], w)?;
     if w.conv_kernel != 4 {
         return Err(format!(
             "the device convolution is four taps, this layer has {}",
             w.conv_kernel
         ));
     }
-    if st.ring.len() != 4 * channels || st.s.len() != w.n_v_heads * w.gdn_dim * w.gdn_dim {
+    if st.ring.dims()[0] != 4 * channels
+        || st.s.dims()[0] != w.n_v_heads * w.gdn_dim * w.gdn_dim
+    {
         return Err("the DeltaNet state does not match this layer".into());
     }
 
     let device = backend::vulkan_device();
     let ys = backend::upload_f32(&device, &[0.0]);
-    let x_t = backend::upload_f32(&device, x);
-    let conv_in = f32_matvec(&device, dense, &ys, &w.conv_rows, &x_t, channels, w.n_embd);
-    let z = f32_matvec(&device, dense, &ys, &w.gate_rows, &x_t, value_dim, w.n_embd);
+    let conv_in = f32_matvec(&device, dense, &ys, &w.conv_rows, x_t, channels, w.n_embd);
+    let z = f32_matvec(&device, dense, &ys, &w.gate_rows, x_t, value_dim, w.n_embd);
     let beta_in = f32_matvec(
         &device,
         dense,
         &ys,
         &w.beta_rows,
-        &x_t,
+        x_t,
         w.time_step_rank,
         w.n_embd,
     );
@@ -205,14 +253,14 @@ pub fn gdn_block_device(
         dense,
         &ys,
         &w.alpha_rows,
-        &x_t,
+        x_t,
         w.time_step_rank,
         w.n_embd,
     );
 
     let (q, k, v, ring) = backend::conv1d_silu(
         conv_in,
-        backend::upload_f32(&device, &st.ring),
+        st.ring.clone(),
         dense.get(&device, &w.conv),
         backend::alloc_f32(&device, key_dim),
         backend::alloc_f32(&device, key_dim),
@@ -254,7 +302,7 @@ pub fn gdn_block_device(
         q_pad,
         k_pad,
         v,
-        backend::upload_f32(&device, &st.s),
+        st.s.clone(),
         backend::alloc_f32(&device, value_dim),
         decay,
         beta,
@@ -279,17 +327,40 @@ pub fn gdn_block_device(
     );
     let proj = f32_matvec(&device, dense, &ys, &w.ssm_out, &normed, w.n_embd, value_dim);
 
-    st.ring = backend::read_f32(&ring, st.ring.len())?;
-    st.s = backend::read_f32(&state, st.s.len())?;
+    st.ring = ring;
+    st.s = state;
+    Ok(proj)
+}
+
+/// The host-state wrapper around [`gdn_block_tensor`]: upload the input, run
+/// the block, then read the state back so a host caller sees it updated.
+#[tracing::instrument(skip_all, fields(pos))]
+pub fn gdn_block_device(
+    x: &[f32],
+    w: &GdnWeights,
+    st: &mut GdnState,
+    pos: usize,
+    act: GateAct,
+    dense: &mut DenseCache,
+) -> Result<GdnOut, String> {
+    let device = backend::vulkan_device();
+    let mut dev = GdnDevState::new(w);
+    dev.from_host(w, st)?;
+    let x_t = backend::upload_f32(&device, x);
+    let proj = gdn_block_tensor(&x_t, w, &mut dev, pos, act, dense)?;
+    *st = dev.to_host(w)?;
     let y = backend::read_f32(&proj, w.n_embd)?;
     Ok(GdnOut { y })
 }
 
 fn geometry(x: &[f32], w: &GdnWeights) -> Result<(usize, usize, usize), String> {
-    if x.len() != w.n_embd {
+    geometry_width(x.len(), w)
+}
+
+fn geometry_width(len: usize, w: &GdnWeights) -> Result<(usize, usize, usize), String> {
+    if len != w.n_embd {
         return Err(format!(
-            "DeltaNet input is {} wide, the block reads {}",
-            x.len(),
+            "DeltaNet input is {len} wide, the block reads {}",
             w.n_embd
         ));
     }

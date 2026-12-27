@@ -16,7 +16,7 @@
 //! scores its indexer key-pools and attends the top pools plus the incomplete
 //! tail; under the budget that is every cached token.
 
-use crate::arch::delta::{GateAct, GdnState, GdnWeights, gdn_block_device};
+use crate::arch::delta::{GateAct, GdnDevState, GdnState, GdnWeights, gdn_block_tensor};
 use std::sync::Arc;
 use crate::arch::dense::{Dense, DenseCache};
 use crate::arch::hc::{HcMix, combine, mix_device};
@@ -190,7 +190,7 @@ impl KvCache {
 }
 
 pub struct TrunkState {
-    gdn: Vec<Option<GdnState>>,
+    gdn: Vec<Option<GdnDevState>>,
     /// Paged keys and values, one cache per trunk layer. Recurrent layers
     /// stay empty.
     kv: Vec<KvCache>,
@@ -216,7 +216,7 @@ impl TrunkState {
             gdn: model
                 .gdn
                 .iter()
-                .map(|w| w.as_ref().map(GdnState::new))
+                .map(|w| w.as_ref().map(GdnDevState::new))
                 .collect(),
             kv: (0..model.hp.trunk_layers())
                 .map(|_| KvCache::new(model.hp.kv_rows()))
@@ -495,7 +495,10 @@ impl Trunk {
             let st = state.gdn[layer]
                 .as_mut()
                 .expect("a recurrent layer has its state");
-            gdn_block_device(&attn.dst, w, st, pos, GateAct::Sigmoid, &mut self.dense)?.y
+            let device = backend::vulkan_device();
+            let x_t = backend::upload_f32(&device, &attn.dst);
+            let proj = gdn_block_tensor(&x_t, w, st, pos, GateAct::Sigmoid, &mut self.dense)?;
+            backend::read_f32(&proj, self.hp.n_embd)?
         } else {
             let w = self.attn[layer]
                 .as_ref()
@@ -1247,7 +1250,7 @@ fn take_prefix(
     };
     let (n, snap) = found?;
     let trunk = arch.trunk.as_ref()?;
-    if let Err(e) = write_prefix(state, &trunk.hp, &snap, ids) {
+    if let Err(e) = write_prefix(state, &trunk.hp, &trunk.gdn, &snap, ids) {
         tracing::warn!(error = %e, "prefix restore failed");
         *state = TrunkState::new(trunk);
         return None;
@@ -1266,7 +1269,8 @@ fn store_boundary(arch: &mut Qwen4expArch, state: &TrunkState, ids: &[u32], n: u
     let Some(cache) = arch.prefix.as_mut() else {
         return;
     };
-    let capture = match capture_prefix(state, n, token) {
+    let trunk = arch.trunk.as_ref().expect("arch not set up");
+    let capture = match capture_prefix(state, &trunk.gdn, n, token) {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(error = %e, "prefix capture failed");
@@ -1278,6 +1282,7 @@ fn store_boundary(arch: &mut Qwen4expArch, state: &TrunkState, ids: &[u32], n: u
 
 fn capture_prefix(
     state: &TrunkState,
+    gdn_w: &[Option<GdnWeights>],
     n_tokens: usize,
     token: u32,
 ) -> Result<crate::prefix::Capture, String> {
@@ -1295,8 +1300,13 @@ fn capture_prefix(
     let mut conv = Vec::new();
     for (layer, st) in state.gdn.iter().enumerate() {
         if let Some(st) = st {
-            gdn.push((layer, st.s.clone()));
-            conv.push((layer, st.ring.clone()));
+            let w = gdn_w
+                .get(layer)
+                .and_then(|w| w.as_ref())
+                .ok_or_else(|| format!("recurrent layer {layer} has no weights"))?;
+            let host = st.to_host(w)?;
+            gdn.push((layer, host.s));
+            conv.push((layer, host.ring));
         }
     }
     let mut idx_k = Vec::new();
@@ -1336,6 +1346,7 @@ fn capture_prefix(
 fn write_prefix(
     state: &mut TrunkState,
     hp: &Hparams,
+    gdn_w: &[Option<GdnWeights>],
     snap: &crate::prefix::Snapshot,
     ids: &[u32],
 ) -> Result<(), String> {
@@ -1351,11 +1362,14 @@ fn write_prefix(
             let st = state.gdn[layer]
                 .as_mut()
                 .ok_or_else(|| format!("recurrent layer {layer} has no state"))?;
-            if s.len() != st.s.len() || ring.len() != st.ring.len() {
+            let w = gdn_w
+                .get(layer)
+                .and_then(|w| w.as_ref())
+                .ok_or_else(|| format!("recurrent layer {layer} has no weights"))?;
+            let snapshot = GdnState { ring, s };
+            if st.from_host(w, &snapshot).is_err() {
                 return Err(format!("gdn layer {layer} length"));
             }
-            st.s.clone_from(&s);
-            st.ring.clone_from(&ring);
         } else {
             let k = snap.kv_k(layer)?;
             let v = snap.kv_v(layer)?;
@@ -1439,7 +1453,7 @@ mod tests {
             idx_k: vec![vec![0.5; 8]],
             idx_pos: vec![vec![0, 1]],
         };
-        let cap = capture_prefix(&state, 2, 11).unwrap();
+        let cap = capture_prefix(&state, &[], 2, 11).unwrap();
         let snap = cap.snapshot(crate::prefix::KvDtype::F32).unwrap();
         let back = crate::prefix::decode(&crate::prefix::encode(&snap)).unwrap();
         let mut fresh = TrunkState {
@@ -1450,7 +1464,7 @@ mod tests {
             idx_k: vec![Vec::new()],
             idx_pos: vec![Vec::new()],
         };
-        write_prefix(&mut fresh, &hp, &back, &[9, 10]).unwrap();
+        write_prefix(&mut fresh, &hp, &[], &back, &[9, 10]).unwrap();
         assert_eq!(fresh.kv[0].flat(), state.kv[0].flat());
         assert_eq!(fresh.idx_k, state.idx_k);
         assert_eq!(fresh.idx_pos, state.idx_pos);
