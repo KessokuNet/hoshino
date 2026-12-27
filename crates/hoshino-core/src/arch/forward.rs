@@ -314,11 +314,20 @@ fn cpu_expert_layers() -> usize {
         .unwrap_or(DEFAULT_CPU_EXPERT_LAYERS)
 }
 
+/// Total arena budget across chunks. Default 2 GiB: the 1 GiB arena held
+/// ~2.3k slots and hit only ~62% on GSQ ctx128; 2 GiB gives ~4.7k slots and
+/// ~85%, and the chunked layout lets a 3 GiB setting work where the old
+/// single-buffer arena panicked. Clamped to 4 GiB so a bad env value cannot
+/// exhaust VRAM; chunks stop growing at that cap instead of failing.
+const DEFAULT_ARENA_BYTES: usize = 2 << 30;
+const MAX_ARENA_BYTES: usize = 4 << 30;
+
 fn arena_budget_bytes() -> usize {
     std::env::var("HOSHINO_ARENA_BYTES")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or(1 << 30)
+        .unwrap_or(DEFAULT_ARENA_BYTES)
+        .min(MAX_ARENA_BYTES)
 }
 
 impl Trunk {
@@ -408,10 +417,9 @@ impl Trunk {
             ));
         }
         // Packed dense weights leave most of the 8 GB card free for expert
-        // slices, so the cache can hold several routes' worth of hot experts
-        // instead of one.
-        // The arena is capped in bytes: a codec whose slice is 450 KB would
-        // otherwise ask for 2.16 GB in one buffer and fail.
+        // slices, so the cache holds as many routes as the budget buys. The
+        // arena chunks its slots across 256 MiB buffers, so the budget is a
+        // total, not one allocation.
         let arena_budget_bytes = arena_budget_bytes();
         let expert_byte_slots = hp.n_expert_used * 3 * layers * 32;
         let slot_bytes = banks
@@ -425,9 +433,7 @@ impl Trunk {
             })
             .max()
             .unwrap_or(4);
-        let expert_slots = (arena_budget_bytes / slot_bytes.max(4))
-            .max(1)
-            .min(hp.n_expert_used * 3 * layers * 5);
+        let expert_slots = (arena_budget_bytes / slot_bytes.max(4)).max(1);
         let head = Head::load(file, hp.n_embd)?;
         let head_dev = head.to_device(&backend::vulkan_device())?;
         let mut experts = ExpertArena::new(&backend::vulkan_device(), slot_bytes, expert_slots);
