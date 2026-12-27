@@ -473,6 +473,20 @@ impl MoeBanks {
         self.up.prefetch(experts)?;
         self.down.prefetch(experts)
     }
+
+    /// Pin a route's pages so the next token's faults on the same experts
+    /// stay in RAM. `MLOCK_ONFAULT` charges at fault time; with the 8 MiB
+    /// soft `RLIMIT_MEMLOCK` on this host only a handful of slices fit per
+    /// process before the kernel refuses, so callers pin opportunistically
+    /// and ignore refusals, Magnitude-style `least_records` floor logic
+    /// shrunk to one route. Unpinned experts keep the fault path.
+    pub fn pin_route(&self, experts: &[usize]) {
+        for bank in [&self.gate, &self.up, &self.down] {
+            for &expert in experts {
+                let _ = bank.pin(expert);
+            }
+        }
+    }
 }
 
 /// One block's FFN: shared expert plus the weighted routed experts.
@@ -634,6 +648,7 @@ pub fn moe_ffn_device(
         weight: f32,
     }
     let mut resolved: Vec<Resolved> = Vec::with_capacity(r.experts.len());
+    banks.pin_route(&r.experts);
     // Prefetch overlaps the fault-in with the shared-expert launches queued
     // above (the dwell after `route()`), instead of stalling before them.
     // Magnitude orders it the same way: issue the transfer hint, then queue
