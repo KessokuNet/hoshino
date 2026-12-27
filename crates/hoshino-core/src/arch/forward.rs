@@ -21,7 +21,7 @@ use std::sync::Arc;
 use crate::arch::dense::{Dense, DenseCache};
 use crate::arch::hc::{HcMix, combine_tensor, mix_tensor};
 use crate::arch::head::{DeviceHead, Head};
-use crate::arch::moe::{ExpertArena, KeyCache, MoeBanks, MoeWeights, moe_ffn_device};
+use crate::arch::moe::{ExpertArena, KeyCache, MoeBanks, MoeWeights, moe_ffn, moe_ffn_device};
 use crate::arch::ple::Ple;
 use crate::arch::qwen4exp::Hparams;
 use hoshino_gguf::loader::GgufFile;
@@ -294,6 +294,23 @@ pub struct Trunk {
     /// Packed expert slices kept in host RAM, so a routed expert that left
     /// the VRAM cache is uploaded instead of read from a slow disk again.
     expert_bytes: KeyCache<Arc<Vec<u8>>>,
+    /// Layers below this count compute their routed experts on the host
+    /// from the mapped file pages; the rest stay on the device.
+    cpu_expert_layers: usize,
+}
+
+/// First N trunk layers compute their routed experts on the host from the
+/// mapped file pages; the rest stay on the device. The default is sized
+/// for the 8 GB card: the GSQ expert projections total ~11.5 GB, and the
+/// layers from 30 up hold ~3.5 GB, which with the dense weights, head and
+/// KV already resident fits the card.
+const DEFAULT_CPU_EXPERT_LAYERS: usize = 30;
+
+fn cpu_expert_layers() -> usize {
+    std::env::var("HOSHINO_CPU_EXPERT_LAYERS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(DEFAULT_CPU_EXPERT_LAYERS)
 }
 
 impl Trunk {
@@ -301,6 +318,12 @@ impl Trunk {
     pub fn load(file: &GgufFile) -> Result<Self, String> {
         let hp = Hparams::from_gguf(file)?;
         let layers = hp.trunk_layers();
+        let cpu_expert_layers = cpu_expert_layers().min(layers);
+        tracing::info!(
+            cpu_expert_layers,
+            trunk_layers = layers,
+            "static expert placement: layers below the split compute on the host from mapped pages"
+        );
 
         let emb_info = file
             .tensor("token_embd.weight")
@@ -416,6 +439,7 @@ impl Trunk {
             indexer,
             experts: ExpertArena::new(&backend::vulkan_device(), slot_bytes, expert_slots),
             expert_bytes: KeyCache::new(expert_byte_slots),
+            cpu_expert_layers,
         })
     }
 
@@ -541,16 +565,24 @@ impl Trunk {
         let (ffn_dst, ffn_inject) = mix_tensor(&res_t, &self.hc_ffn[layer], &mut self.dense)?;
         let ffn_inject = ffn_inject.expect("a block mixer has inject rows");
         let n_used = self.hp.n_expert_used;
-        let sub = moe_ffn_device(
-            &ffn_dst,
-            &self.moe[layer],
-            &self.banks[layer],
-            n_used,
-            layer,
-            &mut self.experts,
-            &mut self.expert_bytes,
-            &mut self.dense,
-        )?;
+        let sub = if layer < self.cpu_expert_layers {
+            // Host-resident layers compute their routed experts on the host
+            // from the mapped file pages: no arena slot, no upload.
+            let x = backend::read_f32(&ffn_dst, self.moe[layer].n_embd)?;
+            let out = moe_ffn(&x, &self.moe[layer], &self.banks[layer], n_used)?;
+            backend::upload_f32(&device, &out)
+        } else {
+            moe_ffn_device(
+                &ffn_dst,
+                &self.moe[layer],
+                &self.banks[layer],
+                n_used,
+                layer,
+                &mut self.experts,
+                &mut self.expert_bytes,
+                &mut self.dense,
+            )?
+        };
         Ok(combine_tensor(
             res_t,
             &sub,
