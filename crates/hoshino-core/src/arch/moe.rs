@@ -664,7 +664,10 @@ pub fn moe_ffn_device(
     let (sel_t, wt_t) = backend::arena_views_2k(&packed, n_used);
     let (sel_t, wt_t) = backend::routed_topk(router_t, sel_t, wt_t, w.n_expert, n_used);
     let _ = (sel_t, wt_t);
-    let both = backend::read_f32(&packed, 2 * n_used)?;
+    let both = {
+        let _s = tracing::debug_span!("moe_route_sync").entered();
+        backend::read_f32(&packed, 2 * n_used)?
+    };
     let sel: Vec<f32> = both[..n_used].to_vec();
     let wt: Vec<f32> = both[n_used..].to_vec();
     let r = if wt.iter().all(|v| v.is_finite() && *v > 0.0) {
