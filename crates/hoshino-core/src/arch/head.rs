@@ -253,7 +253,8 @@ impl Head {
     /// A half is one packed matvec. The permutation only gathers the two
     /// result vectors into vocabulary order, which is a few hundred thousand
     /// indices and stays here. A packed activation is Q8, so the result is
-    /// not bit-identical to [`Self::logits`].
+    /// not bit-identical to [`Self::logits`]. EQ halves run through the EQ
+    /// matvec; their companion scales multiply the result during the gather.
     pub fn logits_device(
         &self,
         x: &[f32],
@@ -265,11 +266,6 @@ impl Head {
                 self.n_embd,
                 x.len()
             ));
-        }
-        // The trellis codecs have no device word. The dot is the same one the
-        // host head already does, one row at a time.
-        if is_trellis(self.lo.kind) || is_trellis(self.hi.kind) {
-            return self.logits(x);
         }
         let device = backend::vulkan_device();
         let x_t = backend::upload_f32(&device, x);
@@ -288,23 +284,25 @@ impl Head {
         for (v, &src) in self.perm.iter().enumerate() {
             let src = src as usize;
             out[v] = if src < self.lo.rows {
-                lo[src]
+                lo[src] * scaled_by(&self.lo, src)
             } else {
-                hi[src - self.lo.rows]
+                let row = src - self.lo.rows;
+                hi[row] * scaled_by(&self.hi, row)
             };
         }
         Ok(out)
     }
 }
 
+/// The companion multiplier for one stored row.
+fn scaled_by(half: &HeadHalf, row: usize) -> f32 {
+    half.tensor_scale * half.row_scale.get(row).copied().unwrap_or(1.0)
+}
+
 /// The two head halves resident on the device.
 pub struct DeviceHead {
     lo: backend::Tensor<1>,
     hi: backend::Tensor<1>,
-}
-
-fn is_trellis(kind: u32) -> bool {
-    (10101..=10108).contains(&kind)
 }
 
 fn quantize(
@@ -421,6 +419,52 @@ mod tests {
             let at = row * half.row_bytes;
             let weights =
                 dequant_row(half.kind, &half.bytes[at..at + half.row_bytes], n_embd).unwrap();
+            let abs: f32 = weights.iter().zip(&x).map(|(w, a)| (w * a).abs()).sum();
+            assert!(
+                (g - want).abs() <= 2e-3 * abs.max(1.0),
+                "entry {v}: device {g} vs host {want}"
+            );
+        }
+    }
+
+    /// An EQ head half runs through the packed EQ matvec on the device, and
+    /// the companion scales still multiply the gathered logits.
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn device_eq_head_applies_companion_scales() {
+        let n_embd = 512usize;
+        let row_bytes = n_embd / 256 * 35;
+        let mut bytes = Vec::new();
+        for r in 0..2 {
+            for b in 0..n_embd / 256 {
+                let mut blk: Vec<u8> = (0..35)
+                    .map(|i| ((i * 17 + 3 + r * 7 + b * 5) & 0xff) as u8)
+                    .collect();
+                blk[0] = 0x38;
+                bytes.extend_from_slice(&blk);
+            }
+        }
+        let head = Head {
+            lo: HeadHalf {
+                bytes,
+                kind: hoshino_num::ggml::EQ1,
+                rows: 2,
+                row_bytes,
+                n_embd,
+                tensor_scale: 0.5,
+                row_scale: vec![0.5, 2.0],
+            },
+            hi: HeadHalf::empty(n_embd),
+            perm: vec![1, 0],
+            n_embd,
+        };
+        let x: Vec<f32> = (0..n_embd).map(|i| i as f32 * 0.01 - 1.3).collect();
+        let host = head.logits(&x).unwrap();
+        let dev = head.to_device(&backend::vulkan_device()).unwrap();
+        let device = head.logits_device(&x, &dev).unwrap();
+        for (v, (g, want)) in device.iter().zip(&host).enumerate() {
+            let (half, row) = head.source(v).unwrap();
+            let weights = half.row(row).unwrap();
             let abs: f32 = weights.iter().zip(&x).map(|(w, a)| (w * a).abs()).sum();
             assert!(
                 (g - want).abs() <= 2e-3 * abs.max(1.0),
