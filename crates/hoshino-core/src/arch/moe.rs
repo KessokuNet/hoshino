@@ -26,11 +26,13 @@ pub type ExpertKey = (usize, usize, usize);
 ///
 /// A decode step asks for the same eight experts again. The first request
 /// uploads the packed bytes; a later one reuses the device tensor. `cap` is
-/// how many slices stay. Past that the oldest leaves.
+/// how many slices stay. Past that the oldest leaves. Recency is a monotonic
+/// tick per entry: a hit only bumps its tick, so the lookup path is O(1)
+/// instead of scanning an order list of every resident slice.
 pub struct KeyCache<T> {
     cap: usize,
-    order: VecDeque<ExpertKey>,
-    map: HashMap<ExpertKey, T>,
+    map: HashMap<ExpertKey, (T, u64)>,
+    clock: u64,
     lookups: u64,
     hits: u64,
 }
@@ -39,8 +41,8 @@ impl<T: Clone> KeyCache<T> {
     pub fn new(cap: usize) -> Self {
         Self {
             cap,
-            order: VecDeque::new(),
             map: HashMap::new(),
+            clock: 0,
             lookups: 0,
             hits: 0,
         }
@@ -67,38 +69,39 @@ impl<T: Clone> KeyCache<T> {
     /// The resident tensor, or `None` when this key has to be uploaded.
     pub fn get(&mut self, key: ExpertKey) -> Option<T> {
         self.lookups += 1;
-        if !self.map.contains_key(&key) {
-            return None;
-        }
+        self.clock += 1;
+        let entry = self.map.get_mut(&key)?;
+        entry.1 = self.clock;
         self.hits += 1;
-        self.order.retain(|k| *k != key);
-        self.order.push_back(key);
-        self.map.get(&key).cloned()
+        Some(entry.0.clone())
     }
 
     pub fn insert(&mut self, key: ExpertKey, value: T) {
         if self.cap == 0 {
             return;
         }
-        if self.map.contains_key(&key) {
-            self.map.insert(key, value);
+        self.clock += 1;
+        if let Some(entry) = self.map.get_mut(&key) {
+            entry.0 = value;
+            entry.1 = self.clock;
             return;
         }
         while self.map.len() >= self.cap {
-            let Some(old) = self.order.pop_front() else {
+            if self.pop_lru().is_none() {
                 break;
-            };
-            self.map.remove(&old);
+            }
         }
-        self.order.push_back(key);
-        self.map.insert(key, value);
+        self.map.insert(key, (value, self.clock));
     }
 
     /// Remove and return the least-recently-used entry.
     pub fn pop_lru(&mut self) -> Option<(ExpertKey, T)> {
-        let key = self.order.pop_front()?;
-        let value = self.map.remove(&key)?;
-        Some((key, value))
+        let key = *self
+            .map
+            .iter()
+            .min_by_key(|(_, (_, tick))| *tick)
+            .map(|(k, _)| k)?;
+        self.map.remove(&key).map(|(v, _)| (key, v))
     }
 }
 
@@ -106,15 +109,12 @@ impl<T: Clone> KeyCache<T> {
 ///
 /// A miss writes the packed bytes into a slot of one long-lived buffer instead
 /// of allocating a new tensor and compiling a fresh upload pipeline per
-/// expert. The slots are reused in LRU order. The arena is chunked: each chunk
-/// is its own tensor, at most `CHUNK_TARGET_BYTES`, because one cube buffer
-/// above ~2 GB fails to allocate on this card (a 3 GiB arena panicked at
-/// 2,162,707,200 B as a single allocation). Slots never straddle chunks.
-/// A chunk is one tensor; the cube backend refuses a single allocation above
-/// 2 GiB (a 3 GiB arena panicked at 2,162,707,200 B), so chunks stop just
-/// under that. The default 2 GiB budget fits in one chunk, which lets the
-/// batched expert matvec take the whole arena as one buffer; larger budgets
-/// split into multiple chunks.
+/// expert. The slots are reused in LRU order. A chunk is one tensor and the
+/// cube backend refuses a single allocation above 2 GiB (a 3 GiB arena
+/// panicked at 2,162,707,200 B), so a chunk stops just under that limit. The
+/// default 2 GiB budget fits in one chunk, which lets the batched expert
+/// matvec take the whole arena as one buffer; larger budgets split into
+/// multiple chunks.
 const CHUNK_TARGET_BYTES: usize = (1 << 31) - 4096;
 
 pub struct ExpertArena {
