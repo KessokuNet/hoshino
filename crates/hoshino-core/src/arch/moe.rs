@@ -534,47 +534,83 @@ pub fn moe_ffn_device(
 
     let (shared, glyph) = shared_expert_launch(&device, dense, &ys, x_t, w);
     let (qx, qs) = q8(&device, x_t, w.n_embd)?;
-    let mut routed = backend::zero(backend::alloc_f32(&device, w.n_embd), w.n_embd);
+    // Resolve every expert weight (and thus every arena upload) before any
+    // matvec is launched, so the uploads drain in one batch instead of
+    // stalling the queue between kernels.
+    struct Resolved {
+        gate_kind: u32,
+        gate_w: backend::Tensor<1>,
+        gate_rows: usize,
+        gate_cols: usize,
+        up_kind: u32,
+        up_w: backend::Tensor<1>,
+        up_rows: usize,
+        up_cols: usize,
+        down_kind: u32,
+        down_w: backend::Tensor<1>,
+        down_rows: usize,
+        down_cols: usize,
+        weight: f32,
+    }
+    let mut resolved: Vec<Resolved> = Vec::with_capacity(r.experts.len());
     for (&expert, &weight) in r.experts.iter().zip(r.weights.iter()) {
         let (gate_group, gate_slice) = banks.gate.locate(expert)?;
         let (gate_kind, gate_w) = cached_weight(arena, bytes_cache, layer, 0, expert, gate_group)?;
-        let gate = launch_expert(
-            gate_kind,
-            gate_w,
-            x_t,
-            &ys,
-            &qx,
-            &qs,
-            gate_slice.rows,
-            gate_slice.cols,
-        );
         let (up_group, up_slice) = banks.up.locate(expert)?;
         let (up_kind, up_w) = cached_weight(arena, bytes_cache, layer, 1, expert, up_group)?;
-        let up = launch_expert(
+        let (down_group, down_slice) = banks.down.locate(expert)?;
+        let (down_kind, down_w) = cached_weight(arena, bytes_cache, layer, 2, expert, down_group)?;
+        resolved.push(Resolved {
+            gate_kind,
+            gate_w,
+            gate_rows: gate_slice.rows,
+            gate_cols: gate_slice.cols,
             up_kind,
             up_w,
+            up_rows: up_slice.rows,
+            up_cols: up_slice.cols,
+            down_kind,
+            down_w,
+            down_rows: down_slice.rows,
+            down_cols: down_slice.cols,
+            weight,
+        });
+    }
+    let mut routed = backend::zero(backend::alloc_f32(&device, w.n_embd), w.n_embd);
+    for res in &resolved {
+        let gate = launch_expert(
+            res.gate_kind,
+            res.gate_w.clone(),
             x_t,
             &ys,
             &qx,
             &qs,
-            up_slice.rows,
-            up_slice.cols,
+            res.gate_rows,
+            res.gate_cols,
+        );
+        let up = launch_expert(
+            res.up_kind,
+            res.up_w.clone(),
+            x_t,
+            &ys,
+            &qx,
+            &qs,
+            res.up_rows,
+            res.up_cols,
         );
         let act = backend::swiglu(gate, up);
         let (qa, qas) = q8(&device, &act, w.n_ff)?;
-        let (down_group, down_slice) = banks.down.locate(expert)?;
-        let (down_kind, down_w) = cached_weight(arena, bytes_cache, layer, 2, expert, down_group)?;
         let down = launch_expert(
-            down_kind,
-            down_w,
+            res.down_kind,
+            res.down_w.clone(),
             &act,
             &ys,
             &qa,
             &qas,
-            down_slice.rows,
-            down_slice.cols,
+            res.down_rows,
+            res.down_cols,
         );
-        routed = backend::axpy(routed, down, weight, w.n_embd);
+        routed = backend::axpy(routed, down, res.weight, w.n_embd);
     }
     // The gate is folded into the last add: the routed sum, the shared expert
     // and the gate scalar stay on the device for the caller's combine.
