@@ -376,7 +376,7 @@ fn run_bench(args: BenchArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn load_runner(args: &RunArgs) -> Result<(hoshino_text::PromptTokenizer, Box<dyn ModelArch>), String> {
+fn load_runner(args: &RunArgs) -> Result<(hoshino_text::PromptTokenizer, Box<dyn ModelArch>, hoshino_chat::ChatTemplate), String> {
     let (path, model_id) = resolve_model(
         args.model.as_deref(),
         args.repo.as_deref(),
@@ -386,8 +386,9 @@ fn load_runner(args: &RunArgs) -> Result<(hoshino_text::PromptTokenizer, Box<dyn
     let gguf = hoshino_gguf::open_gguf(&path).map_err(|e| e.to_string())?;
     let family = metadata_str(&gguf.metadata, "general.architecture").unwrap_or("");
     let tok = hoshino_text::PromptTokenizer::from_gguf(&gguf).map_err(|e| e.to_string())?;
+    let template = hoshino_chat::ChatTemplate::from_gguf(&gguf).map_err(|e| e.to_string())?;
     let model = load_arch(&gguf, family, args.context, &args.runtime.trunk_config())?;
-    Ok((tok, model))
+    Ok((tok, model, template))
 }
 
 fn run_once(args: RunArgs) {
@@ -398,7 +399,7 @@ fn run_once(args: RunArgs) {
     let times = span_time::times();
     let (tok, mut model, prompt_ids, load_ms) = {
         let _load = tracing::info_span!("load").entered();
-        let (tok, model) = match load_runner(&args) {
+        let (tok, model, _template) = match load_runner(&args) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("{e}");
@@ -481,8 +482,9 @@ fn run_once(args: RunArgs) {
 }
 
 fn run_chat(args: RunArgs) {
+    use hoshino_chat::ChatMessage;
     use std::io::{BufRead, Write};
-    let (tok, mut model) = match load_runner(&args) {
+    let (tok, mut model, template) = match load_runner(&args) {
         Ok(v) => v,
         Err(e) => {
             eprintln!("{e}");
@@ -490,7 +492,7 @@ fn run_chat(args: RunArgs) {
         }
     };
     let stdin = std::io::stdin();
-    let mut history = String::new();
+    let mut messages: Vec<ChatMessage> = Vec::new();
     loop {
         eprint!("> ");
         let _ = std::io::stderr().flush();
@@ -505,23 +507,38 @@ fn run_chat(args: RunArgs) {
         if line == "/exit" || line == "/quit" {
             break;
         }
-        history.push_str(line);
-        history.push('\n');
-        let ids = match tok.encode(&history) {
+        if line == "/reset" {
+            messages.clear();
+            println!("(history cleared)");
+            continue;
+        }
+        messages.push(ChatMessage::new("user", line));
+        let prompt = match template.render(&messages, true, false) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("{e}");
+                messages.pop();
+                continue;
+            }
+        };
+        let ids = match tok.encode(&prompt) {
             Ok(ids) => ids,
             Err(e) => {
                 eprintln!("{e}");
+                messages.pop();
                 continue;
             }
         };
         match model.generate(&ids, args.max_tokens, false) {
             Ok(report) => {
-                let text = tok.decode(&report.generated);
+                let text = tok.decode(&report.generated).trim().to_string();
                 println!("{text}");
-                history.push_str(&text);
-                history.push('\n');
+                messages.push(ChatMessage::new("assistant", text));
             }
-            Err(e) => eprintln!("{e}"),
+            Err(e) => {
+                eprintln!("{e}");
+                messages.pop();
+            }
         }
     }
 }
