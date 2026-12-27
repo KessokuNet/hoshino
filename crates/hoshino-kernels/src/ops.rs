@@ -989,6 +989,59 @@ pub fn hc_rms_norm(x: &[f32], norm: &[f32], out: &mut [f32], hc: usize, ne: usiz
     }
 }
 
+/// Per-stream RMS norm and the Q8 quantize of its output in one launch: the
+/// mix's normalized residual is used both as f32 (gate sum) and as Q8 (the
+/// packed lo/inject matvecs).
+#[cube(launch)]
+pub fn hc_rms_norm_q8(
+    x: &[f32],
+    norm: &[f32],
+    out: &mut [f32],
+    y: &mut [i32],
+    ys: &mut [f32],
+    hc: usize,
+    ne: usize,
+    eps: f32,
+) {
+    let s = CUBE_POS_X as usize;
+    let lane = UNIT_POS_X as usize;
+    if s < hc {
+        let base = s * ne;
+        let mut acc = 0.0f32;
+        let mut i = lane;
+        while i < ne {
+            let v = x[base + i];
+            acc += v * v;
+            i += 64usize;
+        }
+        let sum = plane_sum(acc);
+        let inv = 1.0f32 / f32::sqrt(sum / f32::cast_from(ne) + eps);
+        let blocks = ne / 32usize;
+        let mut blk = lane;
+        while blk < blocks {
+            let b0 = base + blk * 32usize;
+            let mut amax = 0.0f32;
+            for j in 0..32usize {
+                let v = x[b0 + j] * inv * norm[b0 + j];
+                out[b0 + j] = v;
+                let a = f32::abs(v);
+                if a > amax {
+                    amax = a;
+                }
+            }
+            let d = amax / 127.0f32;
+            let invd = if d > 0.0f32 { 1.0f32 / d } else { 0.0f32 };
+            for j in 0..32usize {
+                let v = out[b0 + j] * invd;
+                let r = if v >= 0.0f32 { v + 0.5f32 } else { v - 0.5f32 };
+                y[b0 + j] = i32::cast_from(r);
+            }
+            ys[(base / 32usize) + blk] = d;
+            blk += 64usize;
+        }
+    }
+}
+
 /// `buf[i] = silu(buf[i] * scale)` in place, for the low-rank bottleneck.
 #[cube(launch)]
 pub fn hc_lo_act(buf: &mut [f32], scale: f32, n: usize) {
@@ -3069,6 +3122,36 @@ impl Ops {
                 arg(x, hc * ne),
                 arg(norm, hc * ne),
                 arg(out, hc * ne),
+                hc,
+                ne,
+                eps,
+            );
+        }
+    }
+
+    pub fn hc_rms_norm_q8(
+        client: &Client,
+        x: &Handle,
+        norm: &Handle,
+        out: &Handle,
+        y: &Handle,
+        ys: &Handle,
+        hc: usize,
+        ne: usize,
+        eps: f32,
+    ) {
+        let count = CubeCount::Static(hc as u32, 1, 1);
+        let block = CubeDim::new_1d(64);
+        unsafe {
+            hc_rms_norm_q8::launch(
+                client,
+                count,
+                block,
+                arg(x, hc * ne),
+                arg(norm, hc * ne),
+                arg(out, hc * ne),
+                arg(y, hc * ne),
+                arg(ys, hc * ne / 32),
                 hc,
                 ne,
                 eps,

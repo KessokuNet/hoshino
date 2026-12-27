@@ -162,10 +162,13 @@ pub fn mix_tensor(
     let ys = backend::upload_f32(&device, &[0.0]);
     let norm = dense.get(&device, &w.norm);
     let xn = backend::alloc_f32(&device, hcw);
-    let xn = backend::hc_rms_norm(res.clone(), norm, xn, w.hc, w.ne, w.eps);
+    let qy = backend::alloc_f32(&device, hcw);
+    let qys = backend::alloc_f32(&device, hcw / 32);
+    let (xn, qy, qys) =
+        backend::hc_rms_norm_q8(res.clone(), norm, xn, qy, qys, w.hc, w.ne, w.eps);
     let scale = 1.0 / w.hc as f32;
-    // `lo` and `inject` read the same normalized residual: quantize once.
-    let q8x = crate::arch::dense::q8_activation(&device, &xn, hcw);
+    // `lo` and `inject` read the same normalized residual: one Q8 quantize.
+    let q8x = (qy, qys);
     let lo = dense.matvec_q(&device, &w.lo, &xn, Some(&q8x), &ys, w.low_rank, hcw);
     let lo = backend::hc_lo_act(lo, scale, w.low_rank);
     let gate = dense.matvec(&device, &w.up, &lo, &ys, hcw, w.low_rank);

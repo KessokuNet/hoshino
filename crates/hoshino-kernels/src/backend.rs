@@ -145,6 +145,28 @@ pub trait Backend: burn::backend::Backend {
         unimplemented!("hc_rms_norm runs on the cube backend")
     }
 
+    #[fusion(meta = |x, norm, out, y, ys, hc, ne, eps| {
+        let _ = (x, norm, hc, ne, eps);
+        (
+            burn::backend::fusion::custom::TensorSpec::new(out.shape.clone(), out.dtype),
+            burn::backend::fusion::custom::TensorSpec::new(y.shape.clone(), y.dtype),
+            burn::backend::fusion::custom::TensorSpec::new(ys.shape.clone(), ys.dtype),
+        )
+    })]
+    fn hc_rms_norm_q8(
+        x: FloatTensor<Self>,
+        norm: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        y: FloatTensor<Self>,
+        ys: FloatTensor<Self>,
+        hc: usize,
+        ne: usize,
+        eps: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        let _ = (x, norm, out, y, ys, hc, ne, eps);
+        unimplemented!("hc_rms_norm_q8 runs on the cube backend")
+    }
+
     #[fusion(dtype = buf, shape = buf)]
     fn hc_lo_act(buf: FloatTensor<Self>, scale: f32, n: usize) -> FloatTensor<Self> {
         let _ = (buf, scale, n);
@@ -844,6 +866,30 @@ impl Backend for CubeBackend {
             eps,
         );
         out
+    }
+
+    fn hc_rms_norm_q8(
+        x: FloatTensor<Self>,
+        norm: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        y: FloatTensor<Self>,
+        ys: FloatTensor<Self>,
+        hc: usize,
+        ne: usize,
+        eps: f32,
+    ) -> (FloatTensor<Self>, FloatTensor<Self>, FloatTensor<Self>) {
+        Ops::hc_rms_norm_q8(
+            &out.client,
+            &x.handle,
+            &norm.handle,
+            &out.handle,
+            &y.handle,
+            &ys.handle,
+            hc,
+            ne,
+            eps,
+        );
+        (out, y, ys)
     }
 
     fn hc_lo_act(buf: FloatTensor<Self>, scale: f32, n: usize) -> FloatTensor<Self> {
@@ -1919,6 +1965,30 @@ pub fn hc_rms_norm(
         ne,
         eps,
     ))
+}
+
+/// Per-stream RMS norm plus the Q8 quantize of its output in one launch.
+pub fn hc_rms_norm_q8(
+    x: Tensor<1>,
+    norm: Tensor<1>,
+    out: Tensor<1>,
+    y: Tensor<1>,
+    ys: Tensor<1>,
+    hc: usize,
+    ne: usize,
+    eps: f32,
+) -> (Tensor<1>, Tensor<1>, Tensor<1>) {
+    let (a, b, c) = Dispatch::hc_rms_norm_q8(
+        x.into_dispatch(),
+        norm.into_dispatch(),
+        out.into_dispatch(),
+        y.into_dispatch(),
+        ys.into_dispatch(),
+        hc,
+        ne,
+        eps,
+    );
+    (float(a), float(b), float(c))
 }
 
 pub fn hc_lo_act(buf: Tensor<1>, scale: f32, n: usize) -> Tensor<1> {
