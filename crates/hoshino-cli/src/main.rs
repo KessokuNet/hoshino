@@ -193,6 +193,14 @@ struct ServeArgs {
 }
 
 fn init_tracing() {
+    #[cfg(feature = "profile")]
+    {
+        let _guard = tracing_profile::init_tracing().unwrap();
+        std::mem::forget(_guard);
+        return;
+    }
+    #[cfg(not(feature = "profile"))]
+    {
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
@@ -208,13 +216,22 @@ fn init_tracing() {
         .with(fmt)
         .with(span_time::layer())
         .with(tracing_tracy::TracyLayer::default());
-    #[cfg(not(feature = "tracy"))]
+    #[cfg(all(not(feature = "tracy"), not(feature = "profile")))]
     let layer = tracing_subscriber::registry()
         .with(filter)
         .with(fmt)
         .with(span_time::layer());
 
+    #[cfg(feature = "tracy")]
+    let layer = tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt)
+        .with(span_time::layer())
+        .with(tracing_tracy::TracyLayer::default());
+
+    #[cfg(not(feature = "profile"))]
     layer.init();
+    }
 }
 
 fn main() {
