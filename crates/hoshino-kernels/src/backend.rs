@@ -210,6 +210,20 @@ pub trait Backend: burn::backend::Backend {
         unimplemented!("set_id runs on the cube backend")
     }
 
+    #[fusion(dtype = out, shape = out)]
+    fn head_gather_scale(
+        lo: FloatTensor<Self>,
+        hi: FloatTensor<Self>,
+        perm: FloatTensor<Self>,
+        scale: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        lo_rows: usize,
+        n_vocab: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (lo, hi, perm, scale, out, lo_rows, n_vocab);
+        unimplemented!("head_gather_scale runs on the cube backend")
+    }
+
     #[fusion(dtype = tok, shape = tok)]
     fn argmax(
         logits: FloatTensor<Self>,
@@ -878,6 +892,28 @@ impl Backend for CubeBackend {
     fn set_id(ids: FloatTensor<Self>, ids_len: usize, pos: usize, val: u32) -> FloatTensor<Self> {
         Ops::set_id(&ids.client, &ids.handle, ids_len, pos, val);
         ids
+    }
+
+    fn head_gather_scale(
+        lo: FloatTensor<Self>,
+        hi: FloatTensor<Self>,
+        perm: FloatTensor<Self>,
+        scale: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        lo_rows: usize,
+        n_vocab: usize,
+    ) -> FloatTensor<Self> {
+        Ops::head_gather_scale(
+            &out.client,
+            &lo.handle,
+            &hi.handle,
+            &perm.handle,
+            &scale.handle,
+            &out.handle,
+            lo_rows,
+            n_vocab,
+        );
+        out
     }
 
     fn argmax(
@@ -1885,6 +1921,28 @@ pub fn rope_tail_apply(
 
 pub fn set_id(ids: Tensor<1>, ids_len: usize, pos: usize, val: u32) -> Tensor<1> {
     float(Dispatch::set_id(ids.into_dispatch(), ids_len, pos, val))
+}
+
+/// Gather the head's stored half-logit vectors into vocabulary order with
+/// each row's companion scale: `out[v] = dot[perm[v]] * scale[perm[v]]`.
+pub fn head_gather_scale(
+    lo: Tensor<1>,
+    hi: Tensor<1>,
+    perm: Tensor<1>,
+    scale: Tensor<1>,
+    out: Tensor<1>,
+    lo_rows: usize,
+    n_vocab: usize,
+) -> Tensor<1> {
+    float(Dispatch::head_gather_scale(
+        lo.into_dispatch(),
+        hi.into_dispatch(),
+        perm.into_dispatch(),
+        scale.into_dispatch(),
+        out.into_dispatch(),
+        lo_rows,
+        n_vocab,
+    ))
 }
 
 pub fn argmax(

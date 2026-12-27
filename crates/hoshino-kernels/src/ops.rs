@@ -1791,6 +1791,32 @@ pub fn dequant_q8(y: &[i32], ys: &[f32], out: &mut [f32], n: usize) {
     }
 }
 
+/// Gather the head's two stored half-logit vectors into vocabulary order and
+/// multiply by each stored row's companion scale: `out[v] =
+/// dot[perm[v]] * scale[perm[v]]`, with `dot = [lo | hi]`. Lets the argmax
+/// run on the device without reading vocabulary-sized logits back.
+#[cube(launch)]
+pub fn head_gather_scale(
+    lo: &[f32],
+    hi: &[f32],
+    perm: &[u32],
+    scale: &[f32],
+    out: &mut [f32],
+    lo_rows: usize,
+    n_vocab: usize,
+) {
+    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    if i < n_vocab {
+        let src = perm[i] as usize;
+        let v = if src < lo_rows {
+            lo[src]
+        } else {
+            hi[src - lo_rows]
+        };
+        out[i] = v * scale[src];
+    }
+}
+
 #[cube(launch)]
 pub fn argmax1(logits: &[f32], vals: &mut [f32], idxs: &mut [u32], n: usize, chunks: usize) {
     let c = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
@@ -3697,6 +3723,33 @@ impl Ops {
             qscale,
             gate_sigmoid,
         );
+    }
+
+    pub fn head_gather_scale(
+        client: &Client,
+        lo: &Handle,
+        hi: &Handle,
+        perm: &Handle,
+        scale: &Handle,
+        out: &Handle,
+        lo_rows: usize,
+        n_vocab: usize,
+    ) {
+        let (count, block) = grid(n_vocab);
+        unsafe {
+            head_gather_scale::launch(
+                client,
+                count,
+                block,
+                arg(lo, lo_rows),
+                arg(hi, 0),
+                arg(perm, n_vocab),
+                arg(scale, 0),
+                arg(out, n_vocab),
+                lo_rows,
+                n_vocab,
+            );
+        }
     }
 
     pub fn argmax(

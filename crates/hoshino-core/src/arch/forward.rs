@@ -537,6 +537,28 @@ impl Trunk {
         Ok(res)
     }
 
+    /// The trunk forward for one token: block stack, then the output mix.
+    /// Returns the mixed hidden state on the device.
+    fn forward_trunk(
+        &mut self,
+        token: u32,
+        pos: usize,
+        state: &mut TrunkState,
+    ) -> Result<backend::Tensor<1>, String> {
+        let device = backend::vulkan_device();
+        let mut res_t = backend::upload_f32(&device, &self.embed(token)?);
+        let prev = state.tokens.clone();
+        for layer in 0..self.hp.trunk_layers() {
+            res_t = self.block(layer, res_t, token, &prev, pos, state)?;
+        }
+        state.tokens.push(token);
+        let (mixed, inject) = mix_tensor(&res_t, &self.head_mix, &mut self.dense)?;
+        if inject.is_some() {
+            return Err("the output mixer has inject rows, so it is a block mixer".into());
+        }
+        Ok(mixed)
+    }
+
     /// Run one token at position `pos`, updating `state` in place, and return
     /// the logits in vocabulary order.
     #[tracing::instrument(skip_all, fields(pos))]
@@ -546,21 +568,25 @@ impl Trunk {
         pos: usize,
         state: &mut TrunkState,
     ) -> Result<Vec<f32>, String> {
-        let device = backend::vulkan_device();
-        let mut res_t = backend::upload_f32(&device, &self.embed(token)?);
-        let prev = state.tokens.clone();
-        for layer in 0..self.hp.trunk_layers() {
-            res_t = self.block(layer, res_t, token, &prev, pos, state)?;
-        }
-        state.tokens.push(token);
+        let mixed = self.forward_trunk(token, pos, state)?;
         let _head = tracing::info_span!("head").entered();
-        let (mixed, inject) = mix_tensor(&res_t, &self.head_mix, &mut self.dense)?;
-        if inject.is_some() {
-            return Err("the output mixer has inject rows, so it is a block mixer".into());
-        }
         let mixed = backend::read_f32(&mixed, self.hp.n_embd)?;
         let logits = self.head.logits_device(&mixed, &self.head_dev)?;
         Ok(logits)
+    }
+
+    /// Greedy next token with the head gather and argmax on the device: only
+    /// the token id crosses back, not the vocabulary-sized logits.
+    #[tracing::instrument(name = "step", skip_all, fields(pos))]
+    pub fn greedy_step(
+        &mut self,
+        token: u32,
+        pos: usize,
+        state: &mut TrunkState,
+    ) -> Result<u32, String> {
+        let mixed = self.forward_trunk(token, pos, state)?;
+        let _head = tracing::info_span!("head").entered();
+        self.head.greedy_device(&mixed, &self.head_dev)
     }
 
     /// The greedy token: the vocabulary entry with the largest logit.
@@ -1445,16 +1471,22 @@ impl super::ModelArch for Qwen4expArch {
             .as_ref()
             .map(|t| (t.experts.lookups(), t.experts.hits()))
             .unwrap_or((0, 0));
+        let greedy = sampler.is_greedy();
         let mut logits = Vec::new();
+        let mut greedy_next: u32 = 0;
         for (pos, &token) in prompt_ids.iter().enumerate().skip(resume) {
-            logits = self
-                .trunk
-                .as_mut()
-                .expect("arch not set up")
-                .step(token, pos, &mut state)?;
+            let trunk = self.trunk.as_mut().expect("arch not set up");
+            let boundary_tok = if greedy {
+                let t = trunk.greedy_step(token, pos, &mut state)?;
+                greedy_next = t;
+                t
+            } else {
+                logits = trunk.step(token, pos, &mut state)?;
+                argmax(&logits) as u32
+            };
             let done = pos + 1;
             if done.is_multiple_of(crate::prefix::GRID) {
-                store_boundary(self, &state, prompt_ids, done, argmax(&logits) as u32);
+                store_boundary(self, &state, prompt_ids, done, boundary_tok);
             }
         }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
@@ -1488,6 +1520,9 @@ impl super::ModelArch for Qwen4expArch {
                 && let Some(tok) = cached_first
             {
                 tok
+            } else if greedy {
+                sampler_calls += 1;
+                greedy_next
             } else {
                 sampler_calls += 1;
                 sampler.sample(&mut logits, &history, self.eos_id)
@@ -1508,11 +1543,19 @@ impl super::ModelArch for Qwen4expArch {
             // The next token's logits. The first sample came from prefill,
             // so only these later steps are decode time.
             let t0 = std::time::Instant::now();
-            logits = self.trunk.as_mut().expect("arch not set up").step(
-                tok,
-                prompt_len + step,
-                &mut state,
-            )?;
+            if greedy {
+                greedy_next = self.trunk.as_mut().expect("arch not set up").greedy_step(
+                    tok,
+                    prompt_len + step,
+                    &mut state,
+                )?;
+            } else {
+                logits = self.trunk.as_mut().expect("arch not set up").step(
+                    tok,
+                    prompt_len + step,
+                    &mut state,
+                )?;
+            }
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             decode_total_ms += ms;
             steps_timed += 1;

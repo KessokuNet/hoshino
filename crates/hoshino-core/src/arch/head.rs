@@ -245,7 +245,73 @@ impl Head {
             hi_bytes.extend_from_slice(&[0, 0, 0, 0]);
             backend::upload_bytes(device, &hi_bytes)
         };
-        Ok(DeviceHead { lo, hi })
+        let perm = backend::upload_u32(device, &self.perm.iter().map(|&p| p as u32).collect::<Vec<_>>());
+        let mut scale = Vec::with_capacity(self.lo.rows + self.hi.rows);
+        for r in 0..self.lo.rows {
+            scale.push(scaled_by(&self.lo, r));
+        }
+        for r in 0..self.hi.rows {
+            scale.push(scaled_by(&self.hi, r));
+        }
+        Ok(DeviceHead {
+            lo,
+            hi,
+            perm,
+            scale: backend::upload_f32(device, &scale),
+            lo_rows: self.lo.rows,
+            n_vocab: self.n_vocab(),
+        })
+    }
+
+    /// Greedy next token with everything on the device: the two half matvecs,
+    /// the vocabulary gather with per-row scales, and the argmax all run on
+    /// the device, so only one token id crosses back instead of the entire
+    /// vocabulary-sized logit vector.
+    pub fn greedy_device(
+        &self,
+        x: &backend::Tensor<1>,
+        dev: &DeviceHead,
+    ) -> Result<u32, String> {
+        if x.dims()[0] != self.n_embd {
+            return Err(format!(
+                "head reads {}-wide rows, the hidden state is {}",
+                self.n_embd,
+                x.dims()[0]
+            ));
+        }
+        let device = backend::vulkan_device();
+        let q8 = if self.lo.kind != 0 || self.hi.kind != 0 {
+            Some(quantize(&device, x, self.n_embd)?)
+        } else {
+            None
+        };
+        let ys = backend::upload_f32(&device, &[0.0]);
+        let lo = half_matvec_dev(&device, &self.lo, &dev.lo, x, &ys, q8.as_ref())?;
+        let hi = if self.hi.rows == 0 {
+            backend::alloc_f32(&device, 1)
+        } else {
+            half_matvec_dev(&device, &self.hi, &dev.hi, x, &ys, q8.as_ref())?
+        };
+        let logits = backend::head_gather_scale(
+            lo,
+            hi,
+            dev.perm.clone(),
+            dev.scale.clone(),
+            backend::alloc_f32(&device, dev.n_vocab),
+            dev.lo_rows,
+            dev.n_vocab,
+        );
+        const CHUNKS: usize = 256;
+        let tok = backend::argmax(
+            logits,
+            backend::alloc_f32(&device, CHUNKS),
+            backend::alloc_f32(&device, CHUNKS),
+            backend::alloc_f32(&device, 1),
+            dev.n_vocab,
+            CHUNKS,
+        );
+        let t = backend::read_u32(&tok, 1)?;
+        t.first().copied().ok_or_else(|| "empty argmax output".into())
     }
 
     /// The same logits, with each half dotted on the device.
@@ -299,10 +365,16 @@ fn scaled_by(half: &HeadHalf, row: usize) -> f32 {
     half.tensor_scale * half.row_scale.get(row).copied().unwrap_or(1.0)
 }
 
-/// The two head halves resident on the device.
+/// The two head halves resident on the device, with the vocabulary gather
+/// (`perm`) and per-row companion scales uploaded once so a greedy argmax can
+/// run without reading vocab-sized logits back.
 pub struct DeviceHead {
     lo: backend::Tensor<1>,
     hi: backend::Tensor<1>,
+    perm: backend::Tensor<1>,
+    scale: backend::Tensor<1>,
+    lo_rows: usize,
+    n_vocab: usize,
 }
 
 fn quantize(
@@ -319,6 +391,25 @@ fn quantize(
         backend::alloc_f32(device, n / 32),
         n,
     ))
+}
+
+/// Like [`half_matvec`] but leaves the half's logits on the device (the
+/// greedy path gathers and argmaxes there without a readback).
+fn half_matvec_dev(
+    device: &burn::tensor::Device,
+    half: &HeadHalf,
+    weights: &backend::Tensor<1>,
+    x: &backend::Tensor<1>,
+    ys: &backend::Tensor<1>,
+    q8: Option<&(backend::Tensor<1>, backend::Tensor<1>)>,
+) -> Result<backend::Tensor<1>, String> {
+    let out = backend::alloc_f32(device, half.rows);
+    Ok(if half.kind == 0 {
+        backend::matvec(0, weights.clone(), x.clone(), ys.clone(), out, half.rows, half.n_embd)
+    } else {
+        let (y, ys) = q8.ok_or_else(|| format!("kind {} needs a Q8 activation", half.kind))?;
+        backend::matvec(half.kind, weights.clone(), y.clone(), ys.clone(), out, half.rows, half.n_embd)
+    })
 }
 
 fn half_matvec(
@@ -471,6 +562,38 @@ mod tests {
                 "entry {v}: device {g} vs host {want}"
             );
         }
+    }
+
+    /// The device greedy path (gather + argmax on device) picks the same token
+    /// as taking the argmax of the device logits vector on the host.
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn device_greedy_matches_host_argmax_of_device_logits() {
+        let n_embd = 128usize;
+        let lo = packed_half(hoshino_num::ggml::U27_1, 80, 12, n_embd);
+        let hi = packed_half(hoshino_num::ggml::U81_1, 108, 4, n_embd);
+        let perm: Vec<i32> = (0..16).rev().collect();
+        let head = Head {
+            lo,
+            hi,
+            perm,
+            n_embd,
+        };
+        let x: Vec<f32> = (0..n_embd).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
+        let device = backend::vulkan_device();
+        let dev = head.to_device(&device).unwrap();
+        let host = head.logits_device(&x, &dev).unwrap();
+        let want = host
+            .iter()
+            .enumerate()
+            .fold((0usize, f32::NEG_INFINITY), |(bi, bv), (i, &v)| {
+                if v > bv { (i, v) } else { (bi, bv) }
+            })
+            .0 as u32;
+        let got = head
+            .greedy_device(&backend::upload_f32(&device, &x), &dev)
+            .unwrap();
+        assert_eq!(got, want, "device greedy {got} vs host argmax {want}");
     }
 
     fn packed_half(kind: u32, block: usize, rows: usize, n_embd: usize) -> HeadHalf {
