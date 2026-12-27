@@ -530,10 +530,10 @@ pub fn moe_ffn_device(
 
     let device = backend::vulkan_device();
     let x_t = backend::upload_f32(&device, x);
-    let out = shared_expert_device(&device, &x_t, w, dense)?;
-    let mut out_t = backend::upload_f32(&device, &out);
-    let (qx, qs) = q8(&device, &x_t, w.n_embd)?;
     let ys = backend::upload_f32(&device, &[0.0]);
+    let (shared, glyph) = shared_expert_launch(&device, dense, &ys, &x_t, w);
+    let (qx, qs) = q8(&device, &x_t, w.n_embd)?;
+    let mut routed = backend::zero(backend::alloc_f32(&device, w.n_embd), w.n_embd);
     for (&expert, &weight) in r.experts.iter().zip(r.weights.iter()) {
         let (gate_group, gate_slice) = banks.gate.locate(expert)?;
         let (gate_kind, gate_w) = cached_weight(arena, bytes_cache, layer, 0, expert, gate_group)?;
@@ -573,31 +573,40 @@ pub fn moe_ffn_device(
             down_slice.rows,
             down_slice.cols,
         );
-        out_t = out_t + down.mul_scalar(weight);
+        routed = backend::axpy(routed, down, weight, w.n_embd);
     }
-    backend::read_f32(&out_t, w.n_embd)
-}
-
-#[tracing::instrument(skip_all, level = "debug")]
-fn shared_expert_device(
-    device: &burn::tensor::Device,
-    x: &backend::Tensor<1>,
-    w: &MoeWeights,
-    dense: &mut DenseCache,
-) -> Result<Vec<f32>, String> {
-    let ys = backend::upload_f32(device, &[0.0]);
-    let gate = f32_matvec(device, dense, &ys, &w.shexp_gate, x, w.n_ff_shexp, w.n_embd);
-    let up = f32_matvec(device, dense, &ys, &w.shexp_up, x, w.n_ff_shexp, w.n_embd);
-    let act = backend::swiglu(gate, up);
-    let down = f32_matvec(device, dense, &ys, &w.shexp_down, &act, w.n_embd, w.n_ff_shexp);
-    let glyph = f32_matvec(device, dense, &ys, &w.router_shexp, x, 1, w.n_embd);
-    let g = backend::read_f32(&glyph, 1)?;
-    let s = 1.0 / (1.0 + (-g[0]).exp());
-    let mut out = backend::read_f32(&down, w.n_embd)?;
-    for v in &mut out {
-        *v *= s;
+    // Every launch above is queued without a readback; one sync brings back
+    // the shared result, the routed sum and the shared-expert gate together.
+    let packed = backend::alloc_f32(&device, 2 * w.n_embd + 1);
+    let _ = backend::copy_f32(shared, 0, packed.clone(), 0, w.n_embd);
+    let _ = backend::copy_f32(routed, 0, packed.clone(), w.n_embd, w.n_embd);
+    let _ = backend::copy_f32(glyph, 0, packed.clone(), 2 * w.n_embd, 1);
+    let raw = backend::read_f32(&packed, 2 * w.n_embd + 1)?;
+    let g = raw[2 * w.n_embd];
+    let s = 1.0 / (1.0 + (-g).exp());
+    let mut out = vec![0.0f32; w.n_embd];
+    for (i, v) in out.iter_mut().enumerate() {
+        *v = s * raw[i] + raw[w.n_embd + i];
     }
     Ok(out)
+}
+
+/// Queues the shared expert and its router head on the device. The two
+/// tensors stay there so the caller can fuse them with the routed sum in one
+/// readback.
+fn shared_expert_launch(
+    device: &burn::tensor::Device,
+    dense: &mut DenseCache,
+    ys: &backend::Tensor<1>,
+    x_t: &backend::Tensor<1>,
+    w: &MoeWeights,
+) -> (backend::Tensor<1>, backend::Tensor<1>) {
+    let gate = f32_matvec(device, dense, ys, &w.shexp_gate, x_t, w.n_ff_shexp, w.n_embd);
+    let up = f32_matvec(device, dense, ys, &w.shexp_up, x_t, w.n_ff_shexp, w.n_embd);
+    let act = backend::swiglu(gate, up);
+    let shared = f32_matvec(device, dense, ys, &w.shexp_down, &act, w.n_embd, w.n_ff_shexp);
+    let glyph = f32_matvec(device, dense, ys, &w.router_shexp, x_t, 1, w.n_embd);
+    (shared, glyph)
 }
 
 fn f32_matvec(
@@ -960,10 +969,14 @@ mod tests {
         let host = shared_expert(&x, &w);
         let device = backend::vulkan_device();
         let uploaded = backend::upload_f32(&device, &x);
+        let ys = backend::upload_f32(&device, &[0.0]);
         let mut dense = DenseCache::new();
-        let got = shared_expert_device(&device, &uploaded, &w, &mut dense).unwrap();
-        for (a, b) in host.iter().zip(&got) {
-            assert!((a - b).abs() < 1e-4, "{host:?} vs {got:?}");
+        let (shared, glyph) = shared_expert_launch(&device, &mut dense, &ys, &uploaded, &w);
+        let shared = backend::read_f32(&shared, n).unwrap();
+        let glyph = backend::read_f32(&glyph, 1).unwrap();
+        let s = 1.0 / (1.0 + (-glyph[0]).exp());
+        for (a, b) in host.iter().zip(&shared) {
+            assert!((a - b * s).abs() < 1e-4, "{host:?} vs {shared:?}");
         }
     }
 

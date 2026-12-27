@@ -54,6 +54,17 @@ pub trait Backend: burn::backend::Backend {
         unimplemented!("add_inplace runs on the cube backend")
     }
 
+    #[fusion(dtype = acc, shape = acc)]
+    fn axpy(
+        acc: FloatTensor<Self>,
+        src: FloatTensor<Self>,
+        weight: f32,
+        n: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (acc, src, weight, n);
+        unimplemented!("axpy runs on the cube backend")
+    }
+
     #[fusion(dtype = dst, shape = dst)]
     fn copy_f32(
         src: FloatTensor<Self>,
@@ -551,6 +562,16 @@ impl Backend for CubeBackend {
     ) -> FloatTensor<Self> {
         Ops::add_inplace(&out.client, &out.handle, &delta.handle, n);
         out
+    }
+
+    fn axpy(
+        acc: FloatTensor<Self>,
+        src: FloatTensor<Self>,
+        weight: f32,
+        n: usize,
+    ) -> FloatTensor<Self> {
+        Ops::axpy(&acc.client, &acc.handle, &src.handle, weight, n);
+        acc
     }
 
     fn copy_f32(
@@ -1268,6 +1289,15 @@ pub fn add_inplace(out: Tensor<1>, delta: Tensor<1>, n: usize) -> Tensor<1> {
     float(Dispatch::add_inplace(
         out.into_dispatch(),
         delta.into_dispatch(),
+        n,
+    ))
+}
+
+pub fn axpy(acc: Tensor<1>, src: Tensor<1>, weight: f32, n: usize) -> Tensor<1> {
+    float(Dispatch::axpy(
+        acc.into_dispatch(),
+        src.into_dispatch(),
+        weight,
         n,
     ))
 }

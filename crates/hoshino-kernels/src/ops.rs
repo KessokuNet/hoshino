@@ -973,6 +973,14 @@ pub fn add_inplace(buf: &mut [f32], delta: &[f32], n: usize) {
 }
 
 #[cube(launch)]
+pub fn axpy(acc: &mut [f32], src: &[f32], weight: f32, n: usize) {
+    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    if i < n {
+        acc[i] = acc[i] + weight * src[i];
+    }
+}
+
+#[cube(launch)]
 pub fn swiglu(gate: &[f32], up: &[f32], out: &mut [f32], n: usize) {
     let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
     if i < n {
@@ -2588,6 +2596,13 @@ impl Ops {
         let (count, block) = grid(n);
         unsafe {
             add_inplace::launch(client, count, block, arg(buf, n), arg(delta, n), n);
+        }
+    }
+
+    pub fn axpy(client: &Client, acc: &Handle, src: &Handle, weight: f32, n: usize) {
+        let (count, block) = grid(n);
+        unsafe {
+            axpy::launch(client, count, block, arg(acc, n), arg(src, n), weight, n);
         }
     }
 
