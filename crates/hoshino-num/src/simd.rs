@@ -16,6 +16,34 @@ pub fn matvec_f32(w: &[f32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim:
     matvec_f32_scalar(w, x, out, out_dim, in_dim);
 }
 
+/// [`matvec_f32`] with rows split across rayon threads for big matrices
+/// (a from-PLE projection is 8192 x 2048 on the host).
+pub fn matvec_f32_par(w: &[f32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim: usize) {
+    use rayon::prelude::*;
+    assert!(x.len() >= in_dim);
+    assert!(out.len() >= out_dim);
+    assert!(w.len() >= out_dim * in_dim);
+    if out_dim * in_dim < (1 << 20) {
+        matvec_f32(w, x, out, out_dim, in_dim);
+        return;
+    }
+    const CHUNK: usize = 64;
+    out[..out_dim]
+        .par_chunks_mut(CHUNK)
+        .enumerate()
+        .for_each(|(c, o)| {
+            let start = c * CHUNK;
+            let rows = o.len();
+            matvec_f32(
+                &w[start * in_dim..(start + rows) * in_dim],
+                x,
+                o,
+                rows,
+                in_dim,
+            );
+        });
+}
+
 fn matvec_f32_scalar(w: &[f32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim: usize) {
     for r in 0..out_dim {
         let row = &w[r * in_dim..(r + 1) * in_dim];

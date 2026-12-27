@@ -240,6 +240,13 @@ impl Ple {
     fn gather(&self, ids: &[u32]) -> Result<Vec<f32>, String> {
         let bytes = self.table.as_slice();
         let mut emb = Vec::with_capacity(self.head_dim * ids.len());
+        // The table is tens of gigabytes and each token reads a handful of
+        // random rows: start every row's page-in before dequantizing the
+        // first, so the reads overlap instead of serializing.
+        for &row in ids {
+            let start = row as usize * self.row_bytes;
+            let _ = self.table.readahead(start, self.row_bytes);
+        }
         for &row in ids {
             let row = row as usize;
             if row >= self.table_rows {
@@ -424,7 +431,7 @@ fn grouped_rms(x: &[f32], norm: &[f32], hc: usize, ne: usize, eps: f32) -> Vec<f
 }
 
 fn matvec(w: &[f32], x: &[f32], out: &mut [f32], rows: usize, cols: usize) {
-    hoshino_num::simd::matvec_f32(w, x, out, rows, cols);
+    hoshino_num::simd::matvec_f32_par(w, x, out, rows, cols);
 }
 
 fn sigmoid(x: f32) -> f32 {
