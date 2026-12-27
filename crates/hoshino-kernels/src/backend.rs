@@ -281,6 +281,26 @@ pub trait Backend: burn::backend::Backend {
     }
 
     #[fusion(dtype = out, shape = out)]
+    fn matvec_iq_slots(
+        kind: u32,
+        w: FloatTensor<Self>,
+        slots: FloatTensor<Self>,
+        slot_bytes: usize,
+        y: FloatTensor<Self>,
+        ys: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        act_stride: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (
+            kind, w, slots, slot_bytes, y, ys, out, n_experts, out_dim, in_dim, act_stride,
+        );
+        unimplemented!("matvec_iq_slots runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
     fn matmul(
         kind: u32,
         w: FloatTensor<Self>,
@@ -974,6 +994,36 @@ impl Backend for CubeBackend {
             &out.handle,
             out_dim,
             in_dim,
+        );
+        out
+    }
+
+    fn matvec_iq_slots(
+        kind: u32,
+        w: FloatTensor<Self>,
+        slots: FloatTensor<Self>,
+        slot_bytes: usize,
+        y: FloatTensor<Self>,
+        ys: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n_experts: usize,
+        out_dim: usize,
+        in_dim: usize,
+        act_stride: usize,
+    ) -> FloatTensor<Self> {
+        Ops::matvec_iq_slots(
+            &out.client,
+            format(kind),
+            &w.handle,
+            &slots.handle,
+            n_experts,
+            slot_bytes,
+            &y.handle,
+            &ys.handle,
+            &out.handle,
+            out_dim,
+            in_dim,
+            act_stride,
         );
         out
     }
@@ -2004,6 +2054,37 @@ pub fn matvec(
         out.into_dispatch(),
         out_dim,
         in_dim,
+    ))
+}
+
+/// Batched IQ matvec over several expert slots in one arena tensor: expert
+/// `e`'s rows start at byte offset `slots[e] * slot_bytes`; activation is
+/// shared (`act_stride == 0`) or at `e * in_dim` in a concatenated buffer.
+pub fn matvec_iq_slots(
+    kind: u32,
+    w: Tensor<1>,
+    slots: Tensor<1>,
+    slot_bytes: usize,
+    y: Tensor<1>,
+    ys: Tensor<1>,
+    out: Tensor<1>,
+    n_experts: usize,
+    out_dim: usize,
+    in_dim: usize,
+    act_stride: usize,
+) -> Tensor<1> {
+    float(Dispatch::matvec_iq_slots(
+        kind,
+        w.into_dispatch(),
+        slots.into_dispatch(),
+        slot_bytes,
+        y.into_dispatch(),
+        ys.into_dispatch(),
+        out.into_dispatch(),
+        n_experts,
+        out_dim,
+        in_dim,
+        act_stride,
     ))
 }
 

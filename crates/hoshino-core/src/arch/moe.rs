@@ -111,7 +111,12 @@ impl<T: Clone> KeyCache<T> {
 /// is its own tensor, at most `CHUNK_TARGET_BYTES`, because one cube buffer
 /// above ~2 GB fails to allocate on this card (a 3 GiB arena panicked at
 /// 2,162,707,200 B as a single allocation). Slots never straddle chunks.
-const CHUNK_TARGET_BYTES: usize = 256 << 20;
+/// A chunk is one tensor; the cube backend refuses a single allocation above
+/// 2 GiB (a 3 GiB arena panicked at 2,162,707,200 B), so chunks stop just
+/// under that. The default 2 GiB budget fits in one chunk, which lets the
+/// batched expert matvec take the whole arena as one buffer; larger budgets
+/// split into multiple chunks.
+const CHUNK_TARGET_BYTES: usize = (1 << 31) - 4096;
 
 pub struct ExpertArena {
     chunks: Vec<backend::Tensor<1>>,
@@ -218,6 +223,16 @@ impl ExpertArena {
 
     pub fn slot_bytes_of(&self, _slot: usize) -> usize {
         self.slot_bytes
+    }
+
+    /// The arena as one tensor when it fits in a single chunk; batched expert
+    /// matvecs index slots inside that buffer.
+    pub fn single_chunk(&self) -> Option<backend::Tensor<1>> {
+        if self.chunks.len() == 1 {
+            Some(self.chunks[0].clone())
+        } else {
+            None
+        }
     }
 
     /// One resident slice as a device view, for the batched path to launch.
@@ -769,6 +784,85 @@ pub fn moe_ffn_device(
     let _flush = tracing::debug_span!("moe_flush").entered();
     arena.flush_pending(&pending);
     drop(_flush);
+    let n_exp = resolved.len();
+    let iq_kind = |k: u32| matches!(k, 16 | 17 | 18 | 19 | 21 | 22 | 23);
+    let batched = n_exp > 0
+        && arena.single_chunk().is_some()
+        && resolved.iter().all(|r| {
+            iq_kind(r.gate_kind)
+                && iq_kind(r.up_kind)
+                && iq_kind(r.down_kind)
+                && r.gate_kind == resolved[0].gate_kind
+                && r.up_kind == resolved[0].up_kind
+                && r.down_kind == resolved[0].down_kind
+                && r.gate_rows == w.n_ff
+                && r.gate_cols == w.n_embd
+                && r.up_rows == w.n_ff
+                && r.up_cols == w.n_embd
+                && r.down_rows == w.n_embd
+                && r.down_cols == w.n_ff
+        });
+    if batched {
+        // Expert-group batching: one launch for all experts' gate, one for up,
+        // one for down, reading each expert's slice through the arena slot
+        // table instead of 24 launches per layer.
+        let arena_w = arena.single_chunk().expect("batched requires one chunk");
+        let slot_bytes = arena.slot_bytes_of(0);
+        let slots_u32 = |pick: fn(&Resolved) -> usize| {
+            backend::upload_u32(
+                &device,
+                &resolved.iter().map(|r| pick(r) as u32).collect::<Vec<_>>(),
+            )
+        };
+        let gate_slots = slots_u32(|r| r.gate_slot);
+        let up_slots = slots_u32(|r| r.up_slot);
+        let down_slots = slots_u32(|r| r.down_slot);
+        let gate = backend::matvec_iq_slots(
+            resolved[0].gate_kind,
+            arena_w.clone(),
+            gate_slots,
+            slot_bytes,
+            qx.clone(),
+            qs.clone(),
+            backend::alloc_f32(&device, n_exp * w.n_ff),
+            n_exp,
+            w.n_ff,
+            w.n_embd,
+            0,
+        );
+        let up = backend::matvec_iq_slots(
+            resolved[0].up_kind,
+            arena_w.clone(),
+            up_slots,
+            slot_bytes,
+            qx.clone(),
+            qs.clone(),
+            backend::alloc_f32(&device, n_exp * w.n_ff),
+            n_exp,
+            w.n_ff,
+            w.n_embd,
+            0,
+        );
+        let act = backend::swiglu(gate, up);
+        let (qa, qas) = q8(&device, &act, n_exp * w.n_ff)?;
+        let down = backend::matvec_iq_slots(
+            resolved[0].down_kind,
+            arena_w.clone(),
+            down_slots,
+            slot_bytes,
+            qa.clone(),
+            qas.clone(),
+            backend::alloc_f32(&device, n_exp * w.n_embd),
+            n_exp,
+            w.n_embd,
+            w.n_ff,
+            w.n_ff,
+        );
+        for (i, res) in resolved.iter().enumerate() {
+            let view = backend::view_words_at(&down, i * w.n_embd, w.n_embd);
+            routed = backend::axpy(routed, view, res.weight, w.n_embd);
+        }
+    } else {
     for res in &resolved {
         let gate = launch_expert(
             res.gate_kind,
@@ -803,6 +897,7 @@ pub fn moe_ffn_device(
             res.down_cols,
         );
         routed = backend::axpy(routed, down, res.weight, w.n_embd);
+    }
     }
     drop(_ls);
     // The gate is folded into the last add: the routed sum, the shared expert

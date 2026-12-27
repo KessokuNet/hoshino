@@ -2050,6 +2050,69 @@ pub fn matvec_iq(
     }
 }
 
+/// Batched IQ matvec over `n_experts` arena slots: expert `e`'s weight rows
+/// start at byte offset `slots[e] * slot_bytes` in `w`, and its activation at
+/// element offset 0 (shared `x`, `act_stride == 0`) or `e * in_dim` (per-expert
+/// activation buffer, e.g. after swiglu/q8). One launch covers all experts of
+/// a routed group instead of one launch per expert.
+#[cube(launch)]
+pub fn matvec_iq_slots(
+    w: &[u32],
+    grid64: &[u32],
+    grid32: &[u32],
+    signs: &[u32],
+    vals: &[f32],
+    slots: &[u32],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    out: &mut [f32],
+    n_experts: usize,
+    out_dim: usize,
+    in_dim: usize,
+    kind: u32,
+    block_bytes: usize,
+    slot_bytes: usize,
+    act_stride: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let row_all = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+        * ROWS_PER_GROUP
+        + tid / 64usize)
+        * ROWS_PER_LANE;
+    let total = n_experts * out_dim;
+    if row_all < total {
+        let e = row_all / out_dim;
+        let row = row_all % out_dim;
+        let row2 = if row + 1usize < out_dim {
+            row + 1usize
+        } else {
+            row
+        };
+        let base = (slots[e] as usize) * slot_bytes;
+        let nb = in_dim / 256usize;
+        let chunk = lane % 8usize;
+        let base0 = base + row * nb * block_bytes;
+        let base1 = base + row2 * nb * block_bytes;
+        let act = if act_stride == 0usize { 0usize } else { e * in_dim };
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut b = lane / 8usize;
+        while b < nb {
+            let x = act + b * 256usize + chunk * 32usize;
+            acc0 += iq_chunk_dot(w, base0 + b * block_bytes, chunk, y, ys, x, kind, grid64, grid32, signs, vals);
+            acc1 += iq_chunk_dot(w, base1 + b * block_bytes, chunk, y, ys, x, kind, grid64, grid32, signs, vals);
+            b += 8usize;
+        }
+        let s0 = plane_sum(acc0);
+        let s1 = plane_sum(acc1);
+        if lane == 0usize {
+            out[e * out_dim + row] = s0;
+            out[e * out_dim + row2] = s1;
+        }
+    }
+}
+
 #[cube(launch)]
 pub fn matvec_iq4_nl(
     w: &[u32],
@@ -2675,6 +2738,56 @@ impl Ops {
         in_dim: usize,
     ) {
         launch_matvec(client, fmt, w, y, ys, out, out_dim, in_dim);
+    }
+
+    /// Batched IQ matvec over several expert slots of one arena tensor.
+    /// `slots` is a device u32 array; expert `e`'s rows start at byte offset
+    /// `slots[e] * slot_bytes` in `w`, activation at 0 (`act_stride == 0`,
+    /// shared x) or `e * in_dim`.
+    pub fn matvec_iq_slots(
+        client: &Client,
+        fmt: QuantFormat,
+        w: &Handle,
+        slots: &Handle,
+        n_experts: usize,
+        slot_bytes: usize,
+        y: &Handle,
+        ys: &Handle,
+        out: &Handle,
+        out_dim: usize,
+        in_dim: usize,
+        act_stride: usize,
+    ) {
+        let t = iq_tables(client, fmt.kind);
+        let total_rows = n_experts * out_dim;
+        let groups = total_rows.div_ceil(ROWS_PER_GROUP * ROWS_PER_LANE);
+        let gx = groups.min(65535);
+        let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, 1);
+        let dim = CubeDim::new_1d(64 * ROWS_PER_GROUP as u32);
+        let y_len = if act_stride == 0 { in_dim } else { n_experts * in_dim };
+        unsafe {
+            matvec_iq_slots::launch(
+                client,
+                count,
+                dim,
+                arg(w, total_rows * fmt.row_words(in_dim)),
+                arg(&t.grid64, 1),
+                arg(&t.grid32, 1),
+                arg(&t.signs, 32),
+                arg(&t.vals, 16),
+                arg(slots, n_experts),
+                arg(y, y_len),
+                arg(ys, y_len / 32),
+                arg(out, total_rows),
+                n_experts,
+                out_dim,
+                in_dim,
+                fmt.kind,
+                fmt.block_bytes,
+                slot_bytes,
+                act_stride,
+            );
+        }
     }
 
     /// Batched quantized matmul (prefill GEMM shape): `out[t * out_dim + r] =
