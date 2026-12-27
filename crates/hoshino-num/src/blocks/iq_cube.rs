@@ -20,6 +20,22 @@ fn iq_u16(w: &[u32], off: usize) -> u32 {
 }
 
 #[cube]
+fn word_at_s(w: &Shared<[u32]>, off: usize) -> u32 {
+    let wi = off / 4usize;
+    let sh = (off % 4usize) * 8usize;
+    if sh == 0usize {
+        w[wi]
+    } else {
+        (w[wi] >> u32::cast_from(sh)) | (w[wi + 1usize] << u32::cast_from(32usize - sh))
+    }
+}
+
+#[cube]
+fn iq_byte_s(w: &Shared<[u32]>, off: usize) -> u32 {
+    word_at_s(w, off) & 0xFFu32
+}
+
+#[cube]
 pub fn iq2_xxs_chunk(
     w: &[u32],
     base: usize,
@@ -28,7 +44,7 @@ pub fn iq2_xxs_chunk(
     ys: &[f32],
     xbase: usize,
     grid: &[u32],
-    signs: &[u32],
+    signs: &Shared<[u32]>,
 ) -> f32 {
     let d = f16_word_at(w, base);
     let qs = base + 2usize;
@@ -40,7 +56,7 @@ pub fn iq2_xxs_chunk(
     for l in 0..4usize {
         let idx = usize::cast_from((a0 >> u32::cast_from(l * 8usize)) & 0xFFu32);
         let si = usize::cast_from((a1 >> u32::cast_from(l * 7usize)) & 127u32);
-        let s = iq_byte(signs, si);
+        let s = iq_byte_s(signs, si);
         let lo = grid[idx * 2usize];
         let hi = grid[idx * 2usize + 1usize];
         let v0 = y[yb + l * 2usize];
@@ -70,7 +86,7 @@ pub fn iq2_xs_chunk(
     ys: &[f32],
     xbase: usize,
     grid: &[u32],
-    signs: &[u32],
+    signs: &Shared<[u32]>,
 ) -> f32 {
     let d = f16_word_at(w, base);
     let qs = base + 2usize;
@@ -83,7 +99,7 @@ pub fn iq2_xs_chunk(
         let q = iq_u16(w, qs + chunk * 8usize + l * 2usize);
         let idx = usize::cast_from(q & 511u32);
         let si = usize::cast_from((q >> 9u32) & 127u32);
-        let s = iq_byte(signs, si);
+        let s = iq_byte_s(signs, si);
         let lo = grid[idx * 2usize];
         let hi = grid[idx * 2usize + 1usize];
         let db = if l < 2usize { db0 } else { db1 };
@@ -178,7 +194,7 @@ pub fn iq3_xxs_chunk(
     ys: &[f32],
     xbase: usize,
     grid: &[u32],
-    signs: &[u32],
+    signs: &Shared<[u32]>,
 ) -> f32 {
     let d = f16_word_at(w, base);
     let qs = base + 2usize;
@@ -188,7 +204,7 @@ pub fn iq3_xxs_chunk(
     let mut acc = 0.0f32;
     for l in 0..4usize {
         let si = usize::cast_from((aux >> u32::cast_from(l * 7usize)) & 127u32);
-        let s = iq_byte(signs, si);
+        let s = iq_byte_s(signs, si);
         let qq = iq_u16(w, qs + chunk * 8usize + 2usize * l);
         let i1 = usize::cast_from(qq & 0xFFu32);
         let i2 = usize::cast_from(qq >> 8u32);
