@@ -545,7 +545,14 @@ async fn chat(
     let thinking = resolve_thinking(req.enable_thinking, effort.as_deref())?;
     let prompt = model
         .template
-        .render_with(&req.messages, true, thinking, effort.as_deref())
+        .render_with(
+            &req.messages,
+            true,
+            thinking,
+            effort.as_deref(),
+            &model.tokenizer.bos_token(),
+            &model.tokenizer.eos_token(),
+        )
         .map_err(ApiError::invalid)?;
     let ids = encode(&model, &prompt)?;
     let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(256);
@@ -557,17 +564,25 @@ async fn chat(
         thinking,
         budget,
     )?;
+    // Chat turns always stop at the template's end-of-turn marker and the
+    // model's eos token, even when the client did not send `stop`.
+    let mut stops = prepared.stops.clone();
+    for s in [model.eos_token.as_str(), "<|im_end|>", "<|eot_id|>", "</s>"] {
+        if !s.is_empty() && !stops.iter().any(|x| x == s) {
+            stops.push(s.to_string());
+        }
+    }
     let (rx, cancel) = state.start(&model, ids, prepared.options)?;
     if req.stream {
         Ok(sse_response(chat_stream(
             model,
             rx,
             cancel,
-            prepared.stops,
+            stops.clone(),
             prepared.thinking,
         )))
     } else {
-        let out = collect(&model, rx, &cancel, &prepared.stops, prepared.thinking).await?;
+        let out = collect(&model, rx, &cancel, &stops, prepared.thinking).await?;
         Ok(Json(json!({
             "id": "chatcmpl-hoshino",
             "object": "chat.completion",

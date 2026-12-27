@@ -308,6 +308,11 @@ impl GgufFile {
     pub fn eos_id(&self) -> Option<u32> {
         metadata_u64(&self.metadata, "tokenizer.ggml.eos_token_id").map(|v| v as u32)
     }
+
+    /// Beginning-of-sequence token id (`tokenizer.ggml.bos_token_id`).
+    pub fn bos_id(&self) -> Option<u32> {
+        metadata_u64(&self.metadata, "tokenizer.ggml.bos_token_id").map(|v| v as u32)
+    }
 }
 
 /// A `tokenizer.ggml.*` array of strings; fails when it is missing (gguf-rs

@@ -8,4 +8,6 @@ description = "Chat prompt rendering for hoshino: GGUF chat templates (jinja) wi
 minijinja = { workspace = true }
 minijinja-contrib = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
 hoshino-gguf = { path = "../hoshino-gguf" }
+hf-chat-template = "1.0.0"

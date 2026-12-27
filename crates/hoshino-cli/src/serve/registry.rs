@@ -85,6 +85,7 @@ pub struct ModelContext {
     pub path: PathBuf,
     pub tokenizer: Arc<PromptTokenizer>,
     pub template: Arc<ChatTemplate>,
+    pub eos_token: String,
     /// Fill-in-the-middle markers resolved from the vocabulary, if any.
     pub fim: Option<FimMarkers>,
 }
@@ -97,6 +98,9 @@ impl ModelContext {
             path: entry.path.clone(),
             tokenizer: Arc::new(PromptTokenizer::from_gguf(&gguf)?),
             template: Arc::new(ChatTemplate::from_gguf(&gguf)?),
+            eos_token: PromptTokenizer::from_gguf(&gguf)
+                .map(|t| t.eos_token())
+                .unwrap_or_default(),
             fim: fim_markers(&gguf),
         })
     }

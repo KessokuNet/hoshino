@@ -519,7 +519,7 @@ fn run_chat(args: RunArgs) {
             continue;
         }
         messages.push(ChatMessage::new("user", line));
-        let prompt = match template.render(&messages, true, false) {
+        let prompt = match template.render(&messages, true, false, &tok.bos_token(), &tok.eos_token()) {
             Ok(p) => p,
             Err(e) => {
                 eprintln!("{e}");
@@ -535,9 +535,25 @@ fn run_chat(args: RunArgs) {
                 continue;
             }
         };
-        match model.generate(&ids, args.max_tokens, false) {
+        // Stop sequences for the common chat turn terminators. The model's
+        // eos id is not always the template's turn marker, so stop on text too.
+        let stops = ["<|im_end|>", "<|eot_id|>", "</s>"];
+        let mut gen_ids: Vec<u32> = Vec::new();
+        let opts = hoshino_core::GenerateOptions::greedy(args.max_tokens);
+        let result = model.generate_stream(&ids, &opts, false, &mut |tok_id| {
+            gen_ids.push(tok_id);
+            let text = tok.decode(&gen_ids);
+            !stops.iter().any(|s| text.contains(s))
+        });
+        match result {
             Ok(report) => {
-                let text = tok.decode(&report.generated).trim().to_string();
+                let mut text = tok.decode(&report.generated);
+                for s in &stops {
+                    if let Some(i) = text.find(s) {
+                        text.truncate(i);
+                    }
+                }
+                let text = text.trim().to_string();
                 println!("{text}");
                 messages.push(ChatMessage::new("assistant", text));
             }

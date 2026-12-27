@@ -7,6 +7,7 @@ use tokenizers::{EncodeOptions, Tokenizer};
 pub struct PromptTokenizer {
     tokenizer: Tokenizer,
     pub eos_id: u32,
+    pub bos_id: u32,
 }
 
 impl PromptTokenizer {
@@ -17,6 +18,7 @@ impl PromptTokenizer {
         Ok(Self {
             tokenizer,
             eos_id: 248046,
+            bos_id: 0,
         })
     }
 
@@ -26,6 +28,7 @@ impl PromptTokenizer {
         Ok(Self {
             tokenizer,
             eos_id: 248046,
+            bos_id: 0,
         })
     }
 
@@ -36,6 +39,7 @@ impl PromptTokenizer {
         Ok(Self {
             tokenizer,
             eos_id: file.eos_id().unwrap_or(248046),
+            bos_id: file.bos_id().unwrap_or(0),
         })
     }
 
@@ -55,6 +59,14 @@ impl PromptTokenizer {
         self.tokenizer
             .decode(ids, &tokenizers::DecodeOptions::default())
             .unwrap_or_default()
+    }
+
+    pub fn bos_token(&self) -> String {
+        self.tokenizer.id_to_token(self.bos_id).unwrap_or_default()
+    }
+
+    pub fn eos_token(&self) -> String {
+        self.tokenizer.id_to_token(self.eos_id).unwrap_or_default()
     }
 }
 

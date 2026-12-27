@@ -43,6 +43,10 @@ struct TemplateContext<'a> {
     add_generation_prompt: bool,
     add_vision_id: bool,
     enable_thinking: bool,
+    #[serde(default)]
+    bos_token: &'a str,
+    #[serde(default)]
+    eos_token: &'a str,
     /// Omitted when the request did not set one, so a template that branches
     /// on `reasoning_effort is defined` does not see a null.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -97,6 +101,17 @@ impl ChatTemplate {
         env.set_trim_blocks(true);
         env.set_lstrip_blocks(true);
         env.set_fuel(Some(CHAT_TEMPLATE_FUEL));
+        // Render values the way Python's Jinja2 does: True/False/None, float repr,
+        // single-quoted containers. See crate::pystr.
+        env.set_formatter(crate::pystr::formatter);
+        env.add_filter("string", crate::pystr::string_filter);
+        env.add_filter("join", crate::pystr::join_filter);
+        env.add_filter("upper", crate::pystr::upper_filter);
+        env.add_filter("lower", crate::pystr::lower_filter);
+        env.add_filter("capitalize", crate::pystr::capitalize_filter);
+        env.add_filter("trim", crate::pystr::trim_filter);
+        env.add_filter("replace", crate::pystr::replace_filter);
+        env.add_filter("title", crate::pystr::title_filter);
         // HF templates call Python's str/dict/list methods; minijinja-contrib's
         // pycompat is the same shim llama.cpp's minja provides.
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
@@ -119,8 +134,10 @@ impl ChatTemplate {
         messages: &[ChatMessage],
         add_generation_prompt: bool,
         enable_thinking: bool,
+        bos_token: &str,
+        eos_token: &str,
     ) -> Result<String, String> {
-        self.render_with(messages, add_generation_prompt, enable_thinking, None)
+        self.render_with(messages, add_generation_prompt, enable_thinking, None, bos_token, eos_token)
     }
 
     /// [`render`](Self::render) plus the OpenAI `reasoning_effort` string, when
@@ -131,6 +148,8 @@ impl ChatTemplate {
         add_generation_prompt: bool,
         enable_thinking: bool,
         reasoning_effort: Option<&str>,
+        bos_token: &str,
+        eos_token: &str,
     ) -> Result<String, String> {
         let template = self.env.get_template("chat").map_err(|e| e.to_string())?;
         let ctx = TemplateContext {
@@ -139,6 +158,8 @@ impl ChatTemplate {
             add_vision_id: false,
             enable_thinking,
             reasoning_effort,
+            bos_token,
+            eos_token,
             tools: Option::<Vec<()>>::None,
         };
         template
@@ -158,7 +179,7 @@ mod tests {
     fn fallback_template_is_chatml() {
         let t = ChatTemplate::new(DEFAULT_CHAT_TEMPLATE.to_string()).unwrap();
         let out = t
-            .render(&[ChatMessage::new("user", "hi")], true, false)
+            .render(&[ChatMessage::new("user", "hi")], true, false, "", "")
             .unwrap();
         assert_eq!(
             out,
@@ -174,7 +195,7 @@ mod tests {
         .unwrap();
         let msgs = [ChatMessage::new("user", "hi")];
         // pycompat renders bools the way Jinja does, `True`/`False`.
-        assert_eq!(t.render(&msgs, false, false).unwrap(), "unset-False");
+        assert_eq!(t.render(&msgs, false, false, "", "").unwrap(), "unset-False");
         assert_eq!(
             t.render_with(&msgs, false, true, Some("low")).unwrap(),
             "low-True"
@@ -201,12 +222,12 @@ mod tests {
             ChatMessage::new("assistant", "Hi there"),
             ChatMessage::new("user", "Bye"),
         ];
-        let out = t.render(&msgs, true, false).unwrap();
+        let out = t.render(&msgs, true, false, "", "").unwrap();
         assert!(out.starts_with("<|im_start|>system\nYou are helpful.<|im_end|>\n"));
         assert!(out.contains("<|im_start|>user\nHello<|im_end|>\n"));
         assert!(out.contains("<|im_start|>assistant\nHi there<|im_end|>\n"));
         assert!(out.ends_with("<|im_start|>assistant\n<think>\n\n</think>\n\n"));
-        let thinking = t.render(&msgs, true, true).unwrap();
+        let thinking = t.render(&msgs, true, true, "", "").unwrap();
         assert!(thinking.ends_with("<|im_start|>assistant\n<think>\n"));
     }
 }
