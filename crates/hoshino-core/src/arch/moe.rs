@@ -101,9 +101,15 @@ impl<T: Clone> KeyCache<T> {
 ///
 /// A miss writes the packed bytes into a slot of one long-lived buffer instead
 /// of allocating a new tensor and compiling a fresh upload pipeline per
-/// expert. The slots are reused in LRU order.
+/// expert. The slots are reused in LRU order. The arena is chunked: each chunk
+/// is its own tensor, at most `CHUNK_TARGET_BYTES`, because one cube buffer
+/// above ~2 GB fails to allocate on this card (a 3 GiB arena panicked at
+/// 2,162,707,200 B as a single allocation). Slots never straddle chunks.
+const CHUNK_TARGET_BYTES: usize = 256 << 20;
+
 pub struct ExpertArena {
-    buf: backend::Tensor<1>,
+    chunks: Vec<backend::Tensor<1>>,
+    chunk_slots: usize,
     slot_bytes: usize,
     slot_words: usize,
     cap: usize,
@@ -122,16 +128,34 @@ impl ExpertArena {
 
     pub fn new(device: &burn::tensor::Device, slot_bytes: usize, cap: usize) -> Self {
         let slot_words = slot_bytes.max(4).div_ceil(4);
+        let slot_bytes = slot_words * 4;
         let cap = cap.max(1);
-        let buf = backend::alloc_f32(device, slot_words * cap);
+        let chunk_slots = (CHUNK_TARGET_BYTES / slot_bytes).max(1);
+        let n_chunks = cap.div_ceil(chunk_slots);
+        let mut chunks = Vec::with_capacity(n_chunks);
+        let mut left = cap;
+        for _ in 0..n_chunks {
+            let take = left.min(chunk_slots);
+            chunks.push(backend::alloc_f32(device, slot_words * take));
+            left -= take;
+        }
         Self {
-            buf,
-            slot_bytes: slot_words * 4,
+            chunks,
+            chunk_slots,
+            slot_bytes,
             slot_words,
             cap,
             next_slot: 0,
             slots: KeyCache::new(cap),
         }
+    }
+
+    fn chunk_of(&self, slot: usize) -> (usize, usize) {
+        (slot / self.chunk_slots, slot % self.chunk_slots)
+    }
+
+    fn chunk_words(&self, chunk: usize) -> usize {
+        self.chunks[chunk].dims()[0]
     }
 
     /// Slot for `key` if resident, else `None`. The batched path counts its
@@ -149,23 +173,20 @@ impl ExpertArena {
         let slot = match self.slots.get(key) {
             Some(s) => s,
             None => {
-                let (s, _) = self.insert_pending(key, bytes)?;
-                backend::write_bytes_at(&self.buf, s * self.slot_bytes, bytes);
+                let s = self.insert_pending(key, bytes)?;
+                let (chunk, local) = self.chunk_of(s);
+                backend::write_bytes_at(&self.chunks[chunk], local * self.slot_bytes, bytes);
                 s
             }
         };
-        let view = backend::view_words_at(&self.buf, slot * self.slot_words, self.slot_words);
+        let view = self.view_at(slot);
         Ok((kind, view))
     }
 
-    /// Allocate a slot for `bytes` without writing them. The `usize` is the
-    /// slot index; the view is rebuilt on demand because the batched path
-    /// holds the borrow across the whole layer's writes.
-    fn insert_pending(
-        &mut self,
-        key: ExpertKey,
-        bytes: &[u8],
-    ) -> Result<(usize, usize), String> {
+    /// Allocate a slot for `bytes` without writing them. The view is rebuilt
+    /// on demand because the batched path holds the borrow across the whole
+    /// layer's writes.
+    fn insert_pending(&mut self, key: ExpertKey, bytes: &[u8]) -> Result<usize, String> {
         let s = if self.slots.len() >= self.cap {
             self.slots.pop_lru().map(|(_, s)| s).unwrap_or(0)
         } else {
@@ -181,7 +202,7 @@ impl ExpertArena {
             ));
         }
         self.slots.insert(key, s);
-        Ok((s, s * self.slot_bytes))
+        Ok(s)
     }
 
     pub fn slot_bytes_of(&self, _slot: usize) -> usize {
@@ -193,35 +214,56 @@ impl ExpertArena {
         self.view_at(slot)
     }
 
-    /// View like [`ExpertArena::view_of_slot`] but straight off an already-
-    /// converted arena primitive, so a layer's 24 launches convert once.
-    pub fn view_of_slot_cube(&self, cube: &backend::ArenaCube, slot: usize) -> backend::Tensor<1> {
-        backend::view_words_at_cube(cube, slot * self.slot_words, self.slot_words, self.slot_words as u64 * 4 * self.cap as u64)
+    /// Cube primitives for every chunk, converted once per layer so the 24
+    /// launches do not each re-convert a tensor.
+    pub fn arena_cubes(&self) -> Vec<backend::ArenaCube> {
+        self.chunks.iter().map(backend::arena_cube).collect()
     }
 
-    pub fn arena_cube(&self) -> backend::ArenaCube {
-        backend::arena_cube(&self.buf)
+    /// View like [`ExpertArena::view_of_slot`] off the converted chunk
+    /// primitives.
+    pub fn view_of_slot_cube(
+        &self,
+        cubes: &[backend::ArenaCube],
+        slot: usize,
+    ) -> backend::Tensor<1> {
+        let (chunk, local) = self.chunk_of(slot);
+        let total_bytes = self.chunk_words(chunk) as u64 * 4;
+        backend::view_words_at_cube(
+            &cubes[chunk],
+            local * self.slot_words,
+            self.slot_words,
+            total_bytes,
+        )
     }
 
     fn view_at(&self, slot: usize) -> backend::Tensor<1> {
-        backend::view_words_at(&self.buf, slot * self.slot_words, self.slot_words)
+        let (chunk, local) = self.chunk_of(slot);
+        backend::view_words_at(&self.chunks[chunk], local * self.slot_words, self.slot_words)
     }
 
     /// Write every pending slice of one layer in one queued pass, the way
     /// Magnitude batches a transfer run: one conversion, then one write per
     /// region, in order, before any matvec of the layer reads them. Padding
     /// happens here where the Vec is already owned, so the queue write takes
-    /// the allocation instead of copying it a second time.
-    fn flush_pending(&self, pending: &[(usize, &[u8])]) {
-        let owned: Vec<(usize, Vec<u8>)> = pending
-            .iter()
-            .map(|(offset, bytes)| {
-                let mut padded = bytes.to_vec();
-                padded.extend(std::iter::repeat_n(0, (4 - padded.len() % 4) % 4));
-                (*offset, padded)
-            })
-            .collect();
-        backend::write_owned_at_many(&self.buf, owned);
+    /// the allocation instead of copying it a second time. Writes are grouped
+    /// per chunk so each chunk keeps one primitive for the whole batch.
+    fn flush_pending(&self, pending: &[(usize, Arc<Vec<u8>>)]) {
+        if pending.is_empty() {
+            return;
+        }
+        let mut per_chunk: Vec<Vec<(usize, Vec<u8>)>> = vec![Vec::new(); self.chunks.len()];
+        for (slot, bytes) in pending {
+            let (chunk, local) = self.chunk_of(*slot);
+            let mut padded = bytes.to_vec();
+            padded.extend(std::iter::repeat_n(0, (4 - padded.len() % 4) % 4));
+            per_chunk[chunk].push((local * self.slot_bytes, padded));
+        }
+        for (chunk, items) in per_chunk.into_iter().enumerate() {
+            if !items.is_empty() {
+                backend::write_owned_at_many(&self.chunks[chunk], items);
+            }
+        }
     }
 }
 
@@ -660,22 +702,22 @@ pub fn moe_ffn_device(
     let mut pending: Vec<(usize, Arc<Vec<u8>>)> = Vec::new();
     for (&expert, &weight) in r.experts.iter().zip(r.weights.iter()) {
         let (gate_group, gate_slice) = banks.gate.locate(expert)?;
-        let (gate_kind, gate_slot, gate_off, gate_bytes) =
+        let (gate_kind, gate_slot, gate_bytes) =
             cached_weight_pending(arena, bytes_cache, layer, 0, expert, gate_group)?;
         let (up_group, up_slice) = banks.up.locate(expert)?;
-        let (up_kind, up_slot, up_off, up_bytes) =
+        let (up_kind, up_slot, up_bytes) =
             cached_weight_pending(arena, bytes_cache, layer, 1, expert, up_group)?;
         let (down_group, down_slice) = banks.down.locate(expert)?;
-        let (down_kind, down_slot, down_off, down_bytes) =
+        let (down_kind, down_slot, down_bytes) =
             cached_weight_pending(arena, bytes_cache, layer, 2, expert, down_group)?;
         if !gate_bytes.is_empty() {
-            pending.push((gate_off, gate_bytes));
+            pending.push((gate_slot, gate_bytes));
         }
         if !up_bytes.is_empty() {
-            pending.push((up_off, up_bytes));
+            pending.push((up_slot, up_bytes));
         }
         if !down_bytes.is_empty() {
-            pending.push((down_off, down_bytes));
+            pending.push((down_slot, down_bytes));
         }
         resolved.push(Resolved {
             gate_kind,
@@ -694,22 +736,16 @@ pub fn moe_ffn_device(
         });
     }
     drop(_rs);
-    let arena_cube = arena.arena_cube();
+    let arena_cubes = arena.arena_cubes();
     let mut routed = backend::zero(backend::alloc_f32(&device, w.n_embd), w.n_embd);
     let _ls = tracing::debug_span!("moe_launch").entered();
     let _flush = tracing::debug_span!("moe_flush").entered();
-    if !pending.is_empty() {
-        let refs: Vec<(usize, &[u8])> = pending
-            .iter()
-            .map(|(o, b)| (*o, b.as_slice()))
-            .collect();
-        arena.flush_pending(&refs);
-    }
+    arena.flush_pending(&pending);
     drop(_flush);
     for res in &resolved {
         let gate = launch_expert(
             res.gate_kind,
-            arena.view_of_slot_cube(&arena_cube, res.gate_slot),
+            arena.view_of_slot_cube(&arena_cubes, res.gate_slot),
             x_t,
             &ys,
             &qx,
@@ -719,7 +755,7 @@ pub fn moe_ffn_device(
         );
         let up = launch_expert(
             res.up_kind,
-            arena.view_of_slot_cube(&arena_cube, res.up_slot),
+            arena.view_of_slot_cube(&arena_cubes, res.up_slot),
             x_t,
             &ys,
             &qx,
@@ -731,7 +767,7 @@ pub fn moe_ffn_device(
         let (qa, qas) = q8(&device, &act, w.n_ff)?;
         let down = launch_expert(
             res.down_kind,
-            arena.view_of_slot_cube(&arena_cube, res.down_slot),
+            arena.view_of_slot_cube(&arena_cubes, res.down_slot),
             &act,
             &ys,
             &qa,
@@ -814,10 +850,8 @@ fn is_trellis(kind: u32) -> bool {
     (10101..=10108).contains(&kind)
 }
 
-/// The uploaded packed weight and the kind the matvec should launch. Every
-/// Like [`cached_weight`] but without writing: returns the slot and the
-/// resident byte length the caller must queue in the layer's batch. A hit
-/// returns the slot with an empty slice; a miss allocates the slot.
+/// Like [`cached_weight`] but without writing: returns the assigned slot and
+/// the bytes the caller must queue (empty on a hit) in the layer's batch.
 pub(crate) fn cached_weight_pending(
     arena: &mut ExpertArena,
     bytes_cache: &mut KeyCache<Arc<Vec<u8>>>,
@@ -825,13 +859,13 @@ pub(crate) fn cached_weight_pending(
     proj: usize,
     expert: usize,
     group: &crate::experts::ExpertGroup,
-) -> Result<(u32, usize, usize, std::sync::Arc<Vec<u8>>), String> {
+) -> Result<(u32, usize, std::sync::Arc<Vec<u8>>), String> {
     let key = (layer, proj, expert);
     let slice = group
         .slice(expert)
         .ok_or_else(|| format!("expert {expert} is not in this group"))?;
     if let Some(slot) = arena.peek_slot(key) {
-        return Ok((slice.kind, slot, arena.slot_bytes_of(slot), Arc::new(Vec::new())));
+        return Ok((slice.kind, slot, Arc::new(Vec::new())));
     }
     let bytes = if let Some(bytes) = bytes_cache.get(key) {
         bytes
@@ -845,10 +879,11 @@ pub(crate) fn cached_weight_pending(
         bytes_cache.insert(key, bytes.clone());
         bytes
     };
-    let (slot, offset) = arena.insert_pending(key, &bytes)?;
-    Ok((slice.kind, slot, offset, bytes))
+    let slot = arena.insert_pending(key, &bytes)?;
+    Ok((slice.kind, slot, bytes))
 }
 
+/// The uploaded packed weight and the kind the matvec should launch. Every
 /// codec the expert banks use has a device word now, so the packed bytes go
 /// to the device as they are read and stay there in the slice cache.
 #[tracing::instrument(skip_all, level = "debug", fields(layer, proj, expert))]
