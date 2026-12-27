@@ -11,11 +11,15 @@ use hoshino_kernels::backend;
 use hoshino_num::{dequant_row, row_bytes};
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
+use std::sync::OnceLock;
 
 /// A dense weight matrix: f32 for the host reference, plus the packed bytes
-/// when the device matvec can read them directly.
+/// when the device matvec can read them directly. The f32 rows are only
+/// materialized when a host path reads them: a packed matrix runs from its
+/// packed bytes on the device, and holding the f32 copy too cost ~6 GB of
+/// host RAM that the page cache needed for the expert weights.
 pub struct Dense {
-    f32: Vec<f32>,
+    f32: OnceLock<Vec<f32>>,
     kind: u32,
     packed: Option<Vec<u8>>,
     rows: usize,
@@ -32,20 +36,33 @@ impl Dense {
         rows: usize,
         cols: usize,
     ) -> Result<Self, String> {
-        let mut f32 = dequant_row(kind, bytes, rows * cols)?;
-        crate::arch::scale::finish(file, name, &mut f32, row_off)?;
         // Companion scales are applied on the host decode and are not part of
         // the packed codec, so a scaled matrix stays on the f32 device path.
         let (tensor_scale, row_scale) = crate::arch::scale::companions(file, name)?;
         let unscaled = tensor_scale.is_empty() && row_scale.is_empty();
         let supported = kind != 0 && kind != 1 && cols % 32 == 0 && unscaled;
         let packed = supported.then(|| bytes.to_vec());
+        let f32 = OnceLock::new();
+        if packed.is_none() {
+            let mut f32_rows = dequant_row(kind, bytes, rows * cols)?;
+            crate::arch::scale::finish(file, name, &mut f32_rows, row_off)?;
+            let _ = f32.set(f32_rows);
+        }
         Ok(Self {
             f32,
             kind: if supported { kind } else { 0 },
             packed,
             rows,
             cols,
+        })
+    }
+
+    /// The f32 rows, dequantized from the packed bytes the first time a host
+    /// path asks for them.
+    fn materialize(&self) -> &Vec<f32> {
+        self.f32.get_or_init(|| match &self.packed {
+            Some(bytes) => dequant_row(self.kind, bytes, self.rows * self.cols).unwrap_or_default(),
+            None => Vec::new(),
         })
     }
 
@@ -62,7 +79,11 @@ impl Dense {
     }
 
     pub fn truncate(&mut self, len: usize) {
-        self.f32.truncate(len);
+        let _ = self.materialize();
+        self.f32
+            .get_mut()
+            .expect("materialize just initialized the f32 rows")
+            .truncate(len);
     }
 
 }
@@ -71,20 +92,25 @@ impl Deref for Dense {
     type Target = [f32];
 
     fn deref(&self) -> &[f32] {
-        &self.f32
+        self.materialize()
     }
 }
 
 impl DerefMut for Dense {
     fn deref_mut(&mut self) -> &mut [f32] {
-        &mut self.f32
+        self.materialize();
+        self.f32
+            .get_mut()
+            .expect("materialize just initialized the f32 rows")
     }
 }
 
 impl From<Vec<f32>> for Dense {
     fn from(f32: Vec<f32>) -> Self {
+        let cell = OnceLock::new();
+        let _ = cell.set(f32);
         Self {
-            f32,
+            f32: cell,
             kind: 0,
             packed: None,
             rows: 0,
@@ -166,7 +192,7 @@ impl DenseCache {
 
     fn weight(&mut self, device: &burn::tensor::Device, w: &Dense) -> backend::Tensor<1> {
         let Some(bytes) = &w.packed else {
-            return self.get(device, &w.f32);
+            return self.get(device, &w[..]);
         };
         let key = (w.kind as usize, bytes.as_ptr() as usize, bytes.len());
         if let Some(t) = self.map.get(&key) {

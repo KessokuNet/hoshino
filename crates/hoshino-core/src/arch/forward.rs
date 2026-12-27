@@ -306,12 +306,51 @@ struct AttnWeights {
     k_norm: Vec<f32>,
 }
 
+/// The token-embedding table, read straight from the mapped GGUF: one row
+/// dequantized per token instead of holding the whole vocabulary in f32
+/// (~2 GB for this model) in host RAM.
+struct EmbTable {
+    map: hoshino_gguf::loader::Mapped,
+    kind: u32,
+    row_bytes: usize,
+    n_embd: usize,
+}
+
+impl EmbTable {
+    fn open(file: &GgufFile, hp: &Hparams) -> Result<Self, String> {
+        let info = file
+            .tensor("token_embd.weight")
+            .ok_or("token_embd.weight not found")?;
+        let row_bytes = hoshino_num::row_bytes(info.kind, hp.n_embd).ok_or_else(|| {
+            format!(
+                "token_embd kind {} cannot pack {}-wide rows",
+                info.kind, hp.n_embd
+            )
+        })?;
+        Ok(Self {
+            map: file.map_at(info.offset, info.size)?,
+            kind: info.kind,
+            row_bytes,
+            n_embd: hp.n_embd,
+        })
+    }
+
+    fn row(&self, token: usize) -> Result<Vec<f32>, String> {
+        let bytes = self.map.as_slice();
+        let start = token * self.row_bytes;
+        let row = bytes
+            .get(start..start + self.row_bytes)
+            .ok_or_else(|| format!("token {token} is outside the mapped embedding table"))?;
+        dequant_row(self.kind, row, self.n_embd)
+    }
+}
+
 /// The weights one token step reads, minus the routed experts, which stay
 /// mapped in [`Trunk::banks`].
 pub struct Trunk {
     hp: Hparams,
-    /// `[n_vocab, n_embd]`, row per token.
-    emb: Vec<f32>,
+    /// `[n_vocab, n_embd]`, row per token, read from the mapped file.
+    emb: EmbTable,
     /// Per trunk layer, `None` on a full-attention layer.
     gdn: Vec<Option<GdnWeights>>,
     attn: Vec<Option<AttnWeights>>,
@@ -368,11 +407,7 @@ impl Trunk {
             "trunk config: expert placement, arena budget, paged KV budget"
         );
 
-        let emb_info = file
-            .tensor("token_embd.weight")
-            .ok_or("token_embd.weight not found")?;
-        let emb_bytes = file.read_tensor_bytes_at(emb_info)?;
-        let emb = dequant_row(emb_info.kind, &emb_bytes, hp.n_vocab * hp.n_embd)?;
+        let emb = EmbTable::open(file, &hp)?;
 
         let mut gdn = Vec::with_capacity(layers);
         let mut attn = Vec::with_capacity(layers);
@@ -529,10 +564,10 @@ impl Trunk {
                 self.hp.n_vocab
             ));
         }
-        let src = &self.emb[row * self.hp.n_embd..(row + 1) * self.hp.n_embd];
+        let src = self.emb.row(row)?;
         let mut res = vec![0.0f32; self.hp.hc_width()];
         for stream in 0..self.hp.hc {
-            res[stream * self.hp.n_embd..(stream + 1) * self.hp.n_embd].copy_from_slice(src);
+            res[stream * self.hp.n_embd..(stream + 1) * self.hp.n_embd].copy_from_slice(&src);
         }
         Ok(res)
     }
