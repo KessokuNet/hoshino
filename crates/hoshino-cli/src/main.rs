@@ -3,7 +3,6 @@ mod span_time;
 
 use clap::{Args, Parser, Subcommand};
 use hoshino_core::ModelArch;
-use hoshino_core::arch::{Lfm3Arch, Qwen4expArch, Qwen35Arch, planned};
 use hoshino_gguf::metadata_str;
 use hoshino_hub::{ModelSpec, ModelStore};
 use hoshino_kernels::probe_client;
@@ -393,7 +392,7 @@ fn load_runner(
     let family = metadata_str(&gguf.metadata, "general.architecture").unwrap_or("");
     let tok = hoshino_text::PromptTokenizer::from_gguf(&gguf).map_err(|e| e.to_string())?;
     let template = hoshino_chat::ChatTemplate::from_gguf(&gguf).map_err(|e| e.to_string())?;
-    let model = load_arch(&gguf, family, args.context, &args.runtime.trunk_config())?;
+    let model = hoshino_core::load_arch(&gguf, family, args.context, &args.runtime.trunk_config())?;
     Ok((tok, model, template))
 }
 
@@ -588,53 +587,6 @@ fn run_chat(args: RunArgs) {
                 messages.pop();
             }
         }
-    }
-}
-
-pub fn load_arch(
-    gguf: &hoshino_gguf::GgufFile,
-    family: &str,
-    ctx: usize,
-    cfg: &hoshino_core::TrunkConfig,
-) -> Result<Box<dyn ModelArch>, String> {
-    match family {
-        "qwen35" => {
-            hoshino_gguf::validate_qwen35_q4_k_m(gguf)?;
-            let eos_id = gguf.eos_id().unwrap_or(248046);
-            let mut arch = Qwen35Arch::new(gguf, eos_id);
-            arch.setup(gguf, ctx)?;
-            Ok(Box::new(arch))
-        }
-        "lfm3" => {
-            let eos_id = gguf
-                .eos_id()
-                .ok_or("GGUF is missing tokenizer.ggml.eos_token_id")?;
-            let mut arch = Lfm3Arch::new(gguf, eos_id)?;
-            arch.setup(gguf, ctx)?;
-            Ok(Box::new(arch))
-        }
-        "dory2" => {
-            let eos_id = gguf
-                .eos_id()
-                .ok_or("GGUF is missing tokenizer.ggml.eos_token_id")?;
-            let mut arch = hoshino_core::Dory2Arch::new(eos_id);
-            arch.setup(gguf, ctx)?;
-            Ok(Box::new(arch))
-        }
-        "qwen4exp" => {
-            let eos_id = gguf
-                .eos_id()
-                .ok_or("GGUF is missing tokenizer.ggml.eos_token_id")?;
-            let mut arch = Qwen4expArch::new(eos_id);
-            arch.setup(gguf, ctx, cfg)?;
-            Ok(Box::new(arch))
-        }
-        other => match planned(other) {
-            Some(arch) => Err(arch.unimplemented()),
-            None => Err(format!(
-                "unsupported model architecture '{other}', expected qwen35, lfm3, dory2 or qwen4exp"
-            )),
-        },
     }
 }
 

@@ -27,6 +27,54 @@ pub use lfm3::Lfm3Arch;
 pub use plan::{PLANNED, Planned, planned};
 pub use qwen35::Qwen35Arch;
 
+/// Construct a [`ModelArch`] from a parsed GGUF. Shared by the CLI and benches.
+pub fn load_arch(
+    gguf: &hoshino_gguf::GgufFile,
+    family: &str,
+    ctx: usize,
+    cfg: &crate::TrunkConfig,
+) -> Result<Box<dyn ModelArch>, String> {
+    match family {
+        "qwen35" => {
+            hoshino_gguf::validate_qwen35_q4_k_m(gguf)?;
+            let eos_id = gguf.eos_id().unwrap_or(248046);
+            let mut arch = Qwen35Arch::new(gguf, eos_id);
+            arch.setup(gguf, ctx)?;
+            Ok(Box::new(arch))
+        }
+        "lfm3" => {
+            let eos_id = gguf
+                .eos_id()
+                .ok_or("GGUF is missing tokenizer.ggml.eos_token_id")?;
+            let mut arch = Lfm3Arch::new(gguf, eos_id)?;
+            arch.setup(gguf, ctx)?;
+            Ok(Box::new(arch))
+        }
+        "dory2" => {
+            let eos_id = gguf
+                .eos_id()
+                .ok_or("GGUF is missing tokenizer.ggml.eos_token_id")?;
+            let mut arch = Dory2Arch::new(eos_id);
+            arch.setup(gguf, ctx)?;
+            Ok(Box::new(arch))
+        }
+        "qwen4exp" => {
+            let eos_id = gguf
+                .eos_id()
+                .ok_or("GGUF is missing tokenizer.ggml.eos_token_id")?;
+            let mut arch = Qwen4expArch::new(eos_id);
+            arch.setup(gguf, ctx, cfg)?;
+            Ok(Box::new(arch))
+        }
+        other => match planned(other) {
+            Some(arch) => Err(arch.unimplemented()),
+            None => Err(format!(
+                "unsupported model architecture '{other}', expected qwen35, lfm3, dory2 or qwen4exp"
+            )),
+        },
+    }
+}
+
 /// Why a generation stopped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
