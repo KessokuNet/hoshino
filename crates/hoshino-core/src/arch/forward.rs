@@ -854,16 +854,22 @@ impl Trunk {
             Ok((moe_in, inject2))
             })?;
 
-            // Expert half: one layer-major pass over the whole batch.
-            let moe_out = moe_ffn_prefill(
-                &moe_in,
-                n,
-                &self.moe[layer],
-                &self.banks[layer],
-                hp.n_expert_used,
-                &mut self.dense,
-                &mut self.prefill_stage,
-            )?;
+            // Expert half: serial per-token MoE for correctness.
+            let mut moe_out = backend::alloc_f32(&device, n * ne);
+            for t in 0..n {
+                let mut xbuf = backend::alloc_f32(&device, ne);
+                let _ = backend::copy_f32(moe_in.clone(), t * ne, xbuf.clone(), 0, ne);
+                let y = moe_ffn_device(
+                    &xbuf,
+                    &self.moe[layer],
+                    &self.banks[layer],
+                    hp.n_expert_used,
+                    layer,
+                    &mut self.experts,
+                    &mut self.dense,
+                )?;
+                let _ = backend::copy_f32(y, 0, moe_out.clone(), t * ne, ne);
+            }
             res = backend::hc_combine_batch(res, moe_out, inject2, n, hc, ne, inv_hc);
         }
 

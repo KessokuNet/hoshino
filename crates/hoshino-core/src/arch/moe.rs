@@ -939,7 +939,14 @@ fn prefill_expert_projection(
         ));
     }
     for (j, &(pair_start, n_tokens)) in groups.iter().enumerate() {
-        let w_base = slab_base + j * slice_bytes;
+        let w_base_bytes = slab_base + j * slice_bytes;
+        // The IQ kernel addresses weights as u32 words; Q4_K addresses them
+        // as 4-word vectors (the backend divides by 16).
+        let w_base = if kind == 12 {
+            w_base_bytes
+        } else {
+            w_base_bytes / 4
+        };
         if kind == 12 {
             let _ = backend::matmul_q4k_grouped(
                 stage.clone(),
