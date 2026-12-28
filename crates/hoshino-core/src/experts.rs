@@ -147,6 +147,18 @@ impl ExpertGroup {
         self.kind
     }
 
+    /// The whole mapped tensor when every expert is stored in expert order
+    /// (`row_of[e] == Some(e)`, no split-codec map): expert `e`'s slice is at
+    /// `e * rows * row_bytes`, so one write stages the whole bank.
+    pub fn whole_slab(&self) -> Option<&[u8]> {
+        let identity = self
+            .row_of
+            .iter()
+            .enumerate()
+            .all(|(e, r)| *r == Some(e));
+        identity.then(|| self.map.as_slice())
+    }
+
     /// The rows of expert `expert`, or `None` when the expert lives in the
     /// group's other half.
     pub fn slice(&self, expert: usize) -> Option<ExpertSlice> {
@@ -282,6 +294,15 @@ impl ExpertBank {
     pub fn pin(&self, expert: usize) -> Result<(), String> {
         let (group, _) = self.locate(expert)?;
         group.pin(expert)
+    }
+
+    /// The whole bank as one slab when both halves are unified in expert
+    /// order (no split-codec map): one write stages all experts of a layer.
+    pub fn whole_slab(&self) -> Option<&[u8]> {
+        if self.hi.is_some() {
+            return None;
+        }
+        self.lo.whole_slab()
     }
 
     /// Packed bytes of the largest expert slice in this bank, including the

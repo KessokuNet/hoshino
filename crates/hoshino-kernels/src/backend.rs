@@ -1719,6 +1719,12 @@ pub fn upload_bytes(device: &burn::tensor::Device, bytes: &[u8]) -> Tensor<1> {
 /// The handle must already be allocated; only the copy is issued, so a slot
 /// that left the arena is refilled without a new buffer or pipeline.
 pub fn write_bytes_at(arena: &Tensor<1>, offset: usize, bytes: &[u8]) {
+    write_owned_at(arena, offset, bytes.to_vec());
+}
+
+/// Owned form of [`write_bytes_at`]: `from_bytes_vec` takes the allocation
+/// instead of copying it a second time.
+pub fn write_owned_at(arena: &Tensor<1>, offset: usize, bytes: Vec<u8>) {
     let cube: CubeTensor = arena
         .clone()
         .try_into_primitive::<burn_cubecl::Cube>()
@@ -1731,7 +1737,7 @@ pub fn write_bytes_at(arena: &Tensor<1>, offset: usize, bytes: &[u8]) {
         .offset_end(total.saturating_sub(offset + bytes.len()) as u64);
     cube.client.write(
         &handle,
-        burn::cubecl::bytes::Bytes::from_bytes_vec(bytes.to_vec()),
+        burn::cubecl::bytes::Bytes::from_bytes_vec(bytes),
     );
 }
 
@@ -2264,6 +2270,363 @@ pub fn matmul(
     ))
 }
 
+fn cube_of(t: &Tensor<1>, what: &str) -> CubeTensor {
+    t.clone()
+        .try_into_primitive::<burn_cubecl::Cube>()
+        .unwrap_or_else(|_| panic!("{what} is a cube tensor"))
+}
+
+/// Batched F32 matmul (router, shared-expert gate scalar): f32 weights, f32
+/// activations, 4-token tile.
+pub fn matmul_f32(
+    w: Tensor<1>,
+    x: Tensor<1>,
+    out: Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+) -> Tensor<1> {
+    let wc = cube_of(&w, "matmul_f32 weight");
+    let xc = cube_of(&x, "matmul_f32 input");
+    let oc = cube_of(&out, "matmul_f32 output");
+    Ops::matmul_f32(
+        &oc.client,
+        &wc.handle,
+        &xc.handle,
+        &oc.handle,
+        out_dim,
+        in_dim,
+        m,
+    );
+    out
+}
+
+/// One routed expert's batched IQ matmul over its pair list (`pairs` are u32
+/// bit patterns in an f32 allocation).
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_iq_grouped(
+    kind: u32,
+    w: Tensor<1>,
+    w_words: usize,
+    y: Tensor<1>,
+    ys: Tensor<1>,
+    pairs: Tensor<1>,
+    pairs_len: usize,
+    out: Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+    pair_start: usize,
+    n_tokens: usize,
+    m_pairs: usize,
+    w_base: usize,
+    by_pair: u32,
+    n_used: usize,
+) -> Tensor<1> {
+    let wc = cube_of(&w, "grouped weight");
+    let yc = cube_of(&y, "grouped input");
+    let ysc = cube_of(&ys, "grouped scale");
+    let pc = cube_of(&pairs, "grouped pairs");
+    let oc = cube_of(&out, "grouped output");
+    Ops::matmul_iq_grouped(
+        &oc.client,
+        format(kind),
+        &wc.handle,
+        w_words,
+        &yc.handle,
+        &ysc.handle,
+        &pc.handle,
+        pairs_len,
+        &oc.handle,
+        out_dim,
+        in_dim,
+        pair_start,
+        n_tokens,
+        m_pairs,
+        w_base,
+        by_pair,
+        n_used,
+    );
+    out
+}
+
+/// One routed expert's batched Q4_K matmul over its pair list.
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_q4k_grouped(
+    w: Tensor<1>,
+    w_words: usize,
+    y: Tensor<1>,
+    ys: Tensor<1>,
+    pairs: Tensor<1>,
+    pairs_len: usize,
+    out: Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+    pair_start: usize,
+    n_tokens: usize,
+    m_pairs: usize,
+    w_base: usize,
+    by_pair: u32,
+    n_used: usize,
+) -> Tensor<1> {
+    let wc = cube_of(&w, "grouped weight");
+    let yc = cube_of(&y, "grouped input");
+    let ysc = cube_of(&ys, "grouped scale");
+    let pc = cube_of(&pairs, "grouped pairs");
+    let oc = cube_of(&out, "grouped output");
+    Ops::matmul_q4k_grouped(
+        &oc.client,
+        &wc.handle,
+        w_words,
+        &yc.handle,
+        &ysc.handle,
+        &pc.handle,
+        pairs_len,
+        &oc.handle,
+        out_dim,
+        in_dim,
+        pair_start,
+        n_tokens,
+        m_pairs,
+        w_base,
+        by_pair,
+        n_used,
+    );
+    out
+}
+
+/// Batched hyper-connection RMS norm + Q8 quantize over a chunk.
+#[allow(clippy::too_many_arguments)]
+pub fn hc_rms_norm_q8_batch(
+    x: Tensor<1>,
+    norm: Tensor<1>,
+    out: Tensor<1>,
+    y: Tensor<1>,
+    ys: Tensor<1>,
+    count: usize,
+    hc: usize,
+    ne: usize,
+    eps: f32,
+) -> (Tensor<1>, Tensor<1>, Tensor<1>) {
+    let xc = cube_of(&x, "hc_rms_norm_q8_batch x");
+    let nc = cube_of(&norm, "hc_rms_norm_q8_batch norm");
+    let oc = cube_of(&out, "hc_rms_norm_q8_batch out");
+    let yc = cube_of(&y, "hc_rms_norm_q8_batch y");
+    let ysc = cube_of(&ys, "hc_rms_norm_q8_batch ys");
+    Ops::hc_rms_norm_q8_batch(
+        &oc.client,
+        &xc.handle,
+        &nc.handle,
+        &oc.handle,
+        &yc.handle,
+        &ysc.handle,
+        count,
+        hc,
+        ne,
+        eps,
+    );
+    (out, y, ys)
+}
+
+pub fn hc_gate_sum_batch(
+    xn: Tensor<1>,
+    gate: Tensor<1>,
+    out: Tensor<1>,
+    count: usize,
+    hc: usize,
+    ne: usize,
+    scale: f32,
+) -> Tensor<1> {
+    let xc = cube_of(&xn, "hc_gate_sum_batch xn");
+    let gc = cube_of(&gate, "hc_gate_sum_batch gate");
+    let oc = cube_of(&out, "hc_gate_sum_batch out");
+    Ops::hc_gate_sum_batch(
+        &oc.client,
+        &xc.handle,
+        &gc.handle,
+        &oc.handle,
+        count,
+        hc,
+        ne,
+        scale,
+    );
+    out
+}
+
+pub fn hc_combine_batch(
+    res: Tensor<1>,
+    sub: Tensor<1>,
+    inject: Tensor<1>,
+    count: usize,
+    hc: usize,
+    ne: usize,
+    inv_hc: f32,
+) -> Tensor<1> {
+    let rc = cube_of(&res, "hc_combine_batch res");
+    let sc = cube_of(&sub, "hc_combine_batch sub");
+    let ic = cube_of(&inject, "hc_combine_batch inject");
+    Ops::hc_combine_batch(
+        &rc.client,
+        &rc.handle,
+        &sc.handle,
+        &ic.handle,
+        count,
+        hc,
+        ne,
+        inv_hc,
+    );
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rms_norm_heads_batch(
+    x: Tensor<1>,
+    w: Tensor<1>,
+    out: Tensor<1>,
+    count: usize,
+    n_heads: usize,
+    dim: usize,
+    in_stride: usize,
+    row_stride: usize,
+    eps: f32,
+) -> Tensor<1> {
+    let xc = cube_of(&x, "rms_norm_heads_batch x");
+    let wc = cube_of(&w, "rms_norm_heads_batch w");
+    let oc = cube_of(&out, "rms_norm_heads_batch out");
+    Ops::rms_norm_heads_batch(
+        &oc.client,
+        &xc.handle,
+        &wc.handle,
+        &oc.handle,
+        count,
+        n_heads,
+        dim,
+        in_stride,
+        row_stride,
+        eps,
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn rope_tail_apply_batch(
+    x: Tensor<1>,
+    n_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    start: usize,
+    count: usize,
+    freq_base: f32,
+) -> Tensor<1> {
+    let xc = cube_of(&x, "rope_tail_apply_batch x");
+    Ops::rope_tail_apply_batch(
+        &xc.client,
+        &xc.handle,
+        n_heads,
+        head_dim,
+        rope_dim,
+        start,
+        count,
+        freq_base,
+    );
+    x
+}
+
+pub fn attn_gate_batch(
+    attn: Tensor<1>,
+    qfull: Tensor<1>,
+    out: Tensor<1>,
+    count: usize,
+    n_heads: usize,
+    head_dim: usize,
+) -> Tensor<1> {
+    let ac = cube_of(&attn, "attn_gate_batch attn");
+    let qc = cube_of(&qfull, "attn_gate_batch qfull");
+    let oc = cube_of(&out, "attn_gate_batch out");
+    Ops::attn_gate_batch(
+        &oc.client,
+        &ac.handle,
+        &qc.handle,
+        &oc.handle,
+        count,
+        n_heads,
+        head_dim,
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn kv_store_chunk(
+    k: Tensor<1>,
+    v: Tensor<1>,
+    kcache: Tensor<1>,
+    vcache: Tensor<1>,
+    pos0: usize,
+    row: usize,
+    count: usize,
+    capacity: usize,
+) -> (Tensor<1>, Tensor<1>) {
+    let kc = cube_of(&k, "kv_store_chunk k");
+    let vc = cube_of(&v, "kv_store_chunk v");
+    let kcc = cube_of(&kcache, "kv_store_chunk kcache");
+    let vcc = cube_of(&vcache, "kv_store_chunk vcache");
+    Ops::kv_store_chunk(
+        &kcc.client,
+        &kc.handle,
+        &vc.handle,
+        &kcc.handle,
+        &vcc.handle,
+        pos0,
+        row,
+        count,
+        capacity,
+    );
+    (kcache, vcache)
+}
+
+pub fn gated_add_batch(
+    routed: Tensor<1>,
+    shared: Tensor<1>,
+    glyph: Tensor<1>,
+    count: usize,
+    ne: usize,
+) -> Tensor<1> {
+    let rc = cube_of(&routed, "gated_add_batch routed");
+    let sc = cube_of(&shared, "gated_add_batch shared");
+    let gc = cube_of(&glyph, "gated_add_batch glyph");
+    Ops::gated_add_batch(
+        &rc.client,
+        &rc.handle,
+        &sc.handle,
+        &gc.handle,
+        count,
+        ne,
+    );
+    routed
+}
+
+pub fn routed_combine(
+    routed: Tensor<1>,
+    pair_out: Tensor<1>,
+    weights: Tensor<1>,
+    count: usize,
+    ne: usize,
+    n_used: usize,
+) -> Tensor<1> {
+    let rc = cube_of(&routed, "routed_combine routed");
+    let pc = cube_of(&pair_out, "routed_combine pair_out");
+    let wc = cube_of(&weights, "routed_combine weights");
+    Ops::routed_combine(
+        &rc.client,
+        &rc.handle,
+        &pc.handle,
+        &wc.handle,
+        count,
+        ne,
+        n_used,
+    );
+    routed
+}
+
 pub fn kq_fma(
     kind: u32,
     w: Tensor<1>,
@@ -2503,6 +2866,43 @@ pub fn attn_cubek_prefill(
         seq_len,
         scale,
     )))
+}
+
+/// [`attn_cubek_prefill`] with a caller-owned cubek scratch, so a prefill of
+/// many chunks and layers does not allocate a fresh workspace per call.
+#[allow(clippy::too_many_arguments)]
+pub fn attn_cubek_prefill_cached(
+    q: Tensor<1>,
+    kcache: Tensor<1>,
+    vcache: Tensor<1>,
+    out: Tensor<1>,
+    n_heads: usize,
+    n_kv: usize,
+    head_dim: usize,
+    n_queries: usize,
+    seq_len: usize,
+    scale: f32,
+    scratch: &mut crate::attention::DecodeScratch,
+) -> Result<Tensor<1>, String> {
+    let qc = cube_of(&q, "attn prefill q");
+    let kc = cube_of(&kcache, "attn prefill kcache");
+    let vc = cube_of(&vcache, "attn prefill vcache");
+    let oc = cube_of(&out, "attn prefill out");
+    Ops::attn_cubek_prefill(
+        &oc.client,
+        &qc.handle,
+        &kc.handle,
+        &vc.handle,
+        &oc.handle,
+        n_heads,
+        n_kv,
+        head_dim,
+        n_queries,
+        seq_len,
+        scale,
+        scratch,
+    )?;
+    Ok(out)
 }
 
 pub fn attn_gate(

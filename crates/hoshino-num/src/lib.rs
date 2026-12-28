@@ -35,7 +35,8 @@ pub use blocks::{
     dequant_pq2_0m, dequant_pq2_0m_row, dequant_q2_0, dequant_q4_0, dequant_q4_k, dequant_q5_k,
     dequant_q6_k, dequant_q8_0, dequant_row, elems_per_block, eq_slice_dot, ggml, iq1_s_chunk,
     iq2_s_chunk, iq2_xs_chunk, iq2_xxs_chunk, iq3_s_chunk, iq3_xxs_chunk, iq4_nl_chunk,
-    iq4_xs_chunk, load_pq2_slice, load_q4_0_word, load_q4k_chunk, load_q4k_word, load_q5k_chunk,
+    iq4_xs_chunk, iq1_s_chunk4, iq2_s_chunk4, iq2_xs_chunk4, iq2_xxs_chunk4, iq3_s_chunk4,
+    iq3_xxs_chunk4, iq4_xs_chunk4, load_pq2_slice, load_q4_0_word, load_q4k_chunk, load_q4k_word, load_q5k_chunk,
     load_q5k_word, load_q6k_word, load_q8_0_word, p5_slice_dot, quantize_pq2_0m, row_bytes,
     scale_min_k4, store_pq2_slice, t3_slice_dot, u27_slice_dot, u81_slice_dot,
 };

@@ -183,6 +183,47 @@ pub fn mix_tensor(
     Ok((dst, inject))
 }
 
+/// The batched form of [`mix_tensor`]: the residual is `count` token-major
+/// rows of `hc * ne` and every projection runs the prefill matmul.
+#[tracing::instrument(skip_all, err)]
+pub fn mix_tensor_batch(
+    res: &backend::Tensor<1>,
+    w: &HcMix,
+    dense: &mut DenseCache,
+    count: usize,
+) -> Result<(backend::Tensor<1>, Option<backend::Tensor<1>>), String> {
+    let hcw = w.hc * w.ne;
+    if count == 0 || res.dims()[0] != count * hcw {
+        return Err(format!(
+            "batched hyper-connection mix reads {count} x {hcw}, the residual has {}",
+            res.dims()[0]
+        ));
+    }
+    let device = backend::vulkan_device();
+    let norm = dense.get(&device, &w.norm);
+    let xn = backend::alloc_f32(&device, count * hcw);
+    let qy = backend::alloc_f32(&device, count * hcw);
+    let qys = backend::alloc_f32(&device, count * hcw / 32);
+    let (xn, qy, qys) = tracing::debug_span!("mix_norm").in_scope(|| {
+        backend::hc_rms_norm_q8_batch(res.clone(), norm, xn, qy, qys, count, w.hc, w.ne, w.eps)
+    });
+    let scale = 1.0 / w.hc as f32;
+    let q8x = (qy, qys);
+    let lo = tracing::debug_span!("mix_lo").in_scope(|| {
+        dense.matmul_q(&device, &w.lo, &xn, Some(&q8x), w.low_rank, hcw, count)
+    });
+    let lo = backend::hc_lo_act(lo, scale, count * w.low_rank);
+    let gate = tracing::debug_span!("mix_up").in_scope(|| {
+        dense.matmul_q(&device, &w.up, &lo, None, hcw, w.low_rank, count)
+    });
+    let dst = backend::alloc_f32(&device, count * w.ne);
+    let dst = backend::hc_gate_sum_batch(xn.clone(), gate, dst, count, w.hc, w.ne, scale);
+    let inject = w.inject.as_ref().map(|inj_w| {
+        dense.matmul_q(&device, inj_w, &xn, Some(&q8x), w.hc, hcw, count)
+    });
+    Ok((dst, inject))
+}
+
 /// Scatter the sublayer output `sub` back over every stream of the widened
 /// residual, on the device. `inject` is the raw logit [`mix_tensor`] returned.
 pub fn combine_tensor(

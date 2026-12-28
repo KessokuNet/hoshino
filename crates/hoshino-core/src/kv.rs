@@ -119,6 +119,61 @@ impl PagedKv {
         Ok(())
     }
 
+    /// Append `count` token rows at `pos` in one launch. The block table is
+    /// identity, so token `pos` sits at flat offset `pos * row` in the pool
+    /// and attention reads it as one contiguous `[tokens, row]` cache.
+    pub fn push_chunk(
+        &mut self,
+        k: backend::Tensor<1>,
+        v: backend::Tensor<1>,
+        pos: usize,
+        count: usize,
+    ) -> Result<(), String> {
+        if pos != self.tokens {
+            return Err(format!(
+                "paged kv: chunk at {pos}, cache has {} tokens",
+                self.tokens
+            ));
+        }
+        let end = pos + count;
+        if end > self.capacity_tokens() {
+            return Err(format!(
+                "paged kv: chunk ends at {end}, past the {}-slot budget ({} tokens)",
+                self.max_slots,
+                self.capacity_tokens()
+            ));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        let last_block = (end - 1) / self.block_tokens;
+        if last_block >= self.table.len() {
+            let device = self.k_dev.device();
+            for b in self.table.len()..=last_block {
+                self.table.push(b as u32);
+            }
+            self.table_dev = backend::upload_u32(&device, &self.table);
+        }
+        debug_assert!(
+            self.table.iter().enumerate().all(|(i, &s)| s == i as u32),
+            "push_chunk assumes an identity block table"
+        );
+        let (k, v) = backend::kv_store_chunk(
+            k,
+            v,
+            self.k_dev.clone(),
+            self.v_dev.clone(),
+            pos,
+            self.row,
+            count,
+            self.max_slots * self.block_tokens,
+        );
+        self.k_dev = k;
+        self.v_dev = v;
+        self.tokens = end;
+        Ok(())
+    }
+
     pub fn clear(&mut self) {
         self.tokens = 0;
         self.table.clear();

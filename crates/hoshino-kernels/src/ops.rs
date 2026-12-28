@@ -10,10 +10,11 @@ use hoshino_num::blocks::{
     VALUES, iq1s_grid, iq2s_grid, iq2xs_grid, iq2xxs_grid, iq3s_grid, iq3xxs_grid, ksigns_iq2xs,
 };
 use hoshino_num::{
-    QuantFormat, eq_slice_dot, iq1_s_chunk, iq2_s_chunk, iq2_xs_chunk, iq2_xxs_chunk, iq3_s_chunk,
-    iq3_xxs_chunk, iq4_nl_chunk, iq4_xs_chunk, load_pq2_slice, load_q4_0_word, load_q4k_chunk,
-    load_q5k_chunk, load_q6k_word, load_q8_0_word, p5_slice_dot, store_pq2_slice, t3_slice_dot,
-    u27_slice_dot, u81_slice_dot,
+    QuantFormat, eq_slice_dot, iq1_s_chunk, iq1_s_chunk4, iq2_s_chunk, iq2_s_chunk4,
+    iq2_xs_chunk, iq2_xs_chunk4, iq2_xxs_chunk, iq2_xxs_chunk4, iq3_s_chunk, iq3_s_chunk4,
+    iq3_xxs_chunk, iq3_xxs_chunk4, iq4_nl_chunk, iq4_xs_chunk, iq4_xs_chunk4, load_pq2_slice,
+    load_q4_0_word, load_q4k_chunk, load_q5k_chunk, load_q6k_word, load_q8_0_word, p5_slice_dot,
+    store_pq2_slice, t3_slice_dot, u27_slice_dot, u81_slice_dot,
 };
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -905,6 +906,600 @@ pub fn matmul_q4_0(
     }
 }
 
+/// Batched IQ matmul (prefill GEMM): the 4-token tile of [`matmul_q4k`], with
+/// each 32-weight IQ chunk decoded once and dotted against every live token.
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_iq(
+    w: &[u32],
+    grid64: &[u32],
+    grid32: &[u32],
+    signs: &[u32],
+    vals: &[f32],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+    kind: u32,
+    block_bytes: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let t0 = (CUBE_POS_Z as usize) * TOKENS_PER_TILE;
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+        * ROWS_PER_GROUP
+        + tid / 64usize)
+        * ROWS_PER_LANE;
+    if row < out_dim && t0 < m {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        let nb = in_dim / 256usize;
+        let chunk = lane % 8usize;
+        let base0 = row * nb * block_bytes;
+        let base1 = row2 * nb * block_bytes;
+        let t1 = if t0 + 1usize < m { t0 + 1usize } else { m - 1usize };
+        let t2 = if t0 + 2usize < m { t0 + 2usize } else { m - 1usize };
+        let t3 = if t0 + 3usize < m { t0 + 3usize } else { m - 1usize };
+        let mut a0 = 0.0f32;
+        let mut a1 = 0.0f32;
+        let mut a2 = 0.0f32;
+        let mut a3 = 0.0f32;
+        let mut c0 = 0.0f32;
+        let mut c1 = 0.0f32;
+        let mut c2 = 0.0f32;
+        let mut c3 = 0.0f32;
+        let mut b = lane / 8usize;
+        while b < nb {
+            let off = b * 256usize + chunk * 32usize;
+            let (p0, p1, p2, p3) = iq_chunk_dot4(
+                w,
+                base0 + b * block_bytes,
+                chunk,
+                y,
+                ys,
+                t0 * in_dim + off,
+                t1 * in_dim + off,
+                t2 * in_dim + off,
+                t3 * in_dim + off,
+                kind,
+                grid64,
+                grid32,
+                signs,
+                vals,
+            );
+            a0 += p0;
+            a1 += p1;
+            a2 += p2;
+            a3 += p3;
+            let (q0, q1, q2, q3) = iq_chunk_dot4(
+                w,
+                base1 + b * block_bytes,
+                chunk,
+                y,
+                ys,
+                t0 * in_dim + off,
+                t1 * in_dim + off,
+                t2 * in_dim + off,
+                t3 * in_dim + off,
+                kind,
+                grid64,
+                grid32,
+                signs,
+                vals,
+            );
+            c0 += q0;
+            c1 += q1;
+            c2 += q2;
+            c3 += q3;
+            b += 8usize;
+        }
+        let s0 = plane_sum(a0);
+        let s1 = plane_sum(a1);
+        let s2 = plane_sum(a2);
+        let s3 = plane_sum(a3);
+        let u0 = plane_sum(c0);
+        let u1 = plane_sum(c1);
+        let u2 = plane_sum(c2);
+        let u3 = plane_sum(c3);
+        if lane == 0usize {
+            out[t0 * out_dim + row] = s0;
+            out[t0 * out_dim + row2] = u0;
+            if t0 + 1usize < m {
+                out[t1 * out_dim + row] = s1;
+                out[t1 * out_dim + row2] = u1;
+            }
+            if t0 + 2usize < m {
+                out[t2 * out_dim + row] = s2;
+                out[t2 * out_dim + row2] = u2;
+            }
+            if t0 + 3usize < m {
+                out[t3 * out_dim + row] = s3;
+                out[t3 * out_dim + row2] = u3;
+            }
+        }
+    }
+}
+
+/// Batched BF16 matmul on the 4-token tile, dotting Q8 activations the way
+/// [`matvec_bf16`] does for decode.
+#[cube(launch)]
+pub fn matmul_bf16(
+    w: &[u32],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let t0 = (CUBE_POS_Z as usize) * TOKENS_PER_TILE;
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+        * ROWS_PER_GROUP
+        + tid / 64usize)
+        * ROWS_PER_LANE;
+    if row < out_dim && t0 < m {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        let nb = in_dim / 32usize;
+        let base0 = row * nb * 16usize;
+        let base1 = row2 * nb * 16usize;
+        let t1 = if t0 + 1usize < m { t0 + 1usize } else { m - 1usize };
+        let t2 = if t0 + 2usize < m { t0 + 2usize } else { m - 1usize };
+        let t3 = if t0 + 3usize < m { t0 + 3usize } else { m - 1usize };
+        let chunk = lane % 8usize;
+        let mut a0 = 0.0f32;
+        let mut a1 = 0.0f32;
+        let mut a2 = 0.0f32;
+        let mut a3 = 0.0f32;
+        let mut c0 = 0.0f32;
+        let mut c1 = 0.0f32;
+        let mut c2 = 0.0f32;
+        let mut c3 = 0.0f32;
+        let mut b = lane / 8usize;
+        while b < nb {
+            let woff = b * 16usize + chunk * 2usize;
+            let p = w[base0 + woff];
+            let q = w[base0 + woff + 1usize];
+            let f0 = f32::reinterpret(p << 16u32);
+            let f1 = f32::reinterpret(p & 0xFFFF0000u32);
+            let f2 = f32::reinterpret(q << 16u32);
+            let f3 = f32::reinterpret(q & 0xFFFF0000u32);
+            let r = w[base1 + woff];
+            let s = w[base1 + woff + 1usize];
+            let g0 = f32::reinterpret(r << 16u32);
+            let g1 = f32::reinterpret(r & 0xFFFF0000u32);
+            let g2 = f32::reinterpret(s << 16u32);
+            let g3 = f32::reinterpret(s & 0xFFFF0000u32);
+            let v0 = y[t0 * (in_dim / 4usize) + b * 8usize + chunk];
+            let v1 = y[t1 * (in_dim / 4usize) + b * 8usize + chunk];
+            let v2 = y[t2 * (in_dim / 4usize) + b * 8usize + chunk];
+            let v3 = y[t3 * (in_dim / 4usize) + b * 8usize + chunk];
+            let scale0 = ys[t0 * nb + b];
+            let scale1 = ys[t1 * nb + b];
+            let scale2 = ys[t2 * nb + b];
+            let scale3 = ys[t3 * nb + b];
+            a0 += scale0
+                * (f0 * f32::cast_from(v0.extract(0usize))
+                    + f1 * f32::cast_from(v0.extract(1usize))
+                    + f2 * f32::cast_from(v0.extract(2usize))
+                    + f3 * f32::cast_from(v0.extract(3usize)));
+            a1 += scale1
+                * (f0 * f32::cast_from(v1.extract(0usize))
+                    + f1 * f32::cast_from(v1.extract(1usize))
+                    + f2 * f32::cast_from(v1.extract(2usize))
+                    + f3 * f32::cast_from(v1.extract(3usize)));
+            a2 += scale2
+                * (f0 * f32::cast_from(v2.extract(0usize))
+                    + f1 * f32::cast_from(v2.extract(1usize))
+                    + f2 * f32::cast_from(v2.extract(2usize))
+                    + f3 * f32::cast_from(v2.extract(3usize)));
+            a3 += scale3
+                * (f0 * f32::cast_from(v3.extract(0usize))
+                    + f1 * f32::cast_from(v3.extract(1usize))
+                    + f2 * f32::cast_from(v3.extract(2usize))
+                    + f3 * f32::cast_from(v3.extract(3usize)));
+            c0 += scale0
+                * (g0 * f32::cast_from(v0.extract(0usize))
+                    + g1 * f32::cast_from(v0.extract(1usize))
+                    + g2 * f32::cast_from(v0.extract(2usize))
+                    + g3 * f32::cast_from(v0.extract(3usize)));
+            c1 += scale1
+                * (g0 * f32::cast_from(v1.extract(0usize))
+                    + g1 * f32::cast_from(v1.extract(1usize))
+                    + g2 * f32::cast_from(v1.extract(2usize))
+                    + g3 * f32::cast_from(v1.extract(3usize)));
+            c2 += scale2
+                * (g0 * f32::cast_from(v2.extract(0usize))
+                    + g1 * f32::cast_from(v2.extract(1usize))
+                    + g2 * f32::cast_from(v2.extract(2usize))
+                    + g3 * f32::cast_from(v2.extract(3usize)));
+            c3 += scale3
+                * (g0 * f32::cast_from(v3.extract(0usize))
+                    + g1 * f32::cast_from(v3.extract(1usize))
+                    + g2 * f32::cast_from(v3.extract(2usize))
+                    + g3 * f32::cast_from(v3.extract(3usize)));
+            b += 8usize;
+        }
+        let s0 = plane_sum(a0);
+        let s1 = plane_sum(a1);
+        let s2 = plane_sum(a2);
+        let s3 = plane_sum(a3);
+        let u0 = plane_sum(c0);
+        let u1 = plane_sum(c1);
+        let u2 = plane_sum(c2);
+        let u3 = plane_sum(c3);
+        if lane == 0usize {
+            out[t0 * out_dim + row] = s0;
+            out[t0 * out_dim + row2] = u0;
+            if t0 + 1usize < m {
+                out[t1 * out_dim + row] = s1;
+                out[t1 * out_dim + row2] = u1;
+            }
+            if t0 + 2usize < m {
+                out[t2 * out_dim + row] = s2;
+                out[t2 * out_dim + row2] = u2;
+            }
+            if t0 + 3usize < m {
+                out[t3 * out_dim + row] = s3;
+                out[t3 * out_dim + row2] = u3;
+            }
+        }
+    }
+}
+
+/// Batched F32 matmul on the 4-token tile, f32 activations. The F32 weights
+/// (router, shared-expert gate scalar) stay on the f32 path in decode, so the
+/// batched path does too.
+#[cube(launch)]
+pub fn matmul_f32(
+    w: &[f32],
+    x: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let t0 = (CUBE_POS_Z as usize) * TOKENS_PER_TILE;
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+        * ROWS_PER_GROUP
+        + tid / 64usize)
+        * ROWS_PER_LANE;
+    if row < out_dim && t0 < m {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        let t1 = if t0 + 1usize < m { t0 + 1usize } else { m - 1usize };
+        let t2 = if t0 + 2usize < m { t0 + 2usize } else { m - 1usize };
+        let t3 = if t0 + 3usize < m { t0 + 3usize } else { m - 1usize };
+        let mut a0 = 0.0f32;
+        let mut a1 = 0.0f32;
+        let mut a2 = 0.0f32;
+        let mut a3 = 0.0f32;
+        let mut c0 = 0.0f32;
+        let mut c1 = 0.0f32;
+        let mut c2 = 0.0f32;
+        let mut c3 = 0.0f32;
+        let mut e = lane;
+        while e < in_dim {
+            let w0 = w[row * in_dim + e];
+            let w1 = w[row2 * in_dim + e];
+            a0 += w0 * x[t0 * in_dim + e];
+            a1 += w0 * x[t1 * in_dim + e];
+            a2 += w0 * x[t2 * in_dim + e];
+            a3 += w0 * x[t3 * in_dim + e];
+            c0 += w1 * x[t0 * in_dim + e];
+            c1 += w1 * x[t1 * in_dim + e];
+            c2 += w1 * x[t2 * in_dim + e];
+            c3 += w1 * x[t3 * in_dim + e];
+            e += 64usize;
+        }
+        let s0 = plane_sum(a0);
+        let s1 = plane_sum(a1);
+        let s2 = plane_sum(a2);
+        let s3 = plane_sum(a3);
+        let u0 = plane_sum(c0);
+        let u1 = plane_sum(c1);
+        let u2 = plane_sum(c2);
+        let u3 = plane_sum(c3);
+        if lane == 0usize {
+            out[t0 * out_dim + row] = s0;
+            out[t0 * out_dim + row2] = u0;
+            if t0 + 1usize < m {
+                out[t1 * out_dim + row] = s1;
+                out[t1 * out_dim + row2] = u1;
+            }
+            if t0 + 2usize < m {
+                out[t2 * out_dim + row] = s2;
+                out[t2 * out_dim + row2] = u2;
+            }
+            if t0 + 3usize < m {
+                out[t3 * out_dim + row] = s3;
+                out[t3 * out_dim + row2] = u3;
+            }
+        }
+    }
+}
+
+/// Batched IQ matmul for one routed expert: each live pair `p` in
+/// `pairs[pair_start..pair_start + n_tokens]` multiplies the expert's weight
+/// (at word `w_base` in `w`) by activation row `p / 8` (gate/up, keyed by
+/// token) or `p` (down, keyed by pair) and writes output row `p`.
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_iq_grouped(
+    w: &[u32],
+    grid64: &[u32],
+    grid32: &[u32],
+    signs: &[u32],
+    vals: &[f32],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    pairs: &[u32],
+    out: &mut [f32],
+    w_base: usize,
+    out_dim: usize,
+    in_dim: usize,
+    pair_start: usize,
+    n_tokens: usize,
+    kind: u32,
+    block_bytes: usize,
+    by_pair: u32,
+    n_used: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let t0 = (CUBE_POS_Z as usize) * TOKENS_PER_TILE;
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+        * ROWS_PER_GROUP
+        + tid / 64usize)
+        * ROWS_PER_LANE;
+    if row < out_dim && t0 < n_tokens {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        let nb = in_dim / 256usize;
+        let chunk = lane % 8usize;
+        let base0 = w_base + row * nb * block_bytes;
+        let base1 = w_base + row2 * nb * block_bytes;
+        let last = pair_start + n_tokens - 1usize;
+        let p0 = usize::cast_from(pairs[pair_start + t0]);
+        let p1 = usize::cast_from(pairs[if pair_start + t0 + 1usize <= last {
+            pair_start + t0 + 1usize
+        } else {
+            last
+        }]);
+        let p2 = usize::cast_from(pairs[if pair_start + t0 + 2usize <= last {
+            pair_start + t0 + 2usize
+        } else {
+            last
+        }]);
+        let p3 = usize::cast_from(pairs[if pair_start + t0 + 3usize <= last {
+            pair_start + t0 + 3usize
+        } else {
+            last
+        }]);
+        let (r0, r1, r2, r3) = if by_pair == 0u32 {
+            (p0 / n_used, p1 / n_used, p2 / n_used, p3 / n_used)
+        } else {
+            (p0, p1, p2, p3)
+        };
+        let mut a0 = 0.0f32;
+        let mut a1 = 0.0f32;
+        let mut a2 = 0.0f32;
+        let mut a3 = 0.0f32;
+        let mut c0 = 0.0f32;
+        let mut c1 = 0.0f32;
+        let mut c2 = 0.0f32;
+        let mut c3 = 0.0f32;
+        let mut b = lane / 8usize;
+        while b < nb {
+            let off = b * 256usize + chunk * 32usize;
+            let (q0, q1, q2, q3) = iq_chunk_dot4(
+                w,
+                base0 + b * block_bytes,
+                chunk,
+                y,
+                ys,
+                r0 * in_dim + off,
+                r1 * in_dim + off,
+                r2 * in_dim + off,
+                r3 * in_dim + off,
+                kind,
+                grid64,
+                grid32,
+                signs,
+                vals,
+            );
+            a0 += q0;
+            a1 += q1;
+            a2 += q2;
+            a3 += q3;
+            let (u0, u1, u2, u3) = iq_chunk_dot4(
+                w,
+                base1 + b * block_bytes,
+                chunk,
+                y,
+                ys,
+                r0 * in_dim + off,
+                r1 * in_dim + off,
+                r2 * in_dim + off,
+                r3 * in_dim + off,
+                kind,
+                grid64,
+                grid32,
+                signs,
+                vals,
+            );
+            c0 += u0;
+            c1 += u1;
+            c2 += u2;
+            c3 += u3;
+            b += 8usize;
+        }
+        let s0 = plane_sum(a0);
+        let s1 = plane_sum(a1);
+        let s2 = plane_sum(a2);
+        let s3 = plane_sum(a3);
+        let v0 = plane_sum(c0);
+        let v1 = plane_sum(c1);
+        let v2 = plane_sum(c2);
+        let v3 = plane_sum(c3);
+        if lane == 0usize {
+            out[p0 * out_dim + row] = s0;
+            out[p0 * out_dim + row2] = v0;
+            if t0 + 1usize < n_tokens {
+                out[p1 * out_dim + row] = s1;
+                out[p1 * out_dim + row2] = v1;
+            }
+            if t0 + 2usize < n_tokens {
+                out[p2 * out_dim + row] = s2;
+                out[p2 * out_dim + row2] = v2;
+            }
+            if t0 + 3usize < n_tokens {
+                out[p3 * out_dim + row] = s3;
+                out[p3 * out_dim + row2] = v3;
+            }
+        }
+    }
+}
+
+/// Batched Q4_K matmul for one routed expert, the grouped counterpart of
+/// [`matmul_q4k`] with pair indirection.
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_q4k_grouped(
+    w: &[Vector<u32, Const<4>>],
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    pairs: &[u32],
+    out: &mut [f32],
+    w_base: usize,
+    out_dim: usize,
+    in_dim: usize,
+    pair_start: usize,
+    n_tokens: usize,
+    by_pair: u32,
+    n_used: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let t0 = (CUBE_POS_Z as usize) * TOKENS_PER_TILE;
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+        * ROWS_PER_GROUP
+        + tid / 64usize)
+        * ROWS_PER_LANE;
+    if row < out_dim && t0 < n_tokens {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        let nb = in_dim / 256usize;
+        let chunk = lane % 8usize;
+        let base0 = w_base + row * nb * 9usize;
+        let base1 = w_base + row2 * nb * 9usize;
+        let last = pair_start + n_tokens - 1usize;
+        let p0 = usize::cast_from(pairs[pair_start + t0]);
+        let p1 = usize::cast_from(pairs[if pair_start + t0 + 1usize <= last {
+            pair_start + t0 + 1usize
+        } else {
+            last
+        }]);
+        let p2 = usize::cast_from(pairs[if pair_start + t0 + 2usize <= last {
+            pair_start + t0 + 2usize
+        } else {
+            last
+        }]);
+        let p3 = usize::cast_from(pairs[if pair_start + t0 + 3usize <= last {
+            pair_start + t0 + 3usize
+        } else {
+            last
+        }]);
+        let (r0, r1, r2, r3) = if by_pair == 0u32 {
+            (p0 / n_used, p1 / n_used, p2 / n_used, p3 / n_used)
+        } else {
+            (p0, p1, p2, p3)
+        };
+        let stride = in_dim / 32usize;
+        let mut a0 = 0.0f32;
+        let mut a1 = 0.0f32;
+        let mut a2 = 0.0f32;
+        let mut a3 = 0.0f32;
+        let mut c0 = 0.0f32;
+        let mut c1 = 0.0f32;
+        let mut c2 = 0.0f32;
+        let mut c3 = 0.0f32;
+        let mut b = lane / 8usize;
+        while b < nb {
+            let wd0 = load_q4k_chunk(w, base0 + b * 9usize, chunk);
+            let wd1 = load_q4k_chunk(w, base1 + b * 9usize, chunk);
+            let koff = b * 256usize;
+            let soff = b * 8usize;
+            a0 += wd0.dot_q8(y, ys, r0 * in_dim + koff, r0 * stride + soff);
+            a1 += wd0.dot_q8(y, ys, r1 * in_dim + koff, r1 * stride + soff);
+            a2 += wd0.dot_q8(y, ys, r2 * in_dim + koff, r2 * stride + soff);
+            a3 += wd0.dot_q8(y, ys, r3 * in_dim + koff, r3 * stride + soff);
+            c0 += wd1.dot_q8(y, ys, r0 * in_dim + koff, r0 * stride + soff);
+            c1 += wd1.dot_q8(y, ys, r1 * in_dim + koff, r1 * stride + soff);
+            c2 += wd1.dot_q8(y, ys, r2 * in_dim + koff, r2 * stride + soff);
+            c3 += wd1.dot_q8(y, ys, r3 * in_dim + koff, r3 * stride + soff);
+            b += 8usize;
+        }
+        let s0 = plane_sum(a0);
+        let s1 = plane_sum(a1);
+        let s2 = plane_sum(a2);
+        let s3 = plane_sum(a3);
+        let u0 = plane_sum(c0);
+        let u1 = plane_sum(c1);
+        let u2 = plane_sum(c2);
+        let u3 = plane_sum(c3);
+        if lane == 0usize {
+            out[p0 * out_dim + row] = s0;
+            out[p0 * out_dim + row2] = u0;
+            if t0 + 1usize < n_tokens {
+                out[p1 * out_dim + row] = s1;
+                out[p1 * out_dim + row2] = u1;
+            }
+            if t0 + 2usize < n_tokens {
+                out[p2 * out_dim + row] = s2;
+                out[p2 * out_dim + row2] = u2;
+            }
+            if t0 + 3usize < n_tokens {
+                out[p3 * out_dim + row] = s3;
+                out[p3 * out_dim + row2] = u3;
+            }
+        }
+    }
+}
+
+/// Dispatches one 32-weight IQ chunk's 4-token dot to its codec.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+fn iq_chunk_dot4(
+    w: &[u32],
+    base: usize,
+    chunk: usize,
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    xb0: usize,
+    xb1: usize,
+    xb2: usize,
+    xb3: usize,
+    kind: u32,
+    grid64: &[u32],
+    grid32: &[u32],
+    signs: &[u32],
+    vals: &[f32],
+) -> (f32, f32, f32, f32) {
+    match kind {
+        16u32 => iq2_xxs_chunk4(
+            w, base, chunk, y, ys, xb0, xb1, xb2, xb3, grid64, signs,
+        ),
+        17u32 => iq2_xs_chunk4(w, base, chunk, y, ys, xb0, xb1, xb2, xb3, grid64, signs),
+        18u32 => iq3_xxs_chunk4(w, base, chunk, y, ys, xb0, xb1, xb2, xb3, grid32, signs),
+        19u32 => iq1_s_chunk4(w, base, chunk, y, ys, xb0, xb1, xb2, xb3, grid64),
+        21u32 => iq3_s_chunk4(w, base, chunk, y, ys, xb0, xb1, xb2, xb3, grid32),
+        22u32 => iq2_s_chunk4(w, base, chunk, y, ys, xb0, xb1, xb2, xb3, grid64),
+        _ => iq4_xs_chunk4(w, base, chunk, y, ys, xb0, xb1, xb2, xb3, vals),
+    }
+}
+
 /// Per-head RMS norm: one 64-lane plane per head, so the hidden vector is
 /// normalized by a wavefront instead of one thread walking `dim` serially
 /// (which cost ~1 ms per call for hidden = 2560).
@@ -1082,6 +1677,278 @@ pub fn hc_combine(res: &mut [f32], sub: &[f32], inject: &[f32], hc: usize, ne: u
         let i = idx % ne;
         let g = inject[s] * inv_hc;
         res[idx] += sub[i] * 2.0f32 / (1.0f32 + f32::exp(-g));
+    }
+}
+
+// ---- prefill batch kernels: the per-token ops above over a token chunk ----
+
+/// Batched [`hc_rms_norm_q8`]: one cube per (token, stream).
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+pub fn hc_rms_norm_q8_batch(
+    x: &[f32],
+    norm: &[f32],
+    out: &mut [f32],
+    y: &mut [i32],
+    ys: &mut [f32],
+    count: usize,
+    hc: usize,
+    ne: usize,
+    eps: f32,
+) {
+    let idx = CUBE_POS_X as usize;
+    let tok = idx / hc;
+    let s = idx % hc;
+    let lane = UNIT_POS_X as usize;
+    if tok < count {
+        let base = tok * hc * ne + s * ne;
+        let nbase = s * ne;
+        let mut acc = 0.0f32;
+        let mut i = lane;
+        while i < ne {
+            let v = x[base + i];
+            acc += v * v;
+            i += 64usize;
+        }
+        let sum = plane_sum(acc);
+        let inv = 1.0f32 / f32::sqrt(sum / f32::cast_from(ne) + eps);
+        let mut i = lane;
+        while i < ne {
+            out[base + i] = x[base + i] * inv * norm[nbase + i];
+            i += 64usize;
+        }
+        sync_cube();
+        let blocks = ne / 32usize;
+        let mut blk = lane;
+        while blk < blocks {
+            let b0 = base + blk * 32usize;
+            let mut amax = 0.0f32;
+            for j in 0..32usize {
+                let a = f32::abs(out[b0 + j]);
+                if a > amax {
+                    amax = a;
+                }
+            }
+            let d = amax / 127.0f32;
+            let invd = if d > 0.0f32 { 1.0f32 / d } else { 0.0f32 };
+            for j in 0..32usize {
+                let v = out[b0 + j] * invd;
+                let r = if v >= 0.0f32 { v + 0.5f32 } else { v - 0.5f32 };
+                y[b0 + j] = i32::cast_from(r);
+            }
+            ys[base / 32usize + blk] = d;
+            blk += 64usize;
+        }
+    }
+}
+
+/// Batched [`hc_gate_sum`]: `out[t, i] = scale * sum_s xn[t, s, i] * sigmoid(gate[t, s, i])`.
+#[cube(launch)]
+pub fn hc_gate_sum_batch(
+    xn: &[f32],
+    gate: &[f32],
+    out: &mut [f32],
+    count: usize,
+    hc: usize,
+    ne: usize,
+    scale: f32,
+) {
+    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    if i < count * ne {
+        let tok = i / ne;
+        let j = i % ne;
+        let base = tok * hc * ne + j;
+        let mut acc = 0.0f32;
+        for s in 0..hc {
+            let p = base + s * ne;
+            let g = gate[p];
+            acc += xn[p] / (1.0f32 + f32::exp(-g));
+        }
+        out[i] = acc * scale;
+    }
+}
+
+/// Batched [`hc_combine`]: `res[t, s, i] += sub[t, i] * 2 * sigmoid(inject[t, s] * inv_hc)`.
+#[cube(launch)]
+pub fn hc_combine_batch(
+    res: &mut [f32],
+    sub: &[f32],
+    inject: &[f32],
+    count: usize,
+    hc: usize,
+    ne: usize,
+    inv_hc: f32,
+) {
+    let idx = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    if idx < count * hc * ne {
+        let tok = idx / (hc * ne);
+        let rem = idx % (hc * ne);
+        let s = rem / ne;
+        let i = rem % ne;
+        let g = inject[tok * hc + s] * inv_hc;
+        res[idx] += sub[tok * ne + i] * 2.0f32 / (1.0f32 + f32::exp(-g));
+    }
+}
+
+/// Batched [`rms_norm_heads`]: one cube per (token, head). `row_stride` is
+/// the input elements per token (for the interleaved q/gate tensor it is
+/// `n_heads * in_stride`).
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+pub fn rms_norm_heads_batch(
+    x: &[f32],
+    w: &[f32],
+    out: &mut [f32],
+    count: usize,
+    n_heads: usize,
+    dim: usize,
+    in_stride: usize,
+    row_stride: usize,
+    eps: f32,
+) {
+    let h_all = CUBE_POS_X as usize;
+    let lane = UNIT_POS_X as usize;
+    if h_all < count * n_heads {
+        let tok = h_all / n_heads;
+        let h = h_all % n_heads;
+        let base = tok * row_stride + h * in_stride;
+        let obase = h_all * dim;
+        let mut acc = 0.0f32;
+        let mut i = lane;
+        while i < dim {
+            let v = x[base + i];
+            acc += v * v;
+            i += 64usize;
+        }
+        let sum = plane_sum(acc);
+        let inv = 1.0f32 / f32::sqrt(sum / f32::cast_from(dim) + eps);
+        let mut i = lane;
+        while i < dim {
+            out[obase + i] = x[base + i] * inv * w[i];
+            i += 64usize;
+        }
+    }
+}
+
+/// Batched [`rope_tail_apply`]: token `t` rotates at position `start + t`.
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+pub fn rope_tail_apply_batch(
+    x: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    start: usize,
+    count: usize,
+    freq_base: f32,
+) {
+    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let pairs = rope_dim / 2usize;
+    let per_tok = n_heads * pairs;
+    let total = count * per_tok;
+    if i < total {
+        let tok = i / per_tok;
+        let rem = i % per_tok;
+        let h = rem / pairs;
+        let p = rem % pairs;
+        let nope = head_dim - rope_dim;
+        let base = (tok * n_heads + h) * head_dim + nope + 2usize * p;
+        let pos = start + tok;
+        let theta = f32::cast_from(pos)
+            / f32::powf(
+                freq_base,
+                2.0f32 * f32::cast_from(p) / f32::cast_from(rope_dim),
+            );
+        let c = f32::cos(theta);
+        let s = f32::sin(theta);
+        let x0 = x[base];
+        let x1 = x[base + 1usize];
+        x[base] = x0 * c - x1 * s;
+        x[base + 1usize] = x0 * s + x1 * c;
+    }
+}
+
+/// Batched [`attn_gate`] over a chunk: `out[t, h, d] = attn[t, h, d] * sigmoid(gate[t, h, d])`.
+#[cube(launch)]
+pub fn attn_gate_batch(
+    attn: &[f32],
+    qfull: &[f32],
+    out: &mut [f32],
+    count: usize,
+    n_heads: usize,
+    head_dim: usize,
+) {
+    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let q_rows = n_heads * head_dim;
+    let total = count * q_rows;
+    if i < total {
+        let tok = i / q_rows;
+        let rem = i % q_rows;
+        let h = rem / head_dim;
+        let d = rem % head_dim;
+        let g = qfull[tok * 2usize * q_rows + h * 2usize * head_dim + head_dim + d];
+        let sig = 1.0f32 / (1.0f32 + (-g).exp());
+        out[i] = attn[i] * sig;
+    }
+}
+
+/// Writes `count` rows of a chunk into the flat KV cache at `pos0`.
+#[cube(launch)]
+pub fn kv_store_chunk(
+    k: &[f32],
+    v: &[f32],
+    kcache: &mut [f32],
+    vcache: &mut [f32],
+    pos0: usize,
+    row: usize,
+    count: usize,
+) {
+    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    if i < count * row {
+        let off = pos0 * row + i;
+        kcache[off] = k[i];
+        vcache[off] = v[i];
+    }
+}
+
+/// Batched shared-expert gate: `routed[t, i] += sigmoid(glyph[t]) * shared[t, i]`.
+#[cube(launch)]
+pub fn gated_add_batch(
+    routed: &mut [f32],
+    shared: &[f32],
+    glyph: &[f32],
+    count: usize,
+    ne: usize,
+) {
+    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    if i < count * ne {
+        let tok = i / ne;
+        let g = glyph[tok];
+        let s = 1.0f32 / (1.0f32 + (-g).exp());
+        routed[i] += s * shared[i];
+    }
+}
+
+/// Weighted sum over routed pair outputs: `routed[t, i] = sum_e w[t, e] * pair[(t * n_used + e), i]`.
+#[cube(launch)]
+pub fn routed_combine(
+    routed: &mut [f32],
+    pair_out: &[f32],
+    weights: &[f32],
+    count: usize,
+    ne: usize,
+    n_used: usize,
+) {
+    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    if i < count * ne {
+        let tok = i / ne;
+        let j = i % ne;
+        let mut sum = 0.0f32;
+        for e in 0..n_used {
+            let p = tok * n_used + e;
+            sum += weights[p] * pair_out[p * ne + j];
+        }
+        routed[i] = sum;
     }
 }
 
@@ -2069,20 +2936,14 @@ fn iq_chunk_dot(
     signs: &Shared<[u32]>,
     vals: &Shared<[f32]>,
 ) -> f32 {
-    if kind == 16u32 {
-        iq2_xxs_chunk(w, base, chunk, y, ys, xbase, grid64, signs)
-    } else if kind == 17u32 {
-        iq2_xs_chunk(w, base, chunk, y, ys, xbase, grid64, signs)
-    } else if kind == 18u32 {
-        iq3_xxs_chunk(w, base, chunk, y, ys, xbase, grid32, signs)
-    } else if kind == 19u32 {
-        iq1_s_chunk(w, base, chunk, y, ys, xbase, grid64)
-    } else if kind == 21u32 {
-        iq3_s_chunk(w, base, chunk, y, ys, xbase, grid32)
-    } else if kind == 22u32 {
-        iq2_s_chunk(w, base, chunk, y, ys, xbase, grid64)
-    } else {
-        iq4_xs_chunk(w, base, chunk, y, ys, xbase, vals)
+    match kind {
+        16u32 => iq2_xxs_chunk(w, base, chunk, y, ys, xbase, grid64, signs),
+        17u32 => iq2_xs_chunk(w, base, chunk, y, ys, xbase, grid64, signs),
+        18u32 => iq3_xxs_chunk(w, base, chunk, y, ys, xbase, grid32, signs),
+        19u32 => iq1_s_chunk(w, base, chunk, y, ys, xbase, grid64),
+        21u32 => iq3_s_chunk(w, base, chunk, y, ys, xbase, grid32),
+        22u32 => iq2_s_chunk(w, base, chunk, y, ys, xbase, grid64),
+        _ => iq4_xs_chunk(w, base, chunk, y, ys, xbase, vals),
     }
 }
 
@@ -2355,14 +3216,11 @@ fn ternary_slice(
     xbase: usize,
     kind: u32,
 ) -> f32 {
-    if kind == 64u32 {
-        p5_slice_dot(w, base, si, y, xbase)
-    } else if kind == 66u32 {
-        u27_slice_dot(w, base, si, y, xbase)
-    } else if kind == 67u32 {
-        t3_slice_dot(w, base, si, y, xbase)
-    } else {
-        u81_slice_dot(w, base, si, y, xbase)
+    match kind {
+        64u32 => p5_slice_dot(w, base, si, y, xbase),
+        66u32 => u27_slice_dot(w, base, si, y, xbase),
+        67u32 => t3_slice_dot(w, base, si, y, xbase),
+        _ => u81_slice_dot(w, base, si, y, xbase),
     }
 }
 
@@ -2838,16 +3696,180 @@ fn launch_matmul(
             fmt.block_elems,
             fmt.block_bytes,
         ),
-        // F32: no batched kernel yet; decode stays GEMV and prefill can fall back.
+        QuantFormat::BF16 => matmul_bf16::launch(
+            client,
+            count,
+            dim,
+            arg(w, words),
+            arg(y, in_dim * m),
+            arg(ys, in_dim / 32 * m),
+            arg(out, out_dim * m),
+            out_dim,
+            in_dim,
+            m,
+        ),
+        QuantFormat::IQ2_XXS
+        | QuantFormat::IQ2_XS
+        | QuantFormat::IQ2_S
+        | QuantFormat::IQ3_XXS
+        | QuantFormat::IQ3_S
+        | QuantFormat::IQ1_S
+        | QuantFormat::IQ4_XS => {
+            let t = iq_tables(client, fmt.kind);
+            matmul_iq::launch(
+                client,
+                count,
+                dim,
+                arg(w, words),
+                arg(&t.grid64, 1),
+                arg(&t.grid32, 1),
+                arg(&t.signs, 32),
+                arg(&t.vals, 16),
+                arg(y, in_dim * m),
+                arg(ys, in_dim / 32 * m),
+                arg(out, out_dim * m),
+                out_dim,
+                in_dim,
+                m,
+                fmt.kind,
+                fmt.block_bytes,
+            )
+        }
+        // F32 weights take f32 activations (`matmul_f32`), not a Q8 y.
         QuantFormat::F32 => {
             let _ = (client, w, y, ys, out, out_dim, in_dim, m);
-            panic!("batched matmul not implemented for F32");
+            panic!("F32 prefill uses matmul_f32, not the Q8 matmul dispatch");
         }
         _ => {
             let _ = (client, w, y, ys, out, out_dim, in_dim, m);
             panic!("batched matmul not implemented for this format");
         }
     };
+}
+
+/// Batched F32 matmul (router, shared-expert scalar): f32 weights, f32
+/// activations, 4-token tile.
+pub fn launch_matmul_f32(
+    client: &Client,
+    w: &Handle,
+    x: &Handle,
+    out: &Handle,
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+) {
+    let groups = out_dim.div_ceil(ROWS_PER_GROUP * ROWS_PER_LANE);
+    let gx = groups.min(65535);
+    let tiles = m.div_ceil(TOKENS_PER_TILE) as u32;
+    let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, tiles);
+    let dim = CubeDim::new_1d(64 * ROWS_PER_GROUP as u32);
+    matmul_f32::launch(
+        client,
+        count,
+        dim,
+        arg(w, out_dim * in_dim),
+        arg(x, in_dim * m),
+        arg(out, out_dim * m),
+        out_dim,
+        in_dim,
+        m,
+    );
+}
+
+/// One grouped expert matmul (IQ codecs): one expert's pairs in `pairs`, the
+/// expert's weight at word `w_base` of the layer staging buffer.
+pub fn launch_matmul_iq_grouped(
+    client: &Client,
+    fmt: QuantFormat,
+    w: &Handle,
+    w_words: usize,
+    y: &Handle,
+    ys: &Handle,
+    pairs: &Handle,
+    pairs_len: usize,
+    out: &Handle,
+    out_dim: usize,
+    in_dim: usize,
+    pair_start: usize,
+    n_tokens: usize,
+    m_pairs: usize,
+    w_base: usize,
+    by_pair: u32,
+    n_used: usize,
+) {
+    let t = iq_tables(client, fmt.kind);
+    let groups = out_dim.div_ceil(ROWS_PER_GROUP * ROWS_PER_LANE);
+    let gx = groups.min(65535);
+    let tiles = n_tokens.div_ceil(TOKENS_PER_TILE) as u32;
+    let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, tiles.max(1));
+    let dim = CubeDim::new_1d(64 * ROWS_PER_GROUP as u32);
+    matmul_iq_grouped::launch(
+        client,
+        count,
+        dim,
+        arg(w, w_words),
+        arg(&t.grid64, 1),
+        arg(&t.grid32, 1),
+        arg(&t.signs, 32),
+        arg(&t.vals, 16),
+        arg(y, in_dim * m_pairs),
+        arg(ys, in_dim / 32 * m_pairs),
+        arg(pairs, pairs_len),
+        arg(out, out_dim * m_pairs),
+        w_base,
+        out_dim,
+        in_dim,
+        pair_start,
+        n_tokens,
+        fmt.kind,
+        fmt.block_bytes,
+        by_pair,
+        n_used,
+    );
+}
+
+/// One grouped expert matmul for the Q4_K expert layer.
+pub fn launch_matmul_q4k_grouped(
+    client: &Client,
+    w: &Handle,
+    w_words: usize,
+    y: &Handle,
+    ys: &Handle,
+    pairs: &Handle,
+    pairs_len: usize,
+    out: &Handle,
+    out_dim: usize,
+    in_dim: usize,
+    pair_start: usize,
+    n_tokens: usize,
+    m_pairs: usize,
+    w_base: usize,
+    by_pair: u32,
+    n_used: usize,
+) {
+    let groups = out_dim.div_ceil(ROWS_PER_GROUP * ROWS_PER_LANE);
+    let gx = groups.min(65535);
+    let tiles = n_tokens.div_ceil(TOKENS_PER_TILE) as u32;
+    let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, tiles.max(1));
+    let dim = CubeDim::new_1d(64 * ROWS_PER_GROUP as u32);
+    let vectors = w_words / 4;
+    matmul_q4k_grouped::launch(
+        client,
+        count,
+        dim,
+        arg(w, vectors),
+        arg(y, in_dim * m_pairs),
+        arg(ys, in_dim / 32 * m_pairs),
+        arg(pairs, pairs_len),
+        arg(out, out_dim * m_pairs),
+        w_base / 16,
+        out_dim,
+        in_dim,
+        pair_start,
+        n_tokens,
+        by_pair,
+        n_used,
+    );
 }
 
 pub struct Ops;
@@ -2940,6 +3962,72 @@ impl Ops {
         m: usize,
     ) {
         launch_matmul(client, fmt, w, y, ys, out, out_dim, in_dim, m);
+    }
+
+    /// Batched F32 matmul: f32 weights and f32 activations, 4-token tile.
+    pub fn matmul_f32(
+        client: &Client,
+        w: &Handle,
+        x: &Handle,
+        out: &Handle,
+        out_dim: usize,
+        in_dim: usize,
+        m: usize,
+    ) {
+        launch_matmul_f32(client, w, x, out, out_dim, in_dim, m);
+    }
+
+    /// One routed expert's batched IQ matmul over its pair list.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_iq_grouped(
+        client: &Client,
+        fmt: QuantFormat,
+        w: &Handle,
+        w_words: usize,
+        y: &Handle,
+        ys: &Handle,
+        pairs: &Handle,
+        pairs_len: usize,
+        out: &Handle,
+        out_dim: usize,
+        in_dim: usize,
+        pair_start: usize,
+        n_tokens: usize,
+        m_pairs: usize,
+        w_base: usize,
+        by_pair: u32,
+        n_used: usize,
+    ) {
+        launch_matmul_iq_grouped(
+            client, fmt, w, w_words, y, ys, pairs, pairs_len, out, out_dim, in_dim,
+            pair_start, n_tokens, m_pairs, w_base, by_pair, n_used,
+        );
+    }
+
+    /// One routed expert's batched Q4_K matmul over its pair list.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_q4k_grouped(
+        client: &Client,
+        w: &Handle,
+        w_words: usize,
+        y: &Handle,
+        ys: &Handle,
+        pairs: &Handle,
+        pairs_len: usize,
+        out: &Handle,
+        out_dim: usize,
+        in_dim: usize,
+        pair_start: usize,
+        n_tokens: usize,
+        m_pairs: usize,
+        w_base: usize,
+        by_pair: u32,
+        n_used: usize,
+    ) {
+        launch_matmul_q4k_grouped(
+            client, w, w_words, y, ys, pairs, pairs_len, out, out_dim, in_dim, pair_start,
+            n_tokens, m_pairs, w_base, by_pair, n_used,
+        );
     }
 
     /// Q4_K / Q5_K / Q6_K / Q2_0 / PQ2_0 prefill tile: f32 activations, packed
@@ -3252,6 +4340,239 @@ impl Ops {
             hc,
             ne,
             inv_hc,
+        );
+    }
+
+    /// Batched [`Self::hc_rms_norm_q8`] over `count` tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn hc_rms_norm_q8_batch(
+        client: &Client,
+        x: &Handle,
+        norm: &Handle,
+        out: &Handle,
+        y: &Handle,
+        ys: &Handle,
+        count: usize,
+        hc: usize,
+        ne: usize,
+        eps: f32,
+    ) {
+        let n = count * hc * ne;
+        hc_rms_norm_q8_batch::launch(
+            client,
+            CubeCount::Static((count * hc) as u32, 1, 1),
+            CubeDim::new_1d(64),
+            arg(x, n),
+            arg(norm, hc * ne),
+            arg(out, n),
+            arg(y, n),
+            arg(ys, n / 32),
+            count,
+            hc,
+            ne,
+            eps,
+        );
+    }
+
+    pub fn hc_gate_sum_batch(
+        client: &Client,
+        xn: &Handle,
+        gate: &Handle,
+        out: &Handle,
+        count: usize,
+        hc: usize,
+        ne: usize,
+        scale: f32,
+    ) {
+        let (grid_count, block) = grid(count * ne);
+        hc_gate_sum_batch::launch(
+            client,
+            grid_count,
+            block,
+            arg(xn, count * hc * ne),
+            arg(gate, count * hc * ne),
+            arg(out, count * ne),
+            count,
+            hc,
+            ne,
+            scale,
+        );
+    }
+
+    pub fn hc_combine_batch(
+        client: &Client,
+        res: &Handle,
+        sub: &Handle,
+        inject: &Handle,
+        count: usize,
+        hc: usize,
+        ne: usize,
+        inv_hc: f32,
+    ) {
+        let (grid_count, block) = grid(count * hc * ne);
+        hc_combine_batch::launch(
+            client,
+            grid_count,
+            block,
+            arg(res, count * hc * ne),
+            arg(sub, count * ne),
+            arg(inject, count * hc),
+            count,
+            hc,
+            ne,
+            inv_hc,
+        );
+    }
+
+    /// Batched [`Self::rms_norm_heads`] over `count` tokens.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rms_norm_heads_batch(
+        client: &Client,
+        x: &Handle,
+        w: &Handle,
+        out: &Handle,
+        count: usize,
+        n_heads: usize,
+        dim: usize,
+        in_stride: usize,
+        row_stride: usize,
+        eps: f32,
+    ) {
+        rms_norm_heads_batch::launch(
+            client,
+            CubeCount::Static((count * n_heads) as u32, 1, 1),
+            CubeDim::new_1d(64),
+            arg(x, count * row_stride),
+            arg(w, dim),
+            arg(out, count * n_heads * dim),
+            count,
+            n_heads,
+            dim,
+            in_stride,
+            row_stride,
+            eps,
+        );
+    }
+
+    /// Batched [`Self::rope_tail_apply`] over `count` tokens starting at `start`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_tail_apply_batch(
+        client: &Client,
+        x: &Handle,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        start: usize,
+        count: usize,
+        freq_base: f32,
+    ) {
+        let total = count * n_heads * rope_dim / 2;
+        let (grid_count, block) = grid(total);
+        rope_tail_apply_batch::launch(
+            client,
+            grid_count,
+            block,
+            arg(x, count * n_heads * head_dim),
+            n_heads,
+            head_dim,
+            rope_dim,
+            start,
+            count,
+            freq_base,
+        );
+    }
+
+    pub fn attn_gate_batch(
+        client: &Client,
+        attn: &Handle,
+        qfull: &Handle,
+        out: &Handle,
+        count: usize,
+        n_heads: usize,
+        head_dim: usize,
+    ) {
+        let q_rows = n_heads * head_dim;
+        let (grid_count, block) = grid(count * q_rows);
+        attn_gate_batch::launch(
+            client,
+            grid_count,
+            block,
+            arg(attn, count * q_rows),
+            arg(qfull, count * 2 * q_rows),
+            arg(out, count * q_rows),
+            count,
+            n_heads,
+            head_dim,
+        );
+    }
+
+    pub fn kv_store_chunk(
+        client: &Client,
+        k: &Handle,
+        v: &Handle,
+        kcache: &Handle,
+        vcache: &Handle,
+        pos0: usize,
+        row: usize,
+        count: usize,
+        capacity: usize,
+    ) {
+        let (grid_count, block) = grid(count * row);
+        kv_store_chunk::launch(
+            client,
+            grid_count,
+            block,
+            arg(k, count * row),
+            arg(v, count * row),
+            arg(kcache, capacity * row),
+            arg(vcache, capacity * row),
+            pos0,
+            row,
+            count,
+        );
+    }
+
+    pub fn gated_add_batch(
+        client: &Client,
+        routed: &Handle,
+        shared: &Handle,
+        glyph: &Handle,
+        count: usize,
+        ne: usize,
+    ) {
+        let (grid_count, block) = grid(count * ne);
+        gated_add_batch::launch(
+            client,
+            grid_count,
+            block,
+            arg(routed, count * ne),
+            arg(shared, count * ne),
+            arg(glyph, count),
+            count,
+            ne,
+        );
+    }
+
+    pub fn routed_combine(
+        client: &Client,
+        routed: &Handle,
+        pair_out: &Handle,
+        weights: &Handle,
+        count: usize,
+        ne: usize,
+        n_used: usize,
+    ) {
+        let (grid_count, block) = grid(count * ne);
+        routed_combine::launch(
+            client,
+            grid_count,
+            block,
+            arg(routed, count * ne),
+            arg(pair_out, count * n_used * ne),
+            arg(weights, count * n_used),
+            count,
+            ne,
+            n_used,
         );
     }
 

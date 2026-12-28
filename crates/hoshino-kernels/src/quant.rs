@@ -678,4 +678,258 @@ mod tests {
             );
         }
     }
+
+    /// Batched prefill GEMM for every IQ codec and BF16, 4-token tile with a
+    /// partial trailing tile and odd row count, against `dequant_row`.
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn cube_matmul_iq_matches_num_oracle_on_vulkan() {
+        let client = crate::probe_client();
+        let cases = [
+            (hoshino_num::QuantFormat::IQ2_XXS, 66usize),
+            (hoshino_num::QuantFormat::IQ2_XS, 74),
+            (hoshino_num::QuantFormat::IQ2_S, 82),
+            (hoshino_num::QuantFormat::IQ3_XXS, 98),
+            (hoshino_num::QuantFormat::IQ3_S, 110),
+            (hoshino_num::QuantFormat::IQ1_S, 50),
+            (hoshino_num::QuantFormat::IQ4_XS, 136),
+            (hoshino_num::QuantFormat::BF16, 0),
+        ];
+        let out_dim = 9usize;
+        let in_dim = 512usize;
+        let m = 5usize;
+        for (fmt, block) in cases {
+            let is_bf16 = matches!(fmt, hoshino_num::QuantFormat::BF16);
+            let nblocks = in_dim / 256usize;
+            let row_bytes = if is_bf16 {
+                in_dim * 2
+            } else {
+                nblocks * block
+            };
+            let mut rows = Vec::new();
+            for r in 0..out_dim {
+                if is_bf16 {
+                    for i in 0..in_dim {
+                        let v = ((i * 37 + r * 11 + 3) % 199) as f32 * 0.01 - 1.0;
+                        rows.extend_from_slice(&hoshino_num::f32_to_bf16(v).to_le_bytes());
+                    }
+                } else {
+                    for b in 0..nblocks {
+                        let mut blk = vec![0u8; block];
+                        for (i, v) in blk.iter_mut().enumerate() {
+                            *v = ((i * 13 + b * 29 + r * 7 + 5) & 0xff) as u8;
+                        }
+                        let scale = hoshino_num::f32_to_f16(0.5).to_le_bytes();
+                        blk[0..2].copy_from_slice(&scale);
+                        rows.extend_from_slice(&blk);
+                    }
+                }
+            }
+            rows.extend_from_slice(&[0u8; 4]);
+            let x: Vec<f32> = (0..m * in_dim)
+                .map(|i| ((i % 97) as f32) * 0.01 - 0.4)
+                .collect();
+            let xbytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let w = client.create_from_slice(&rows);
+            let xh = client.create_from_slice(&xbytes);
+            let y = client.empty(m * in_dim * 4);
+            let ys = client.empty(m * in_dim / 32 * 4);
+            let out = client.empty(m * out_dim * 4);
+            crate::ops::Ops::quantize_q8(&client, &xh, &y, &ys, m * in_dim);
+            crate::ops::Ops::matmul(
+                &client,
+                fmt,
+                &w,
+                &y,
+                &ys,
+                &out,
+                out_dim,
+                in_dim,
+                m,
+            );
+            let got: Vec<f32> = client
+                .read_one(out)
+                .expect("read out")
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                .collect();
+            assert_eq!(got.len(), m * out_dim);
+            for t in 0..m {
+                for r in 0..out_dim {
+                    let start = r * row_bytes;
+                    let row = hoshino_num::dequant_row(
+                        fmt.kind,
+                        &rows[start..start + row_bytes],
+                        in_dim,
+                    )
+                    .unwrap();
+                    let xr = &x[t * in_dim..(t + 1) * in_dim];
+                    let abs: f32 = row.iter().zip(xr).map(|(w, v)| (w * v).abs()).sum();
+                    let want: f32 = row.iter().zip(xr).map(|(w, v)| w * v).sum();
+                    let g = got[t * out_dim + r];
+                    assert!(
+                        (g - want).abs() <= 3e-3 * abs.max(1.0),
+                        "{} t={t} row={r}: cube {g} vs oracle {want}",
+                        fmt.name
+                    );
+                }
+            }
+        }
+    }
+
+    /// Batched F32 matmul: f32 weights and f32 activations on the 4-token tile.
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn cube_matmul_f32_matches_host_on_vulkan() {
+        let client = crate::probe_client();
+        let out_dim = 9usize;
+        let in_dim = 512usize;
+        let m = 5usize;
+        let w: Vec<f32> = (0..out_dim * in_dim)
+            .map(|i| ((i % 53) as f32) * 0.02 - 0.5)
+            .collect();
+        let x: Vec<f32> = (0..m * in_dim)
+            .map(|i| ((i % 31) as f32) * 0.03 - 0.4)
+            .collect();
+        let wb: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let xb: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let wh = client.create_from_slice(&wb);
+        let xh = client.create_from_slice(&xb);
+        let out = client.empty(m * out_dim * 4);
+        crate::ops::Ops::matmul_f32(&client, &wh, &xh, &out, out_dim, in_dim, m);
+        let got: Vec<f32> = client
+            .read_one(out)
+            .expect("read out")
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect();
+        for t in 0..m {
+            for r in 0..out_dim {
+                let want: f32 = (0..in_dim)
+                    .map(|e| w[r * in_dim + e] * x[t * in_dim + e])
+                    .sum();
+                let g = got[t * out_dim + r];
+                assert!(
+                    (g - want).abs() <= 1e-3 * want.abs().max(1.0),
+                    "f32 t={t} row={r}: cube {g} vs host {want}"
+                );
+            }
+        }
+    }
+
+    /// Grouped expert IQ matmul: pair indirection picks activation row and
+    /// output row, both for token-indexed (gate/up) and pair-indexed (down)
+    /// activation layouts.
+    #[test]
+    #[ignore = "needs Vulkan GPU; run with --ignored after the GPU-idle gate"]
+    fn cube_matmul_iq_grouped_matches_num_oracle_on_vulkan() {
+        let client = crate::probe_client();
+        let cases = [
+            (hoshino_num::QuantFormat::IQ2_XXS, 66usize),
+            (hoshino_num::QuantFormat::IQ2_XS, 74),
+            (hoshino_num::QuantFormat::IQ2_S, 82),
+            (hoshino_num::QuantFormat::IQ3_XXS, 98),
+            (hoshino_num::QuantFormat::IQ3_S, 110),
+            (hoshino_num::QuantFormat::IQ1_S, 50),
+            (hoshino_num::QuantFormat::IQ4_XS, 136),
+        ];
+        let out_dim = 9usize;
+        let in_dim = 512usize;
+        let n_tokens = 10usize; // 20 pairs total
+        let m_pairs = n_tokens * 8usize;
+        for (fmt, block) in cases {
+            let nblocks = in_dim / 256usize;
+            let row_bytes = nblocks * block;
+            let mut w = Vec::new();
+            for r in 0..out_dim {
+                for b in 0..nblocks {
+                    let mut blk = vec![0u8; block];
+                    for (i, v) in blk.iter_mut().enumerate() {
+                        *v = ((i * 17 + b * 23 + r * 5 + 7) & 0xff) as u8;
+                    }
+                    let scale = hoshino_num::f32_to_f16(0.5).to_le_bytes();
+                    blk[0..2].copy_from_slice(&scale);
+                    w.extend_from_slice(&blk);
+                }
+            }
+            w.extend_from_slice(&[0u8; 4]);
+            for by_pair in 0..2u32 {
+                let m_rows = if by_pair == 0 { n_tokens } else { m_pairs };
+                let x: Vec<f32> = (0..m_rows * in_dim)
+                    .map(|i| ((i % 89) as f32) * 0.01 - 0.4)
+                    .collect();
+                let xbytes: Vec<u8> = x.iter().flat_map(|v| v.to_le_bytes()).collect();
+                let wh = client.create_from_slice(&w);
+                let xh = client.create_from_slice(&xbytes);
+                let y = client.empty(m_rows * in_dim * 4);
+                let ys = client.empty(m_rows * in_dim / 32 * 4);
+                let out = client.empty(m_pairs * out_dim * 4);
+                crate::ops::Ops::quantize_q8(&client, &xh, &y, &ys, m_rows * in_dim);
+                // Pairs of two tokens' routes in scrambled order.
+                let pairs: Vec<u32> = (0..n_tokens as u32)
+                    .flat_map(|t| (0..8u32).map(move |e| t * 8 + e))
+                    .collect();
+                let pairs_bits: Vec<f32> = pairs.iter().copied().map(f32::from_bits).collect();
+                let pbytes: Vec<u8> = pairs_bits
+                    .iter()
+                    .flat_map(|v| v.to_le_bytes())
+                    .collect();
+                let ph = client.create_from_slice(&pbytes);
+                crate::ops::Ops::matmul_iq_grouped(
+                    &client,
+                    fmt,
+                    &wh,
+                    0,
+                    &y,
+                    &ys,
+                    &ph,
+                    pairs.len(),
+                    &out,
+                    out_dim,
+                    in_dim,
+                    0,
+                    pairs.len(),
+                    m_pairs,
+                    0,
+                    by_pair,
+                    8usize,
+                );
+                let got: Vec<f32> = client
+                    .read_one(out)
+                    .expect("read out")
+                    .chunks_exact(4)
+                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                    .collect();
+                let mut deq = Vec::with_capacity(out_dim * in_dim);
+                for o in 0..out_dim {
+                    let start = o * row_bytes;
+                    deq.extend_from_slice(
+                        &hoshino_num::dequant_row(
+                            fmt.kind,
+                            &w[start..start + row_bytes],
+                            in_dim,
+                        )
+                        .unwrap(),
+                    );
+                }
+                let row = &deq;
+                for &p in &pairs {
+                    let r = if by_pair == 0 { p / 8 } else { p };
+                    let xr = &x[r as usize * in_dim..(r as usize + 1) * in_dim];
+                    for o in 0..out_dim {
+                        let abs: f32 = (0..in_dim)
+                            .map(|e| (row[o * in_dim + e] * xr[e]).abs())
+                            .sum();
+                        let want: f32 = (0..in_dim).map(|e| row[o * in_dim + e] * xr[e]).sum();
+                        let g = got[p as usize * out_dim + o];
+                        assert!(
+                            (g - want).abs() <= 3e-3 * abs.max(1.0),
+                            "{} by_pair={by_pair} pair={p} row={o}: cube {g} vs oracle {want}",
+                            fmt.name
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

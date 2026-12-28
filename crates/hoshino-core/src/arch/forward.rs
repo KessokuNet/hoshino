@@ -16,11 +16,15 @@
 //! scores its indexer key-pools and attends the top pools plus the incomplete
 //! tail; under the budget that is every cached token.
 
-use crate::arch::delta::{GateAct, GdnDevState, GdnState, GdnWeights, gdn_block_tensor};
+use crate::arch::delta::{
+    GateAct, GdnDevState, GdnState, GdnWeights, gdn_block_tensor, gdn_prefill,
+};
 use crate::arch::dense::{Dense, DenseCache};
-use crate::arch::hc::{HcMix, combine_tensor, mix_tensor};
+use crate::arch::hc::{HcMix, combine_tensor, mix_tensor, mix_tensor_batch};
 use crate::arch::head::{DeviceHead, Head};
-use crate::arch::moe::{ExpertArena, MoeBanks, MoeWeights, cached_weight, moe_ffn, moe_ffn_device};
+use crate::arch::moe::{
+    ExpertArena, MoeBanks, MoeWeights, cached_weight, moe_ffn, moe_ffn_device, moe_ffn_prefill,
+};
 use crate::arch::ple::Ple;
 use crate::arch::qwen4exp::Hparams;
 use hoshino_gguf::loader::GgufFile;
@@ -380,6 +384,10 @@ pub struct Trunk {
     cpu_expert_layers: usize,
     /// Paged KV VRAM budget in bytes (see [`crate::kv`]).
     kv_vram_bytes: usize,
+    /// Reusable staging buffer for one layer's expert tensors during prefill.
+    prefill_stage: Option<backend::Tensor<1>>,
+    /// cubek attention workspace reused across prefill chunks and layers.
+    attn_scratch: hoshino_kernels::attention::DecodeScratch,
 }
 
 /// First N trunk layers compute their routed experts on the host from the
@@ -545,6 +553,8 @@ impl Trunk {
             experts,
             cpu_expert_layers,
             kv_vram_bytes,
+            prefill_stage: None,
+            attn_scratch: hoshino_kernels::attention::DecodeScratch::new(),
         })
     }
 
@@ -723,6 +733,333 @@ impl Trunk {
             .in_scope(|| combine_tensor(res_t, &sub, &ffn_inject, self.hp.hc, self.hp.n_embd));
         Ok(res_t)
     }
+
+    /// Batched prefill for `ids[start..]`, where `start == state.tokens.len()`.
+    /// Layer-major: every layer takes the whole batch before the next one, so
+    /// a layer's expert tensors are staged once per prompt instead of once per
+    /// 256-token chunk. Returns the mixed hidden of the last prompt token.
+    #[tracing::instrument(skip_all, fields(tokens = ids.len()), err)]
+    pub fn prefill(&mut self, ids: &[u32], state: &mut TrunkState) -> Result<backend::Tensor<1>, String> {
+        const PREFILL_CHUNK: usize = 256;
+        let start = state.tokens.len();
+        let n = ids.len().checked_sub(start).ok_or_else(|| {
+            format!(
+                "prefill: state has {} tokens, prompt has {}",
+                state.tokens.len(),
+                ids.len()
+            )
+        })?;
+        if n == 0 {
+            return Err("prefill: no prompt tokens to run".into());
+        }
+        let hp = self.hp.clone();
+        let device = backend::vulkan_device();
+        let ne = hp.n_embd;
+        let hc = hp.hc;
+        let hcw = hc * ne;
+        let inv_hc = 1.0 / hc as f32;
+        let layers = hp.trunk_layers();
+
+        // Residual for the whole batch: hc copies of each token's embedding.
+        let mut host = vec![0.0f32; n * hcw];
+        for (i, &tok) in ids[start..].iter().enumerate() {
+            let row = self.emb.row(tok as usize)?;
+            for s in 0..hc {
+                host[i * hcw + s * ne..i * hcw + (s + 1) * ne].copy_from_slice(&row);
+            }
+        }
+        let mut res = backend::upload_f32(&device, &host);
+        drop(host);
+
+        for layer in 0..layers {
+            // PLE: n-gram gather on the host before the attn mix.
+            if let Some(ple) = &self.ple[layer] {
+                let _ple = tracing::debug_span!("ple").entered();
+                let mut host = backend::read_f32(&res, n * hcw)?;
+                for (i, &tok) in ids[start..].iter().enumerate() {
+                    let pos = start + i;
+                    ple.apply(
+                        &mut host[i * hcw..(i + 1) * hcw],
+                        tok,
+                        &ids[..pos],
+                        &mut state.ple[layer],
+                    )?;
+                }
+                res = backend::upload_f32(&device, &host);
+            }
+
+            // Dense half: mix -> mixer (gdn/attention) -> combine -> ffn mix,
+            // chunked so per-chunk activations stay bounded.
+            let (moe_in, inject2) = tracing::debug_span!("prefill_dense")
+                .in_scope(|| -> Result<_, String> {
+            let mut moe_in = backend::alloc_f32(&device, n * ne);
+            let mut inject2 = backend::alloc_f32(&device, n * hc);
+            let mut off = 0usize;
+            while off < n {
+                let count = PREFILL_CHUNK.min(n - off);
+                let pos = start + off;
+                let res_chunk = res.clone().narrow(0, off * hcw, count * hcw);
+                let (attn_dst, attn_inject) =
+                    mix_tensor_batch(&res_chunk, &self.hc_attn[layer], &mut self.dense, count)?;
+                let attn_inject = attn_inject.expect("a block mixer has inject rows");
+                let sub = if hp.recurrent[layer] {
+                    let w = self.gdn[layer]
+                        .as_ref()
+                        .expect("a recurrent layer has its weights");
+                    let st = state.gdn[layer]
+                        .as_mut()
+                        .expect("a recurrent layer has its state");
+                    tracing::debug_span!("gdn").in_scope(|| {
+                        gdn_prefill(&attn_dst, w, st, pos, count, GateAct::Sigmoid, &mut self.dense)
+                    })?
+                } else {
+                    let w = self.attn[layer]
+                        .as_ref()
+                        .expect("an attention layer has its weights");
+                    if let Some(ix) = &self.indexer[layer] {
+                        indexer_prefill(
+                            ix,
+                            &attn_dst,
+                            &mut state.idx_k[layer],
+                            &mut state.idx_k_dev[layer],
+                            &mut state.idx_pos[layer],
+                            pos,
+                            count,
+                            &hp,
+                            &mut self.dense,
+                        )?;
+                    }
+                    tracing::debug_span!("attention").in_scope(|| {
+                        attention_prefill(
+                            &attn_dst,
+                            w,
+                            &mut state.kv[layer],
+                            &hp,
+                            pos,
+                            count,
+                            &mut self.dense,
+                            &mut self.attn_scratch,
+                        )
+                    })?
+                };
+                let _ = backend::hc_combine_batch(res_chunk, sub, attn_inject, count, hc, ne, inv_hc);
+                let res_chunk = res.clone().narrow(0, off * hcw, count * hcw);
+                let (ffn_dst, ffn_inject) =
+                    mix_tensor_batch(&res_chunk, &self.hc_ffn[layer], &mut self.dense, count)?;
+                let ffn_inject = ffn_inject.expect("a block mixer has inject rows");
+                moe_in = backend::copy_f32(ffn_dst, 0, moe_in, off * ne, count * ne);
+                inject2 = backend::copy_f32(ffn_inject, 0, inject2, off * hc, count * hc);
+                off += count;
+            }
+            Ok((moe_in, inject2))
+            })?;
+
+            // Expert half: one layer-major pass over the whole batch.
+            let moe_out = moe_ffn_prefill(
+                &moe_in,
+                n,
+                &self.moe[layer],
+                &self.banks[layer],
+                hp.n_expert_used,
+                &mut self.dense,
+                &mut self.prefill_stage,
+            )?;
+            res = backend::hc_combine_batch(res, moe_out, inject2, n, hc, ne, inv_hc);
+        }
+
+        // Head input: the last prompt token's mixed residual.
+        let last = res.clone().narrow(0, (n - 1) * hcw, hcw);
+        let (mixed, _) = mix_tensor_batch(&last, &self.head_mix, &mut self.dense, 1)?;
+        state.tokens = ids.to_vec();
+        Ok(mixed)
+    }
+
+    /// Whether the batched prefill path can run a cold prompt of `tokens`:
+    /// device expert banks in expert order, every indexer layer within the
+    /// all-tokens-kept window, and the paged KV budget covering the prompt.
+    pub fn prefill_supported(&self, tokens: usize) -> bool {
+        if tokens == 0 || self.cpu_expert_layers > 0 {
+            return false;
+        }
+        let hp = &self.hp;
+        for layer in 0..hp.trunk_layers() {
+            if self.banks[layer].gate.whole_slab().is_none()
+                || self.banks[layer].up.whole_slab().is_none()
+                || self.banks[layer].down.whole_slab().is_none()
+            {
+                return false;
+            }
+            if let Some(ix) = &self.indexer[layer]
+                && !ix.keeps_every_token(tokens, hp)
+            {
+                return false;
+            }
+        }
+        let attn_layers = hp.recurrent.iter().filter(|r| !**r).count().max(1);
+        let slots = crate::kv::slots_per_layer(self.kv_vram_bytes, attn_layers, hp.kv_rows());
+        tokens <= slots * crate::kv::KV_BLOCK_TOKENS
+    }
+
+    /// Greedy next token from the last prompt token's mixed hidden.
+    pub fn head_greedy(&self, mixed: &backend::Tensor<1>) -> Result<u32, String> {
+        self.head.greedy_device(mixed, &self.head_dev)
+    }
+
+    /// Full logits from the last prompt token's mixed hidden (non-greedy
+    /// sampling needs the vocabulary vector).
+    pub fn head_logits(&self, mixed: &backend::Tensor<1>) -> Result<Vec<f32>, String> {
+        let m = backend::read_f32(mixed, self.hp.n_embd)?;
+        self.head.logits_device(&m, &self.head_dev)
+    }
+}
+
+/// Batched prefill attention: projections at chunk width, batched norm/RoPE,
+/// a chunk KV store into the paged cache, cubek prefill attention over the
+/// whole causal prefix and the gated output projection.
+fn attention_prefill(
+    x_t: &backend::Tensor<1>,
+    w: &AttnWeights,
+    cache: &mut KvCache,
+    hp: &Hparams,
+    start: usize,
+    count: usize,
+    dense: &mut DenseCache,
+    scratch: &mut hoshino_kernels::attention::DecodeScratch,
+) -> Result<backend::Tensor<1>, String> {
+    let device = backend::vulkan_device();
+    let ne = hp.n_embd;
+    let q_rows = hp.q_rows();
+    let kv_rows = hp.kv_rows();
+    let q8x = crate::arch::dense::q8_activation_batch(&device, x_t, count * ne);
+    let qg = dense.matmul_q(&device, &w.q_gate, x_t, Some(&q8x), 2 * q_rows, ne, count);
+    let k_t = dense.matmul_q(&device, &w.k, x_t, Some(&q8x), kv_rows, ne, count);
+    let v_t = dense.matmul_q(&device, &w.v, x_t, Some(&q8x), kv_rows, ne, count);
+    let qn = backend::alloc_f32(&device, count * q_rows);
+    let qn = backend::rms_norm_heads_batch(
+        qg.clone(),
+        dense.get(&device, &w.q_norm),
+        qn,
+        count,
+        hp.n_head,
+        hp.head_dim,
+        2 * hp.head_dim,
+        2 * q_rows,
+        hp.eps,
+    );
+    let qn = backend::rope_tail_apply_batch(
+        qn,
+        hp.n_head,
+        hp.head_dim,
+        hp.rope_dim,
+        start,
+        count,
+        hp.rope_base,
+    );
+    let kn = backend::alloc_f32(&device, count * kv_rows);
+    let kn = backend::rms_norm_heads_batch(
+        k_t,
+        dense.get(&device, &w.k_norm),
+        kn,
+        count,
+        hp.n_kv,
+        hp.head_dim,
+        hp.head_dim,
+        kv_rows,
+        hp.eps,
+    );
+    let kn = backend::rope_tail_apply_batch(
+        kn,
+        hp.n_kv,
+        hp.head_dim,
+        hp.rope_dim,
+        start,
+        count,
+        hp.rope_base,
+    );
+    if cache.dev.is_none() {
+        let attn_layers = hp.recurrent.iter().filter(|r| !**r).count().max(1);
+        let slots = crate::kv::slots_per_layer(cache.kv_vram_bytes, attn_layers, kv_rows);
+        let mut dev = crate::kv::PagedKv::new(&device, kv_rows, slots);
+        if cache.tokens > 0 {
+            let (k, v) = cache.flat_host();
+            dev.load_flat(&k, &v)?;
+        }
+        cache.dev = Some(dev);
+    }
+    let dev = cache.dev.as_mut().expect("dev kv");
+    if start + count > dev.capacity_tokens() {
+        return Err(format!(
+            "prefill attention needs {} KV tokens, the paged budget holds {}",
+            start + count,
+            dev.capacity_tokens()
+        ));
+    }
+    dev.push_chunk(kn, v_t, start, count)?;
+    let k_dev = dev.k_dev();
+    let v_dev = dev.v_dev();
+    cache.tokens = start + count;
+    let scale = 1.0f32 / (hp.head_dim as f32).sqrt();
+    let raw = backend::alloc_f32(&device, count * q_rows);
+    let raw = backend::attn_cubek_prefill_cached(
+        qn,
+        k_dev,
+        v_dev,
+        raw,
+        hp.n_head,
+        hp.n_kv,
+        hp.head_dim,
+        count,
+        start + count,
+        scale,
+        scratch,
+    )?;
+    let gated = backend::alloc_f32(&device, count * q_rows);
+    let gated = backend::attn_gate_batch(raw, qg, gated, count, hp.n_head, hp.head_dim);
+    Ok(dense.matmul_q(&device, &w.out, &gated, None, ne, q_rows, count))
+}
+
+/// Batched indexer bookkeeping while every token is attended: projects the
+/// chunk's raw keys and appends them to the device buffer and position list.
+#[allow(clippy::too_many_arguments)]
+fn indexer_prefill(
+    ix: &IndexerWeights,
+    x_t: &backend::Tensor<1>,
+    raw: &mut Vec<f32>,
+    raw_dev: &mut Option<backend::Tensor<1>>,
+    positions: &mut Vec<usize>,
+    start: usize,
+    count: usize,
+    hp: &Hparams,
+    dense: &mut DenseCache,
+) -> Result<(), String> {
+    let dim = hp.indexer_dim;
+    let n_tokens = start + count;
+    if !ix.keeps_every_token(n_tokens, hp) || !raw.is_empty() {
+        return Err(format!(
+            "batched prefill indexer requires every token kept (prompt {n_tokens} exceeds the top-k window)"
+        ));
+    }
+    let device = backend::vulkan_device();
+    let q8x = crate::arch::dense::q8_activation_batch(&device, x_t, count * hp.n_embd);
+    let k_t = dense.matmul_q(&device, &ix.k, x_t, Some(&q8x), dim, hp.n_embd, count);
+    let cap = (hp.indexer_top_k / ix.kpool + 1) * ix.kpool * dim;
+    if n_tokens * dim > cap {
+        return Err(format!(
+            "batched prefill indexer buffer holds {} tokens, prompt is {n_tokens}",
+            cap / dim
+        ));
+    }
+    let buf = match raw_dev {
+        Some(b) if b.dims()[0] >= cap => b.clone(),
+        _ => {
+            let b = backend::alloc_f32(&device, cap);
+            *raw_dev = Some(b.clone());
+            b
+        }
+    };
+    let _ = backend::copy_f32(k_t, 0, buf, start * dim, count * dim);
+    positions.extend(start..start + count);
+    Ok(())
 }
 
 impl AttnWeights {
@@ -1624,23 +1961,57 @@ impl super::ModelArch for Qwen4expArch {
         let greedy = sampler.is_greedy();
         let mut logits = Vec::new();
         let mut greedy_next: u32 = 0;
-        for (pos, &token) in prompt_ids.iter().enumerate().skip(resume) {
-            let trunk = self.trunk.as_mut().expect("arch not set up");
+        let prompt_len = prompt_ids.len();
+        let can_batch = resume == 0
+            && prompt_len > 0
+            && self
+                .trunk
+                .as_ref()
+                .is_some_and(|t| t.prefill_supported(prompt_len));
+        if can_batch {
+            let _ps = tracing::info_span!("prefill", tokens = prompt_len).entered();
+            let mixed = self
+                .trunk
+                .as_mut()
+                .expect("arch not set up")
+                .prefill(prompt_ids, &mut state)?;
             let boundary_tok = if greedy {
-                let t = trunk.greedy_step(token, pos, &mut state)?;
+                let t = self
+                    .trunk
+                    .as_ref()
+                    .expect("arch not set up")
+                    .head_greedy(&mixed)?;
                 greedy_next = t;
                 t
             } else {
-                logits = trunk.step(token, pos, &mut state)?;
+                logits = self
+                    .trunk
+                    .as_ref()
+                    .expect("arch not set up")
+                    .head_logits(&mixed)?;
                 argmax(&logits) as u32
             };
-            let done = pos + 1;
-            if done.is_multiple_of(crate::prefix::GRID) {
-                store_boundary(self, &state, prompt_ids, done, boundary_tok);
+            if prompt_len.is_multiple_of(crate::prefix::GRID) {
+                store_boundary(self, &state, prompt_ids, prompt_len, boundary_tok);
+            }
+        } else {
+            for (pos, &token) in prompt_ids.iter().enumerate().skip(resume) {
+                let trunk = self.trunk.as_mut().expect("arch not set up");
+                let boundary_tok = if greedy {
+                    let t = trunk.greedy_step(token, pos, &mut state)?;
+                    greedy_next = t;
+                    t
+                } else {
+                    logits = trunk.step(token, pos, &mut state)?;
+                    argmax(&logits) as u32
+                };
+                let done = pos + 1;
+                if done.is_multiple_of(crate::prefix::GRID) {
+                    store_boundary(self, &state, prompt_ids, done, boundary_tok);
+                }
             }
         }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
-        let prompt_len = prompt_ids.len();
         let computed = prompt_len - resume;
         let prefill_tok_s = if prefill_ms > 0.0 && computed > 0 {
             computed as f64 / (prefill_ms / 1000.0)

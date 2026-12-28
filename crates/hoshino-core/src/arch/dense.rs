@@ -258,3 +258,58 @@ pub fn q8_activation(
         in_dim,
     )
 }
+
+/// Quantize `n` token-major activations (a multiple of 32 elements) in one
+/// launch. The flat scale layout matches the batch matmul kernels' per-token
+/// `t * (in_dim / 32)` indexing because every row is a multiple of 32.
+pub fn q8_activation_batch(
+    device: &burn::tensor::Device,
+    x: &backend::Tensor<1>,
+    n: usize,
+) -> (backend::Tensor<1>, backend::Tensor<1>) {
+    backend::quantize_q8(
+        x.clone(),
+        backend::alloc_f32(device, n),
+        backend::alloc_f32(device, n / 32),
+        n,
+    )
+}
+
+impl DenseCache {
+    /// Batched form of [`Self::matvec_q`]: `out[t, r] = row r of w · x[t]` for
+    /// `m` token-major activation rows. The packed device codec runs the
+    /// 4-token tile; F32 weights take the f32-activation batch kernel.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_q(
+        &mut self,
+        device: &burn::tensor::Device,
+        w: &Dense,
+        x: &backend::Tensor<1>,
+        q8: Option<&(backend::Tensor<1>, backend::Tensor<1>)>,
+        out_dim: usize,
+        in_dim: usize,
+        m: usize,
+    ) -> backend::Tensor<1> {
+        let weights = self.weight(device, w);
+        let out = backend::alloc_f32(device, out_dim * m);
+        match &w.packed {
+            Some(_) => match q8 {
+                Some((y, ys)) => backend::matmul(
+                    w.kind,
+                    weights,
+                    y.clone(),
+                    ys.clone(),
+                    out,
+                    out_dim,
+                    in_dim,
+                    m,
+                ),
+                None => {
+                    let (y, ys) = q8_activation_batch(device, x, in_dim * m);
+                    backend::matmul(w.kind, weights, y, ys, out, out_dim, in_dim, m)
+                }
+            },
+            None => backend::matmul_f32(weights, x.clone(), out, out_dim, in_dim, m),
+        }
+    }
+}

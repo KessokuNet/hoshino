@@ -145,6 +145,23 @@ impl GdnDevState {
         self.s = backend::upload_f32(&device, &st.s);
         Ok(())
     }
+
+    pub(crate) fn ring_tensor(&self) -> backend::Tensor<1> {
+        self.ring.clone()
+    }
+
+    pub(crate) fn state_tensor(&self) -> backend::Tensor<1> {
+        self.s.clone()
+    }
+
+    pub(crate) fn set_tensors(
+        &mut self,
+        ring: backend::Tensor<1>,
+        state: backend::Tensor<1>,
+    ) {
+        self.ring = ring;
+        self.s = state;
+    }
 }
 
 /// What one token produces before the projection back to the residual.
@@ -349,6 +366,126 @@ pub fn gdn_block_tensor(
     st.ring = ring;
     st.s = state;
     Ok(proj)
+}
+
+/// Batched prefill form of [`gdn_block_tensor`]: `count` token-major rows of
+/// `x_t`, dense projections through the prefill matmul, and the conv +
+/// chunked delta solve in one `gdn_chunk` launch.
+#[tracing::instrument(skip_all, fields(start, count), err)]
+pub fn gdn_prefill(
+    x_t: &backend::Tensor<1>,
+    w: &GdnWeights,
+    st: &mut GdnDevState,
+    start: usize,
+    count: usize,
+    act: GateAct,
+    dense: &mut DenseCache,
+) -> Result<backend::Tensor<1>, String> {
+    if count == 0 || x_t.dims()[0] != count * w.n_embd {
+        return Err(format!(
+            "DeltaNet prefill reads {count} x {}, input has {}",
+            w.n_embd,
+            x_t.dims()[0]
+        ));
+    }
+    if w.conv_kernel != 4 {
+        return Err(format!(
+            "the prefill convolution is four taps, this layer has {}",
+            w.conv_kernel
+        ));
+    }
+    if w.conv_rows.rows() * w.conv_rows.cols() != w.conv_channels() * w.n_embd
+        || w.gate_rows.rows() * w.gate_rows.cols() != w.value_dim() * w.n_embd
+    {
+        return Err("merged qkv_gate rows do not match the conv/gate widths".into());
+    }
+    if w.beta_rows.rows() * w.beta_rows.cols() != w.time_step_rank * w.n_embd
+        || w.alpha_rows.rows() * w.alpha_rows.cols() != w.time_step_rank * w.n_embd
+    {
+        return Err("merged beta_alpha rows do not match the time-step rank".into());
+    }
+    let device = backend::vulkan_device();
+    let channels = w.conv_channels();
+    let key_dim = w.key_dim();
+    let value_dim = w.value_dim();
+    let q8x = crate::arch::dense::q8_activation_batch(&device, x_t, count * w.n_embd);
+    let qkv = dense.matmul_q(
+        &device,
+        &w.conv_rows,
+        x_t,
+        Some(&q8x),
+        channels,
+        w.n_embd,
+        count,
+    );
+    let z = dense.matmul_q(
+        &device,
+        &w.gate_rows,
+        x_t,
+        Some(&q8x),
+        value_dim,
+        w.n_embd,
+        count,
+    );
+    let beta = dense.matmul_q(
+        &device,
+        &w.beta_rows,
+        x_t,
+        Some(&q8x),
+        w.time_step_rank,
+        w.n_embd,
+        count,
+    );
+    let alpha = dense.matmul_q(
+        &device,
+        &w.alpha_rows,
+        x_t,
+        Some(&q8x),
+        w.time_step_rank,
+        w.n_embd,
+        count,
+    );
+    let wconv = dense.get(&device, &w.conv);
+    let dt = dense.get(&device, &w.dt_bias);
+    let a = dense.get(&device, &w.a);
+    let norm = dense.get(&device, &w.norm);
+    let out = backend::alloc_f32(&device, count * value_dim);
+    let qscale = 1.0 / (w.gdn_dim as f32).sqrt();
+    let gate = match act {
+        GateAct::Silu => 0u32,
+        GateAct::Sigmoid => 1u32,
+    };
+    let (state, out, ring) = backend::gdn_chunk(
+        qkv,
+        z,
+        beta,
+        alpha,
+        st.ring_tensor(),
+        wconv,
+        dt,
+        a,
+        st.state_tensor(),
+        norm,
+        out,
+        start,
+        count,
+        channels,
+        key_dim,
+        w.n_v_heads,
+        w.eps,
+        qscale,
+        gate,
+    );
+    st.set_tensors(ring, state);
+    Ok(dense.matmul_q(
+        &device,
+        &w.ssm_out,
+        &out,
+        None,
+        w.n_embd,
+        value_dim,
+        count,
+    ))
 }
 
 /// The host-state wrapper around [`gdn_block_tensor`]: upload the input, run
