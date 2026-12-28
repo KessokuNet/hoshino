@@ -27,6 +27,9 @@ dtype, length, payload.
 | 3 | DeltaNet state | f32, always |
 | 4 | conv ring | f32, always |
 | 5 | greedy token the boundary predicted | 4 raw bytes |
+| 6 | indexer K | `f32` |
+| 7 | indexer positions | `i32` |
+| 8 | PLE | `f32` |
 
 PQ2_0M is GGML type 145: 36 bytes per 128 elements, `f16 d`, `f16 m`, 32 code
 bytes. `d = (max − min) / 3`, `m = min`, element `m + code · d` after both
@@ -53,8 +56,8 @@ Longest grid prefix of the prompt. The runner clears device state, copies the
 snapshot back, and prefills only the suffix. A prompt that ends on the grid
 also restores the stored greedy token, so the first sample is not recomputed.
 
-Only `qwen35` reads the cache. A snapshot that fails to decode is a miss, not
-a partial KV restore.
+`qwen35` and `qwen4exp` read the cache. A snapshot that fails to decode is a
+miss, not a partial KV restore.
 
 ## What is identical
 

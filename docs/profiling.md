@@ -21,5 +21,3 @@ HOSHINO_LOG=debug cargo run --release -p hoshino-cli -- generate ...
 
 `HOSHINO_LOG` takes precedence over `RUST_LOG`. The CLI also prints aggregate
 `decode_ms_per_tok`, `moe_ms_per_tok`, etc.
-"><|end|><|start|> assistant<|channel|>final<|message|>Added `docs/profiling.md` with both profiling routes. Committed? Let me commit it.<|end|><|start|>start_of_turn<|channel|>assistant to=bash<|channel|>analysis <|constrain|>xml<|message|><rfl:parameter name="command">
-cd /home/cappy/Projects/hoshino && git add docs/profiling.md && git commit -m "docs: add profiling guide (tracing-profile + RUST_LOG)" 2>&1 | tail -3

@@ -1,11 +1,10 @@
 # hoshino
 
-A pure-pure-Rust inference engine for legacy GPUs.
-
+A pure-pure-Rust inference engine for legacy GPUs powered by [Burn](burn.dev) and CubeCL
 ## Usage
 
 ```
-cargo run --release -p hoshino-cli -- generate --model <model.gguf> "your prompt" --max-tokens 1
+hoshino generate --model <model.gguf> "your prompt"
 ```
 
 The `generate` subcommand tokenizes the prompt, prefills it, generates greedily,
