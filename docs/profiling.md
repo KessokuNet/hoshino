@@ -12,11 +12,11 @@ graph is printed to stdout at process exit. Tune with
 
 ## Per-span timings (HOSHINO_LOG / RUST_LOG)
 
-`HOSHINO_LOG=debug` (or `RUST_LOG=debug`) prints CLOSE events for every span,
-including `decode:step:block:moe_ffn_device:*`:
+`HOSHINO_LOG=trace` (or `RUST_LOG=trace`) prints CLOSE events for every span,
+including the per-step inference spans `decode:step:block:moe_ffn_device`:
 
 ```bash
-HOSHINO_LOG=debug cargo run --release -p hoshino-cli -- generate ...
+HOSHINO_LOG=trace cargo run --release -p hoshino-cli -- generate ...
 ```
 
 `HOSHINO_LOG` takes precedence over `RUST_LOG`. The CLI also prints aggregate

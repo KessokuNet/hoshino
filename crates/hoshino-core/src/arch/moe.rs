@@ -730,7 +730,7 @@ struct ScaleRef {
 /// sort. The shared expert and every routed projection are matvecs and run on
 /// the device. A routed activation is Q8, which is what the codec kernels dot,
 /// so it is not bit-identical to [`moe_ffn`].
-#[tracing::instrument(skip_all, fields(layer), err)]
+#[tracing::instrument(skip_all, level = "trace", fields(layer), err)]
 pub fn moe_ffn_device(
     x_t: &backend::Tensor<1>,
     w: &MoeWeights,
@@ -755,7 +755,7 @@ pub fn moe_ffn_device(
     let q8x = (qx.clone(), qs.clone());
     // Skip the on-device top-k kernel: read the router logits back (one sync)
     // and select on the host. Cheaper than routed_topk + sync on this driver.
-    let router_t = tracing::debug_span!("moe_router_t").in_scope(|| {
+    let router_t = tracing::trace_span!("moe_router_t").in_scope(|| {
         f32_matvec_q(
             &device,
             dense,
@@ -774,10 +774,10 @@ pub fn moe_ffn_device(
     // One buffer, one sync: ids in [0..k), weights in [k..2k). Split after
     // the readback instead of syncing twice (GGML's argmax reads one tensor
     // back, not two).
-    let router_logits = tracing::debug_span!("moe_route_sync")
+    let router_logits = tracing::trace_span!("moe_route_sync")
         .in_scope(|| backend::read_f32(&router_t, w.n_expert))?;
     let r = route(&router_logits, n_used)?;
-    let (shared, glyph) = tracing::debug_span!("moe_shared")
+    let (shared, glyph) = tracing::trace_span!("moe_shared")
         .in_scope(|| shared_expert_launch(&device, dense, &ys, x_t, w, Some(&q8x)));
     // Resolve every expert weight (and thus every arena upload) before any
     // matvec is launched, so the uploads drain in one batch instead of
@@ -818,9 +818,9 @@ pub fn moe_ffn_device(
     // above (the dwell after `route()`), instead of stalling before them.
     // Magnitude orders it the same way: issue the transfer hint, then queue
     // independent compute while pages land.
-    tracing::debug_span!("moe_prefetch").in_scope(|| banks.prefetch(&missing))?;
+    tracing::trace_span!("moe_prefetch").in_scope(|| banks.prefetch(&missing))?;
     let (pending, resolved) =
-        tracing::debug_span!("moe_resolve").in_scope(|| -> Result<_, String> {
+        tracing::trace_span!("moe_resolve").in_scope(|| -> Result<_, String> {
             let mut pending: Vec<(usize, &[u8])> = Vec::new();
             let mut resolved: Vec<Resolved> = Vec::with_capacity(r.experts.len());
             for (&expert, &weight) in r.experts.iter().zip(r.weights.iter()) {
@@ -879,8 +879,8 @@ pub fn moe_ffn_device(
         })?;
     let arena_cubes = arena.arena_cubes();
     let mut routed = backend::zero(backend::alloc_f32(&device, w.n_embd), w.n_embd);
-    let _ls = tracing::debug_span!("moe_launch").entered();
-    tracing::debug_span!("moe_flush").in_scope(|| arena.flush_pending(&pending));
+    let _ls = tracing::trace_span!("moe_launch").entered();
+    tracing::trace_span!("moe_flush").in_scope(|| arena.flush_pending(&pending));
     let n_exp = resolved.len();
     let iq_kind = |k: u32| matches!(k, 16 | 17 | 18 | 19 | 21 | 22 | 23);
     let batched = n_exp > 0
@@ -1203,7 +1203,7 @@ fn stage_slab(stage: &backend::Tensor<1>, base: usize, src: &[u8]) {
 /// device staging buffer in expert batches, which is why the whole prompt's
 /// tokens are processed together rather than one 256-token chunk at a time.
 #[allow(clippy::too_many_arguments)]
-#[tracing::instrument(skip_all, fields(tokens = n), err)]
+#[tracing::instrument(skip_all, level = "trace", fields(tokens = n), err)]
 pub fn moe_ffn_prefill(
     x_t: &backend::Tensor<1>,
     n: usize,
@@ -1229,10 +1229,10 @@ pub fn moe_ffn_prefill(
 
     // Router over the whole prompt: F32 weights and f32 activations.
     let logits_host =
-        tracing::debug_span!("moe_prefill_router").in_scope(|| -> Result<Vec<f32>, String> {
-            let router_w = tracing::debug_span!("router_weights")
+        tracing::trace_span!("moe_prefill_router").in_scope(|| -> Result<Vec<f32>, String> {
+            let router_w = tracing::trace_span!("router_weights")
                 .in_scope(|| dense.get(&device, &w.router[..]));
-            let logits = tracing::debug_span!("router_matmul").in_scope(|| {
+            let logits = tracing::trace_span!("router_matmul").in_scope(|| {
                 backend::matmul_f32(
                     router_w,
                     x_t.clone(),
@@ -1242,14 +1242,14 @@ pub fn moe_ffn_prefill(
                     n,
                 )
             });
-            tracing::debug_span!("router_readback")
+            tracing::trace_span!("router_readback")
                 .in_scope(|| backend::read_f32(&logits, n * w.n_expert))
         })?;
 
     // Route every token and build the pair CSR: pairs sorted by expert so one
     // grouped launch per expert takes its whole token list.
     let (pairs_t, weights_t, starts, sorted) =
-        tracing::debug_span!("moe_prefill_route").in_scope(|| -> Result<_, String> {
+        tracing::trace_span!("moe_prefill_route").in_scope(|| -> Result<_, String> {
             let mut expert_of = vec![0u32; m_pairs];
             let mut weights = vec![0.0f32; m_pairs];
             let mut starts = vec![0usize; w.n_expert + 1];
@@ -1280,7 +1280,7 @@ pub fn moe_ffn_prefill(
 
     // Shared expert: Q8_0 projections through the prefill matmul.
     let (shared, glyph) =
-        tracing::debug_span!("moe_prefill_shared").in_scope(|| -> Result<_, String> {
+        tracing::trace_span!("moe_prefill_shared").in_scope(|| -> Result<_, String> {
             if w.n_ff_shexp > 0 {
                 let gate =
                     dense.matmul_q(&device, &w.shexp_gate, x_t, Some(&q8x), w.n_ff_shexp, ne, n);
@@ -1422,7 +1422,7 @@ pub fn moe_ffn_prefill(
             Some((t, len)) => (t.clone(), *len),
             None => (w_down.clone(), 0usize),
         };
-        tracing::debug_span!("moe_prefill_eq1_fast").in_scope(|| {
+        tracing::trace_span!("moe_prefill_eq1_fast").in_scope(|| {
             let _ = backend::matmul_eq1_grouped_all(
                 w_gate.clone(),
                 g_scale.0,
@@ -1485,7 +1485,7 @@ pub fn moe_ffn_prefill(
     };
     // Gate and up for each expert batch: both projections are staged together
     // (each used expert's gate and up slices are contiguous in their own tensors).
-    tracing::debug_span!("moe_prefill_gate_up").in_scope(|| -> Result<(), String> {
+    tracing::trace_span!("moe_prefill_gate_up").in_scope(|| -> Result<(), String> {
         for e0 in (0..w.n_expert).step_by(EXPERT_BATCH) {
             let e1 = (e0 + EXPERT_BATCH).min(w.n_expert);
             let active = batch_active(e0, e1);
@@ -1563,13 +1563,13 @@ pub fn moe_ffn_prefill(
         }
         Ok(())
     })?;
-    let (act, qa, qas) = tracing::debug_span!("moe_prefill_act_q8").in_scope(|| {
+    let (act, qa, qas) = tracing::trace_span!("moe_prefill_act_q8").in_scope(|| {
         let act = backend::swiglu_into(gate_out, up_out, act, m_pairs * w.n_ff);
         let (qa, qas) = crate::arch::dense::q8_activation_batch(&device, &act, m_pairs * w.n_ff);
         (act, qa, qas)
     });
     let _ = &act;
-    tracing::debug_span!("moe_prefill_down").in_scope(|| -> Result<(), String> {
+    tracing::trace_span!("moe_prefill_down").in_scope(|| -> Result<(), String> {
         for e0 in (0..w.n_expert).step_by(EXPERT_BATCH) {
             let e1 = (e0 + EXPERT_BATCH).min(w.n_expert);
             let active = batch_active(e0, e1);
@@ -1770,7 +1770,7 @@ pub(crate) fn cached_weight(
     let bytes = group
         .bytes(expert)
         .ok_or_else(|| format!("expert {expert} is not in this group"))?;
-    tracing::debug_span!("cw_arena").in_scope(|| arena.get(key, slice.kind, bytes))
+    tracing::trace_span!("cw_arena").in_scope(|| arena.get(key, slice.kind, bytes))
 }
 
 #[tracing::instrument(skip_all, level = "debug", fields(kind, rows, cols))]

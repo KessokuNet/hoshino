@@ -262,6 +262,7 @@ struct ServeArgs {
 
 fn init_tracing() {
     use tracing_profile::{PrintTreeConfig, PrintTreeLayer};
+    use tracing_subscriber::Layer;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
 
@@ -274,20 +275,20 @@ fn init_tracing() {
         .unwrap_or_else(|| tracing_subscriber::EnvFilter::new("info"));
     let fmt = tracing_subscriber::fmt::layer()
         .with_writer(std::io::stderr)
-        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE);
+        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+        .with_filter(filter.clone());
     let (tree_layer, guard) = PrintTreeLayer::new(PrintTreeConfig::default());
+    let tree_layer = tree_layer.with_filter(filter);
     std::mem::forget(guard);
 
     #[cfg(feature = "tracy")]
     let layer = tracing_subscriber::registry()
-        .with(filter)
         .with(fmt)
         .with(span_time::layer())
         .with(tree_layer)
         .with(tracing_tracy::TracyLayer::default());
     #[cfg(not(feature = "tracy"))]
     let layer = tracing_subscriber::registry()
-        .with(filter)
         .with(fmt)
         .with(span_time::layer())
         .with(tree_layer);

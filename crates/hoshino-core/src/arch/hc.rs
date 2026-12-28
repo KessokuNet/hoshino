@@ -101,7 +101,7 @@ pub fn mix(res: &[f32], w: &HcMix) -> Result<MixOut, String> {
 /// The same mix on the device. The grouped norm and the mean over streams are
 /// a few thousand lanes, so they stay here; the three matvecs are the cost,
 /// and those run on the device.
-#[tracing::instrument(skip_all, err)]
+#[tracing::instrument(skip_all, level = "trace", err)]
 pub fn mix_device(res: &[f32], w: &HcMix, dense: &mut DenseCache) -> Result<MixOut, String> {
     let hcw = w.hc * w.ne;
     if res.len() != hcw {
@@ -151,7 +151,7 @@ pub fn mix_device(res: &[f32], w: &HcMix, dense: &mut DenseCache) -> Result<MixO
 /// the grouped norm, both matvecs, the bottleneck activation and the gated
 /// mean over streams. Returns the collapsed vector and the raw inject logits,
 /// which [`combine_tensor`] scales and gates.
-#[tracing::instrument(skip_all, err)]
+#[tracing::instrument(skip_all, level = "trace", err)]
 pub fn mix_tensor(
     res: &backend::Tensor<1>,
     w: &HcMix,
@@ -164,15 +164,15 @@ pub fn mix_tensor(
     let xn = backend::alloc_f32(&device, hcw);
     let qy = backend::alloc_f32(&device, hcw);
     let qys = backend::alloc_f32(&device, hcw / 32);
-    let (xn, qy, qys) = tracing::debug_span!("mix_norm")
+    let (xn, qy, qys) = tracing::trace_span!("mix_norm")
         .in_scope(|| backend::hc_rms_norm_q8(res.clone(), norm, xn, qy, qys, w.hc, w.ne, w.eps));
     let scale = 1.0 / w.hc as f32;
     // `lo` and `inject` read the same normalized residual: one Q8 quantize.
     let q8x = (qy, qys);
-    let lo = tracing::debug_span!("mix_lo")
+    let lo = tracing::trace_span!("mix_lo")
         .in_scope(|| dense.matvec_q(&device, &w.lo, &xn, Some(&q8x), &ys, w.low_rank, hcw));
     let lo = backend::hc_lo_act(lo, scale, w.low_rank);
-    let gate = tracing::debug_span!("mix_up")
+    let gate = tracing::trace_span!("mix_up")
         .in_scope(|| dense.matvec(&device, &w.up, &lo, &ys, hcw, w.low_rank));
     let dst = backend::alloc_f32(&device, w.ne);
     let dst = backend::hc_gate_sum(xn.clone(), gate, dst, w.hc, w.ne, scale);
@@ -185,7 +185,7 @@ pub fn mix_tensor(
 
 /// The batched form of [`mix_tensor`]: the residual is `count` token-major
 /// rows of `hc * ne` and every projection runs the prefill matmul.
-#[tracing::instrument(skip_all, fields(count), err)]
+#[tracing::instrument(skip_all, level = "trace", fields(count), err)]
 pub fn mix_tensor_batch(
     res: &backend::Tensor<1>,
     w: &HcMix,
@@ -204,15 +204,15 @@ pub fn mix_tensor_batch(
     let xn = backend::alloc_f32(&device, count * hcw);
     let qy = backend::alloc_f32(&device, count * hcw);
     let qys = backend::alloc_f32(&device, count * hcw / 32);
-    let (xn, qy, qys) = tracing::debug_span!("mix_norm").in_scope(|| {
+    let (xn, qy, qys) = tracing::trace_span!("mix_norm").in_scope(|| {
         backend::hc_rms_norm_q8_batch(res.clone(), norm, xn, qy, qys, count, w.hc, w.ne, w.eps)
     });
     let scale = 1.0 / w.hc as f32;
     let q8x = (qy, qys);
-    let lo = tracing::debug_span!("mix_lo")
+    let lo = tracing::trace_span!("mix_lo")
         .in_scope(|| dense.matmul_q(&device, &w.lo, &xn, Some(&q8x), w.low_rank, hcw, count));
     let lo = backend::hc_lo_act(lo, scale, count * w.low_rank);
-    let gate = tracing::debug_span!("mix_up")
+    let gate = tracing::trace_span!("mix_up")
         .in_scope(|| dense.matmul_q(&device, &w.up, &lo, None, hcw, w.low_rank, count));
     let dst = backend::alloc_f32(&device, count * w.ne);
     let dst = backend::hc_gate_sum_batch(xn.clone(), gate, dst, count, w.hc, w.ne, scale);

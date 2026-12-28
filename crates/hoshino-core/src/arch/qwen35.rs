@@ -1931,7 +1931,7 @@ impl Inference {
         while prefilled < prompt_len {
             let count = chunk.min(prompt_len - prefilled);
             let t0 = Instant::now();
-            let span = tracing::info_span!("prefill_chunk", chunk = chunk_idx, tokens = count);
+            let span = tracing::trace_span!("prefill_chunk", chunk = chunk_idx, tokens = count);
             let _guard = span.enter();
             self.forward_chunk(prefilled, count)?;
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1983,7 +1983,7 @@ impl Inference {
             }
             let pos = prompt_len + step;
             let t0 = Instant::now();
-            let span = tracing::info_span!("decode_step", step);
+            let span = tracing::trace_span!("decode_step", step);
             let _guard = span.enter();
             self.ids = backend::set_id(self.ids.clone(), self.ctx, pos, last_tok);
             self.forward(pos)?;

@@ -632,7 +632,7 @@ impl Trunk {
 
     /// Run one token at position `pos`, updating `state` in place, and return
     /// the logits in vocabulary order.
-    #[tracing::instrument(skip_all, fields(pos), err)]
+    #[tracing::instrument(skip_all, level = "trace", fields(pos), err)]
     pub fn step(
         &mut self,
         token: u32,
@@ -640,7 +640,7 @@ impl Trunk {
         state: &mut TrunkState,
     ) -> Result<Vec<f32>, String> {
         let mixed = self.forward_trunk(token, pos, state)?;
-        tracing::info_span!("head").in_scope(|| {
+        tracing::trace_span!("head").in_scope(|| {
             let mixed = backend::read_f32(&mixed, self.hp.n_embd)?;
             let logits = self.head.logits_device(&mixed, &self.head_dev)?;
             Ok(logits)
@@ -649,7 +649,7 @@ impl Trunk {
 
     /// Greedy next token with the head gather and argmax on the device: only
     /// the token id crosses back, not the vocabulary-sized logits.
-    #[tracing::instrument(name = "step", skip_all, fields(pos), err, ret)]
+    #[tracing::instrument(name = "step", skip_all, level = "trace", fields(pos), err, ret)]
     pub fn greedy_step(
         &mut self,
         token: u32,
@@ -657,7 +657,7 @@ impl Trunk {
         state: &mut TrunkState,
     ) -> Result<u32, String> {
         let mixed = self.forward_trunk(token, pos, state)?;
-        tracing::info_span!("head").in_scope(|| self.head.greedy_device(&mixed, &self.head_dev))
+        tracing::trace_span!("head").in_scope(|| self.head.greedy_device(&mixed, &self.head_dev))
     }
 
     /// The greedy token: the vocabulary entry with the largest logit.
@@ -671,7 +671,7 @@ impl Trunk {
         Ok(argmax(&logits) as u32)
     }
 
-    #[tracing::instrument(skip_all, fields(layer, pos), err)]
+    #[tracing::instrument(skip_all, level = "trace", fields(layer, pos), err)]
     fn block(
         &mut self,
         layer: usize,
@@ -761,7 +761,7 @@ impl Trunk {
     /// Layer-major: every layer takes the whole batch before the next one, so
     /// a layer's expert tensors are staged once per prompt instead of once per
     /// 256-token chunk. Returns the mixed hidden of the last prompt token.
-    #[tracing::instrument(skip_all, fields(tokens = ids.len()), err)]
+    #[tracing::instrument(skip_all, level = "trace", fields(tokens = ids.len()), err)]
     pub fn prefill(
         &mut self,
         ids: &[u32],
@@ -825,7 +825,7 @@ impl Trunk {
     }
 
     /// Host PLE pass over the whole prompt before the attn mix.
-    #[tracing::instrument(skip_all, fields(layer, tokens = n), err)]
+    #[tracing::instrument(skip_all, level = "trace", fields(layer, tokens = n), err)]
     fn prefill_ple(
         &self,
         res: backend::Tensor<1>,
@@ -852,7 +852,7 @@ impl Trunk {
     }
 
     /// Dense half of one layer, chunked so per-chunk activations stay bounded.
-    #[tracing::instrument(skip_all, fields(layer, tokens = n), err)]
+    #[tracing::instrument(skip_all, level = "trace", fields(layer, tokens = n), err)]
     fn prefill_dense(
         &mut self,
         res: &backend::Tensor<1>,
@@ -880,7 +880,7 @@ impl Trunk {
 
     /// Mix -> mixer -> combine -> ffn mix for one chunk of one layer.
     #[allow(clippy::too_many_arguments)]
-    #[tracing::instrument(skip_all, fields(layer, start, off, count), err)]
+    #[tracing::instrument(skip_all, level = "trace", fields(layer, start, off, count), err)]
     fn prefill_dense_chunk(
         &mut self,
         res: &backend::Tensor<1>,
@@ -914,7 +914,7 @@ impl Trunk {
     }
 
     /// One layer's mixer over a chunk: gated delta net or full attention.
-    #[tracing::instrument(skip_all, fields(layer, pos, count), err)]
+    #[tracing::instrument(skip_all, level = "trace", fields(layer, pos, count), err)]
     fn prefill_mixer(
         &mut self,
         attn_dst: &backend::Tensor<1>,
@@ -1027,7 +1027,7 @@ fn combine_prefill(
 /// Batched prefill attention: projections at chunk width, batched norm/RoPE,
 /// a chunk KV store into the paged cache, cubek prefill attention over the
 /// whole causal prefix and the gated output projection.
-#[tracing::instrument(skip_all, fields(start, count), err)]
+#[tracing::instrument(skip_all, level = "trace", fields(start, count), err)]
 fn attention_prefill(
     x_t: &backend::Tensor<1>,
     w: &AttnWeights,
@@ -1134,7 +1134,7 @@ fn attention_prefill(
 /// Batched indexer bookkeeping while every token is attended: projects the
 /// chunk's raw keys and appends them to the device buffer and position list.
 #[allow(clippy::too_many_arguments)]
-#[tracing::instrument(skip_all, fields(start, count), err)]
+#[tracing::instrument(skip_all, level = "trace", fields(start, count), err)]
 fn indexer_prefill(
     ix: &IndexerWeights,
     x_t: &backend::Tensor<1>,
@@ -1434,7 +1434,7 @@ fn attention(
 /// rotates adjacent pairs at the tail, so [`rope_tail`] stays. The score kernel
 /// only has a window start, and the indexer keep-set is not a window, so the
 /// masked dots stay here too.
-#[tracing::instrument(skip_all, fields(pos), err)]
+#[tracing::instrument(skip_all, level = "trace", fields(pos), err)]
 fn attention_tensor(
     x_t: &backend::Tensor<1>,
     w: &AttnWeights,
@@ -2083,7 +2083,7 @@ impl super::ModelArch for Qwen4expArch {
                 .as_ref()
                 .is_some_and(|t| t.prefill_supported(prompt_len));
         if can_batch {
-            let _ps = tracing::info_span!("prefill", tokens = prompt_len).entered();
+            let _ps = tracing::trace_span!("prefill", tokens = prompt_len).entered();
             let mixed = self
                 .trunk
                 .as_mut()
@@ -2142,7 +2142,7 @@ impl super::ModelArch for Qwen4expArch {
         let mut decode_total_ms = 0.0f64;
         let mut steps_timed = 0usize;
         // Span scope the CLI report sums step/block/moe/head timings under.
-        let _decode = tracing::info_span!("decode").entered();
+        let _decode = tracing::trace_span!("decode").entered();
 
         for step in 0..options.max_tokens {
             let tok = if let Some(forced) = crate::sample::reasoning_force(

@@ -227,7 +227,7 @@ pub fn gdn_block(
 /// Query and key stay key-width: the step kernel pairs value head `hv`
 /// with key head `hv % n_k_heads`, so it only reads the first `key_dim`
 /// elements of each.
-#[tracing::instrument(skip_all, fields(pos), err)]
+#[tracing::instrument(skip_all, level = "trace", fields(pos), err)]
 pub fn gdn_block_tensor(
     x_t: &backend::Tensor<1>,
     w: &GdnWeights,
@@ -367,7 +367,7 @@ pub fn gdn_block_tensor(
 /// Batched prefill form of [`gdn_block_tensor`]: `count` token-major rows of
 /// `x_t`, dense projections through the prefill matmul, and the conv +
 /// chunked delta solve in one `gdn_chunk` launch.
-#[tracing::instrument(skip_all, fields(start, count), err)]
+#[tracing::instrument(skip_all, level = "trace", fields(start, count), err)]
 pub fn gdn_prefill(
     x_t: &backend::Tensor<1>,
     w: &GdnWeights,
@@ -479,7 +479,7 @@ pub fn gdn_prefill(
 
 /// The host-state wrapper around [`gdn_block_tensor`]: upload the input, run
 /// the block, then read the state back so a host caller sees it updated.
-#[tracing::instrument(skip_all, fields(pos), err)]
+#[tracing::instrument(skip_all, level = "trace", fields(pos), err)]
 pub fn gdn_block_device(
     x: &[f32],
     w: &GdnWeights,
