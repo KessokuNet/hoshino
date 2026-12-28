@@ -23,7 +23,10 @@ fn prefill_e2e(c: &mut Criterion) {
     };
     let prompt = "The quick brown fox jumps over the lazy dog while the morning sun rises over the quiet valley and the river carries the cold water toward the distant sea. ".repeat(8);
     let ids = tok.encode(&prompt).expect("encode");
-    c.bench_function("prefill_240tok", |b| {
+    let mut group = c.benchmark_group("prefill_240tok");
+    group.sample_size(10);
+    group.measurement_time(std::time::Duration::from_secs(30));
+    group.bench_function("prefill", |b| {
         b.iter(|| {
             let mut model = load_arch(&gguf, &family, 512, &cfg).expect("load arch");
             let t0 = Instant::now();
@@ -32,6 +35,7 @@ fn prefill_e2e(c: &mut Criterion) {
             criterion::black_box(ms);
         })
     });
+    group.finish();
 }
 
 criterion_group!(benches, prefill_e2e);
