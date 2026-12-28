@@ -25,14 +25,25 @@ use hf_hub::cache::HFCacheInfo;
 pub const DEFAULT_REPO: &str = "unsloth/Qwen3.5-4B-GGUF";
 pub const DEFAULT_FILE: &str = "Qwen3.5-4B-Q4_K_M.gguf";
 
+/// How to pick the GGUF inside a repo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoFile {
+    /// Exact file name (`--file`, or the default model).
+    Name(String),
+    /// Quantization tag from `repo:QUANT` (the llama.cpp `-hf` shape).
+    Quant(String),
+    /// No file or quant given; accept a repo that ships one GGUF.
+    Auto,
+}
+
 /// What the caller asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelSpec {
     /// An explicit GGUF path, used as-is.
     Path(PathBuf),
     /// A repo id (`owner/name`, or a bare name for the owner-less namespace)
-    /// and the file inside it.
-    Repo { repo: String, file: String },
+    /// and how to pick the file inside it.
+    Repo { repo: String, file: RepoFile },
 }
 
 impl ModelSpec {
@@ -40,12 +51,13 @@ impl ModelSpec {
     pub fn default_model() -> Self {
         Self::Repo {
             repo: DEFAULT_REPO.to_string(),
-            file: DEFAULT_FILE.to_string(),
+            file: RepoFile::Name(DEFAULT_FILE.to_string()),
         }
     }
 
     /// Build a spec from the CLI shape: `--model <path>` or
-    /// `--repo <id> --file <name>`, otherwise the default model.
+    /// `--repo <id>[:QUANT]` (`--file <name>` for an exact file), otherwise
+    /// the default model.
     pub fn from_args(
         model: Option<&Path>,
         repo: Option<&str>,
@@ -54,10 +66,21 @@ impl ModelSpec {
         match (model, repo) {
             (Some(_), Some(_)) => Err("pass either --model or --repo, not both".into()),
             (Some(path), None) => Ok(Self::Path(path.to_path_buf())),
-            (None, Some(repo)) => Ok(Self::Repo {
-                repo: repo.to_string(),
-                file: file.unwrap_or(DEFAULT_FILE).to_string(),
-            }),
+            (None, Some(repo)) => {
+                let (repo_id, quant) = split_repo_quant(repo)?;
+                let file = match (file, quant) {
+                    (Some(_), Some(_)) => {
+                        return Err("pass either --file or repo:QUANT, not both".into());
+                    }
+                    (Some(name), None) => RepoFile::Name(name.to_string()),
+                    (None, Some(quant)) => RepoFile::Quant(quant.to_string()),
+                    (None, None) => RepoFile::Auto,
+                };
+                Ok(Self::Repo {
+                    repo: repo_id.to_string(),
+                    file,
+                })
+            }
             (None, None) => Ok(Self::default_model()),
         }
     }
@@ -69,12 +92,45 @@ impl ModelSpec {
                 .file_stem()
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_else(|| "model".into()),
-            Self::Repo { file, .. } => Path::new(file)
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| file.clone()),
+            Self::Repo { repo, file } => match file {
+                RepoFile::Name(name) => stem(name),
+                RepoFile::Quant(_) | RepoFile::Auto => repo.clone(),
+            },
         }
     }
+}
+
+/// Split `owner/name:QUANT` into the repo id and optional quant tag.
+fn split_repo_quant(repo: &str) -> Result<(&str, Option<&str>), String> {
+    match repo.rsplit_once(':') {
+        Some((id, quant)) => {
+            if id.is_empty() || quant.is_empty() {
+                return Err(format!("repo id `{repo}` has an empty repo or quant part"));
+            }
+            Ok((id, Some(quant)))
+        }
+        None => Ok((repo, None)),
+    }
+}
+
+fn is_gguf(name: &str) -> bool {
+    name.to_ascii_lowercase().ends_with(".gguf")
+}
+
+fn is_mmproj(name: &str) -> bool {
+    name.to_ascii_lowercase().contains("mmproj")
+}
+
+/// Match a quant tag against a file name by whole `-`/`.`-separated segment,
+/// so `Q4_K` does not swallow `Q4_K_M`.
+fn quant_matches(file: &str, quant: &str) -> bool {
+    let stem = Path::new(file)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(file)
+        .to_ascii_lowercase();
+    let q = quant.to_ascii_lowercase();
+    stem.split(['-', '.']).any(|seg| seg == q) || stem.ends_with(&format!("-{q}"))
 }
 
 /// One GGUF the cache holds, ready to be served.
@@ -167,12 +223,12 @@ impl ModelStore {
     /// Resolve a spec to a local file, downloading it into the Hub cache when
     /// it is missing and the store is online.
     pub fn resolve(&self, spec: &ModelSpec) -> Result<ResolvedModel, String> {
-        let (path, repo) = match spec {
+        let (path, repo, id) = match spec {
             ModelSpec::Path(path) => {
                 if !path.is_file() {
                     return Err(format!("model file {} not found", path.display()));
                 }
-                (path.clone(), None)
+                (path.clone(), None, spec.id())
             }
             ModelSpec::Repo { repo, file } => {
                 let (owner, name) = hf_hub::split_id(repo);
@@ -181,28 +237,125 @@ impl ModelStore {
                         "repo id `{repo}` is not `owner/name`; pass --repo owner/name"
                     ));
                 }
-                tracing::info!(repo = %repo, file = %file, offline = self.offline, "resolving model");
+                let filename = match file {
+                    RepoFile::Name(name) => name.clone(),
+                    RepoFile::Quant(quant) => {
+                        self.pick_gguf(repo, owner, name, Some(quant))?
+                    }
+                    RepoFile::Auto => self.pick_gguf(repo, owner, name, None)?,
+                };
+                tracing::info!(repo = %repo, file = %filename, offline = self.offline, "resolving model");
                 let found = self
                     .client
                     .model(owner, name)
                     .download_file()
-                    .filename(file.clone())
+                    .filename(filename.clone())
                     .local_files_only(self.offline)
                     .send()
                     .map_err(|e| {
                         format!(
-                            "cannot resolve {repo}/{file} through HF_HUB_CACHE ({}): {e}",
+                            "cannot resolve {repo}/{filename} through HF_HUB_CACHE ({}): {e}",
                             self.cache.display()
                         )
                     })?;
-                (found, Some(repo.clone()))
+                (found, Some(repo.clone()), stem(&filename))
             }
         };
-        Ok(ResolvedModel {
-            path,
-            repo,
-            id: spec.id(),
-        })
+        Ok(ResolvedModel { path, repo, id })
+    }
+
+    /// Choose the GGUF file in `repo`: by quant tag, or the only one when
+    /// no tag is given. Network listing falls back to the local cache.
+    fn pick_gguf(
+        &self,
+        repo: &str,
+        owner: &str,
+        name: &str,
+        quant: Option<&str>,
+    ) -> Result<String, String> {
+        let files = self.repo_ggufs(repo, owner, name)?;
+        let mut candidates: Vec<&String> = files.iter().filter(|f| !is_mmproj(f)).collect();
+        if candidates.is_empty() {
+            candidates = files.iter().collect();
+        }
+        if candidates.is_empty() {
+            return Err(format!("no GGUF files in {repo}"));
+        }
+        let listing = || {
+            candidates
+                .iter()
+                .map(|f| f.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        match quant {
+            Some(q) => {
+                let matched: Vec<&&String> =
+                    candidates.iter().filter(|f| quant_matches(f, q)).collect();
+                match matched.len() {
+                    1 => Ok((*matched[0]).clone()),
+                    0 => Err(format!(
+                        "no GGUF in {repo} matches quant `{q}`; available: {}",
+                        listing()
+                    )),
+                    _ => Err(format!(
+                        "quant `{q}` matches several files in {repo}: {}; pass --file",
+                        listing()
+                    )),
+                }
+            }
+            None => match candidates.as_slice() {
+                [only] => Ok((*only).clone()),
+                _ => Err(format!(
+                    "{repo} ships several GGUF files; pass --repo {repo}:QUANT or --file; available: {}",
+                    listing()
+                )),
+            },
+        }
+    }
+
+    fn repo_ggufs(&self, repo: &str, owner: &str, name: &str) -> Result<Vec<String>, String> {
+        if !self.offline {
+            match self.client.model(owner, name).info().send() {
+                Ok(info) => {
+                    return Ok(info
+                        .siblings
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|s| s.rfilename)
+                        .filter(|f| is_gguf(f))
+                        .collect());
+                }
+                Err(e) => {
+                    let cached = self.cached_repo_ggufs(repo);
+                    if cached.is_empty() {
+                        return Err(format!("cannot list files in {repo}: {e}"));
+                    }
+                    return Ok(cached);
+                }
+            }
+        }
+        Ok(self.cached_repo_ggufs(repo))
+    }
+
+    fn cached_repo_ggufs(&self, repo: &str) -> Vec<String> {
+        let Ok(info) = self.client.scan_cache().send() else {
+            return Vec::new();
+        };
+        let mut files = Vec::new();
+        for r in &info.repos {
+            if r.repo_type != "model" || r.repo_id != repo {
+                continue;
+            }
+            for rev in &r.revisions {
+                for f in &rev.files {
+                    if is_gguf(&f.file_name) && !files.contains(&f.file_name) {
+                        files.push(f.file_name.clone());
+                    }
+                }
+            }
+        }
+        files
     }
 }
 
@@ -294,11 +447,39 @@ mod tests {
 
         let spec = ModelSpec::from_args(None, Some("owner/repo"), Some("m.gguf")).unwrap();
         assert_eq!(spec.id(), "m");
+        assert_eq!(
+            spec,
+            ModelSpec::Repo {
+                repo: "owner/repo".into(),
+                file: RepoFile::Name("m.gguf".into()),
+            }
+        );
+
+        let spec = ModelSpec::from_args(None, Some("owner/repo:Q4_K_M"), None).unwrap();
+        assert_eq!(
+            spec,
+            ModelSpec::Repo {
+                repo: "owner/repo".into(),
+                file: RepoFile::Quant("Q4_K_M".into()),
+            }
+        );
+        assert!(ModelSpec::from_args(None, Some("owner/repo:Q4_K_M"), Some("m.gguf")).is_err());
+        assert!(ModelSpec::from_args(None, Some("owner/repo:"), None).is_err());
 
         let spec = ModelSpec::from_args(Some(Path::new("/models/x.gguf")), None, None).unwrap();
         assert_eq!(spec.id(), "x");
 
         assert!(ModelSpec::from_args(Some(Path::new("/m.gguf")), Some("o/r"), None).is_err());
+    }
+
+    #[test]
+    fn quant_tag_matches_whole_segment() {
+        let file = "NVIDIA-Nemotron-Dory2.0-4B-Q4_K_M.gguf";
+        assert!(quant_matches(file, "Q4_K_M"));
+        assert!(quant_matches(file, "q4_k_m"));
+        assert!(!quant_matches(file, "Q4_K"));
+        assert!(quant_matches("model-UD-Q4_K_XL.gguf", "UD-Q4_K_XL"));
+        assert!(!quant_matches(file, "Q8_0"));
     }
 
     #[test]
@@ -376,7 +557,7 @@ mod tests {
         let err = store
             .resolve(&ModelSpec::Repo {
                 repo: "no-owner".into(),
-                file: "m.gguf".into(),
+                file: RepoFile::Name("m.gguf".into()),
             })
             .unwrap_err();
         assert!(err.contains("owner/name"), "{err}");

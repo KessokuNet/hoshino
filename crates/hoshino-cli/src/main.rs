@@ -1,3 +1,4 @@
+mod chat_tui;
 mod serve;
 mod span_time;
 
@@ -133,12 +134,12 @@ struct RunArgs {
     #[command(flatten)]
     runtime: RuntimeArgs,
 
-    /// Explicit GGUF path inside HF_HUB_CACHE
+    /// Path to a GGUF file
     #[arg(long)]
     model: Option<PathBuf>,
 
-    /// Hugging Face repo id in the cache
-    #[arg(long)]
+    /// Hugging Face repo (`owner/name[:QUANT]`, or use `-hf`)
+    #[arg(long, visible_alias = "hf")]
     repo: Option<String>,
 
     /// File name inside the repo
@@ -162,7 +163,7 @@ struct RunArgs {
 enum Command {
     /// Generate text for a prompt
     Generate(RunArgs),
-    /// Chat interactively from stdin
+    /// Interactive chat TUI
     Chat(ChatArgs),
     /// Serve the model over HTTP (native + OpenAI-compatible endpoints)
     Serve(ServeArgs),
@@ -175,12 +176,12 @@ struct ChatArgs {
     #[command(flatten)]
     runtime: RuntimeArgs,
 
-    /// Explicit GGUF path inside HF_HUB_CACHE
+    /// Path to a GGUF file
     #[arg(long)]
     model: Option<PathBuf>,
 
-    /// Hugging Face repo id in the cache
-    #[arg(long)]
+    /// Hugging Face repo (`owner/name[:QUANT]`, or use `-hf`)
+    #[arg(long, visible_alias = "hf")]
     repo: Option<String>,
 
     /// File name inside the repo
@@ -194,6 +195,14 @@ struct ChatArgs {
     /// Maximum tokens to generate per turn (greedy, stops at EOS)
     #[arg(long, default_value_t = 256)]
     max_tokens: usize,
+
+    /// Reasoning effort: none closes thinking; minimal/low/medium/high open it
+    #[arg(long, default_value = "medium")]
+    reasoning_effort: String,
+
+    /// Cap thinking by forcing </think> after this many tokens
+    #[arg(long)]
+    reasoning_budget: Option<usize>,
 }
 
 #[derive(Args, Debug)]
@@ -201,12 +210,12 @@ struct BenchArgs {
     #[command(flatten)]
     runtime: RuntimeArgs,
 
-    /// Explicit GGUF path inside HF_HUB_CACHE
+    /// Path to a GGUF file
     #[arg(long)]
     model: Option<PathBuf>,
 
-    /// Hugging Face repo id in the cache
-    #[arg(long)]
+    /// Hugging Face repo (`owner/name[:QUANT]`, or use `-hf`)
+    #[arg(long, visible_alias = "hf")]
     repo: Option<String>,
 
     /// File name inside the repo
@@ -231,12 +240,12 @@ struct ServeArgs {
     #[arg(long, env = "HOSHINO_BIND", default_value = "127.0.0.1:8080")]
     bind: std::net::SocketAddr,
 
-    /// Explicit GGUF path inside HF_HUB_CACHE
+    /// Path to a GGUF file
     #[arg(long, env = "HOSHINO_MODEL")]
     model: Option<PathBuf>,
 
-    /// Hugging Face repo id in the cache
-    #[arg(long)]
+    /// Hugging Face repo (`owner/name[:QUANT]`, or use `-hf`)
+    #[arg(long, visible_alias = "hf")]
     repo: Option<String>,
 
     /// File name inside the repo
@@ -260,7 +269,7 @@ struct ServeArgs {
     timeout_s: u64,
 }
 
-fn init_tracing() {
+fn init_tracing(quiet: bool) {
     use tracing_profile::{PrintTreeConfig, PrintTreeLayer};
     use tracing_subscriber::Layer;
     use tracing_subscriber::layer::SubscriberExt;
@@ -273,13 +282,19 @@ fn init_tracing() {
         .ok()
         .and_then(|s| tracing_subscriber::EnvFilter::try_new(s).ok())
         .unwrap_or_else(|| tracing_subscriber::EnvFilter::new("info"));
-    let fmt = tracing_subscriber::fmt::layer()
-        .with_writer(std::io::stderr)
-        .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
-        .with_filter(filter.clone());
-    let (tree_layer, guard) = PrintTreeLayer::new(PrintTreeConfig::default());
-    let tree_layer = tree_layer.with_filter(filter);
-    std::mem::forget(guard);
+    let fmt = (!quiet).then(|| {
+        tracing_subscriber::fmt::layer()
+            .with_writer(std::io::stderr)
+            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+            .with_filter(filter.clone())
+    });
+    let tree_layer = if quiet {
+        None
+    } else {
+        let (tree_layer, guard) = PrintTreeLayer::new(PrintTreeConfig::default());
+        std::mem::forget(guard);
+        Some(tree_layer.with_filter(filter))
+    };
 
     #[cfg(feature = "tracy")]
     let layer = tracing_subscriber::registry()
@@ -296,21 +311,40 @@ fn init_tracing() {
     layer.init();
 }
 
+/// llama.cpp's `-hf` spelling is a single-dash multi-char flag, which clap
+/// cannot declare; rewrite it to `--repo` before parsing.
+fn cli_args() -> Vec<std::ffi::OsString> {
+    std::env::args_os()
+        .map(|arg| match arg.to_str() {
+            Some("-hf") => std::ffi::OsString::from("--repo"),
+            Some(s) if s.starts_with("-hf=") => {
+                std::ffi::OsString::from(format!("--repo={}", &s[4..]))
+            }
+            _ => arg,
+        })
+        .collect()
+}
+
 fn main() {
-    init_tracing();
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(cli_args());
+    // The TUI owns the terminal; stderr logs would be painted over the screen.
+    init_tracing(!matches!(&cli.command, Command::Chat(_)));
     match cli.command {
         Command::Generate(args) => run_once(args),
-        Command::Chat(args) => run_chat(RunArgs {
-            prompt: None,
-            runtime: args.runtime,
-            model: args.model,
-            repo: args.repo,
-            file: args.file,
-            context: args.context,
-            max_tokens: args.max_tokens,
-            warmup: false,
-        }),
+        Command::Chat(args) => run_chat(
+            RunArgs {
+                prompt: None,
+                runtime: args.runtime,
+                model: args.model,
+                repo: args.repo,
+                file: args.file,
+                context: args.context,
+                max_tokens: args.max_tokens,
+                warmup: false,
+            },
+            &args.reasoning_effort,
+            args.reasoning_budget,
+        ),
         Command::Bench(args) => {
             if let Err(e) = run_bench(args) {
                 eprintln!("{e}");
@@ -561,108 +595,8 @@ fn run_once(args: RunArgs) {
     }
 }
 
-fn run_chat(args: RunArgs) {
-    use hoshino_chat::ChatMessage;
-    use std::io::Write;
-    let (tok, mut model, template) = match load_runner(&args) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("{e}");
-            std::process::exit(1);
-        }
-    };
-    let stdin = std::io::stdin();
-    let mut messages: Vec<ChatMessage> = Vec::new();
-    loop {
-        eprint!("> ");
-        let _ = std::io::stderr().flush();
-        let mut line = String::new();
-        if stdin.read_line(&mut line).unwrap_or(0) == 0 {
-            break;
-        }
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        if line == "/exit" || line == "/quit" {
-            break;
-        }
-        if line == "/reset" {
-            messages.clear();
-            println!("(history cleared)");
-            continue;
-        }
-        messages.push(ChatMessage::new("user", line));
-        let prompt =
-            match template.render(&messages, true, false, &tok.bos_token(), &tok.eos_token()) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("{e}");
-                    messages.pop();
-                    continue;
-                }
-            };
-        let ids = match tok.encode(&prompt) {
-            Ok(ids) => ids,
-            Err(e) => {
-                eprintln!("{e}");
-                messages.pop();
-                continue;
-            }
-        };
-        // Stop sequences: the model's eos token and the common chat turn
-        // terminators; the eos id is not always the template's turn marker.
-        let mut stops: Vec<String> = vec![
-            tok.eos_token(),
-            "<|im_end|>".into(),
-            "<|eot_id|>".into(),
-            "</s>".into(),
-        ];
-        stops.retain(|s| !s.is_empty());
-        stops.sort();
-        stops.dedup();
-
-        let mut parser = hoshino_chat::ChatStream::new(stops.clone(), false);
-        let mut answer = String::new();
-        let mut gen_ids: Vec<u32> = Vec::new();
-        let opts = hoshino_core::GenerateOptions::greedy(args.max_tokens);
-        let result = model.generate_stream(&ids, &opts, true, &mut |tok_id| {
-            gen_ids.push(tok_id);
-            let raw = tok.decode(&gen_ids);
-            let prev = parser.raw().len();
-            if raw.len() > prev {
-                let mut out = String::new();
-                parser.push(&raw[prev..], &mut |d| {
-                    if let hoshino_chat::Delta::Content(c) = d {
-                        out.push_str(&c);
-                    }
-                });
-                if !out.is_empty() {
-                    print!("{out}");
-                    let _ = std::io::stdout().flush();
-                    answer.push_str(&out);
-                }
-            }
-            !stops.iter().any(|s| parser.raw().contains(s.as_str()))
-        });
-        match result {
-            Ok(_report) => {
-                parser.finish(&mut |d| {
-                    if let hoshino_chat::Delta::Content(c) = d {
-                        print!("{c}");
-                        answer.push_str(&c);
-                    }
-                });
-                println!();
-                let text = answer.trim().to_string();
-                messages.push(ChatMessage::new("assistant", text));
-            }
-            Err(e) => {
-                eprintln!("{e}");
-                messages.pop();
-            }
-        }
-    }
+fn run_chat(args: RunArgs, reasoning_effort: &str, reasoning_budget: Option<usize>) {
+    chat_tui::run(&args, reasoning_effort, reasoning_budget);
 }
 
 /// Resolve `--model` / `--repo`+`--file` through the model store.

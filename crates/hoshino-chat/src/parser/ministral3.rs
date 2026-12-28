@@ -1,0 +1,21 @@
+use super::ResponseParser;
+use super::tags::{ParseConfig, TagParser, TOOL_TAGS_HERMES};
+use crate::stream::{ChatOutput, Delta};
+
+pub struct Ministral3Parser {
+    inner: TagParser,
+}
+
+impl Ministral3Parser {
+    pub fn new(stops: Vec<String>, thinking: bool, prompt_opens: bool) -> Self {
+        let _ = (thinking, prompt_opens);
+        Self { inner: TagParser::new(ParseConfig::chatml(thinking, prompt_opens), stops) }
+    }
+}
+
+impl ResponseParser for Ministral3Parser {
+    fn push(&mut self, piece: &str, on_delta: &mut dyn FnMut(Delta)) { self.inner.push(piece, on_delta); }
+    fn finish(&mut self, on_delta: &mut dyn FnMut(Delta)) { self.inner.finish(on_delta); }
+    fn raw(&self) -> &str { self.inner.raw() }
+    fn output(&self) -> &ChatOutput { self.inner.output() }
+}

@@ -492,7 +492,8 @@ async fn generate(
             prepared.stops,
         )))
     } else {
-        let out = collect(&model, rx, &cancel, &prepared.stops, false).await?;
+        let parser = hoshino_chat::parser::plain(prepared.stops.clone());
+        let out = collect(&model, rx, &cancel, &prepared.stops, parser, false).await?;
         Ok(Json(json!({
             "text": out.text,
             "tokens": out.ids,
@@ -578,15 +579,27 @@ async fn chat(
     }
     let (rx, cancel) = state.start(&model, ids, prepared.options)?;
     if req.stream {
+        let parser = hoshino_chat::parser::for_model(
+            &model.family,
+            stops.clone(),
+            prepared.thinking,
+            hoshino_chat::parser::prompt_opens_thinking(&prompt),
+        );
         Ok(sse_response(chat_stream(
             model,
             rx,
             cancel,
-            stops.clone(),
-            prepared.thinking,
+            stops,
+            parser,
         )))
     } else {
-        let out = collect(&model, rx, &cancel, &stops, prepared.thinking).await?;
+        let parser = hoshino_chat::parser::for_model(
+            &model.family,
+            stops.clone(),
+            prepared.thinking,
+            hoshino_chat::parser::prompt_opens_thinking(&prompt),
+        );
+        let out = collect(&model, rx, &cancel, &stops, parser, prepared.thinking).await?;
         let finish = if out.tool_calls.is_empty() {
             stop_reason_str(out.stop)
         } else {
@@ -647,15 +660,17 @@ async fn completions(
     let prepared = prepare(&req.sampling, max_tokens, &model.tokenizer, false, None)?;
     let (rx, cancel) = state.start(&model, ids, prepared.options)?;
     if req.stream {
+        let parser = hoshino_chat::parser::plain(prepared.stops.clone());
         Ok(sse_response(chat_stream(
             model,
             rx,
             cancel,
             prepared.stops,
-            false,
+            parser,
         )))
     } else {
-        let out = collect(&model, rx, &cancel, &prepared.stops, false).await?;
+        let parser = hoshino_chat::parser::plain(prepared.stops.clone());
+        let out = collect(&model, rx, &cancel, &prepared.stops, parser, false).await?;
         Ok(Json(json!({
             "id": "cmpl-hoshino",
             "object": "text_completion",
@@ -731,21 +746,12 @@ async fn collect(
     mut rx: mpsc::UnboundedReceiver<TokenEvent>,
     cancel: &AtomicBool,
     stops: &[String],
+    mut parser: Box<dyn hoshino_chat::ResponseParser>,
     thinking: bool,
 ) -> Result<Collected, ApiError> {
     let mut ids = Vec::new();
     let mut closed = false;
-    let mut parser = hoshino_chat::ChatStream::new(stops.to_vec(), thinking);
-    let mut text = String::new();
-    let mut reasoning = String::new();
-    let mut tool_calls = Vec::new();
-    let mut on_delta = |d: hoshino_chat::Delta| match d {
-        hoshino_chat::Delta::Reasoning(r) => reasoning.push_str(&r),
-        hoshino_chat::Delta::Content(c) => text.push_str(&c),
-        hoshino_chat::Delta::ToolCall { name, arguments } => {
-            tool_calls.push((name, arguments));
-        }
-    };
+    let mut ignore = |_: hoshino_chat::Delta| {};
     while let Some(ev) = rx.recv().await {
         match ev {
             TokenEvent::Token(t) => {
@@ -754,9 +760,9 @@ async fn collect(
                 }
                 ids.push(t);
                 let raw = model.tokenizer.decode(&ids);
-                let prev = parser.raw().len();
-                if raw.len() > prev {
-                    parser.push(&raw[prev..], &mut on_delta);
+                let piece = hoshino_chat::decoded_suffix(parser.raw(), &raw, false);
+                if !piece.is_empty() {
+                    parser.push(piece, &mut ignore);
                 }
                 if stops
                     .iter()
@@ -772,19 +778,20 @@ async fn collect(
                 ..
             } => {
                 let raw = model.tokenizer.decode(&ids);
-                let prev = parser.raw().len();
-                if raw.len() > prev {
-                    parser.push(&raw[prev..], &mut on_delta);
+                let piece = hoshino_chat::decoded_suffix(parser.raw(), &raw, true);
+                if !piece.is_empty() {
+                    parser.push(piece, &mut ignore);
                 }
-                parser.finish(&mut on_delta);
+                parser.finish(&mut ignore);
                 let stop = if closed { StopReason::Eos } else { stop };
-                let reasoning = if thinking { Some(reasoning) } else { None };
+                let out = parser.output();
+                let reasoning = thinking.then(|| out.reasoning.clone());
                 return Ok(Collected {
                     gen_tokens: ids.len(),
                     ids,
-                    text,
+                    text: out.content.clone(),
                     reasoning,
-                    tool_calls,
+                    tool_calls: out.tool_calls.clone(),
                     stop,
                     prompt_tokens,
                 });
@@ -953,7 +960,7 @@ fn chat_stream(
     rx: mpsc::UnboundedReceiver<TokenEvent>,
     cancel: Arc<AtomicBool>,
     stops: Vec<String>,
-    thinking: bool,
+    mut parser: Box<dyn hoshino_chat::ResponseParser>,
 ) -> impl Stream<Item = Result<Event, axum::Error>> + Send + 'static {
     let pending = std::collections::VecDeque::<Event>::new();
     futures_util::stream::unfold(
@@ -963,13 +970,13 @@ fn chat_stream(
             cancel,
             stops,
             Vec::<u32>::new(),
+            parser,
             String::new(),
             String::new(),
             false,
             false,
             false,
             pending,
-            thinking,
         ),
         |(
             mut rx,
@@ -977,13 +984,13 @@ fn chat_stream(
             cancel,
             stops,
             mut ids,
+            mut parser,
             mut sent_reasoning,
             mut sent_content,
             mut closed,
             mut finished,
             sentinel,
             mut pending,
-            thinking,
         )| async move {
             loop {
                 if let Some(event) = pending.pop_front() {
@@ -995,13 +1002,13 @@ fn chat_stream(
                             cancel,
                             stops,
                             ids,
+                            parser,
                             sent_reasoning,
                             sent_content,
                             closed,
                             finished,
                             sentinel,
                             pending,
-                            thinking,
                         ),
                     ));
                 }
@@ -1017,13 +1024,13 @@ fn chat_stream(
                             cancel,
                             stops,
                             ids,
+                            parser,
                             sent_reasoning,
                             sent_content,
                             closed,
                             true,
                             true,
                             pending,
-                            thinking,
                         ),
                     ));
                 }
@@ -1035,17 +1042,14 @@ fn chat_stream(
                     TokenEvent::Token(t) => {
                         ids.push(t);
                         let raw = model.tokenizer.decode(&ids);
-                        let mut parser = hoshino_chat::ChatStream::new(stops.clone(), thinking);
-                        let mut new_r = String::new();
-                        let mut new_c = String::new();
-                        {
-                            let mut cb = |d: hoshino_chat::Delta| match d {
-                                hoshino_chat::Delta::Reasoning(x) => new_r.push_str(&x),
-                                hoshino_chat::Delta::Content(x) => new_c.push_str(&x),
-                                hoshino_chat::Delta::ToolCall { .. } => {}
-                            };
-                            parser.push(&raw, &mut cb);
+                        let stable = raw.trim_end_matches('\u{FFFD}');
+                        let piece = hoshino_chat::decoded_suffix(parser.raw(), stable, false);
+                        if !piece.is_empty() {
+                            parser.push(piece, &mut |_| {});
                         }
+                        let out = parser.output();
+                        let new_r = out.reasoning.clone();
+                        let new_c = out.content.clone();
                         if stops
                             .iter()
                             .any(|s| !s.is_empty() && raw.contains(s.as_str()))
@@ -1075,19 +1079,13 @@ fn chat_stream(
                     TokenEvent::Done { stop, .. } => {
                         let stop = if closed { StopReason::Eos } else { stop };
                         let raw = model.tokenizer.decode(&ids);
-                        let mut parser = hoshino_chat::ChatStream::new(stops.clone(), thinking);
-                        let mut calls: Vec<(String, String)> = Vec::new();
-                        {
-                            let mut cb = |d: hoshino_chat::Delta| match d {
-                                hoshino_chat::Delta::ToolCall { name, arguments } => {
-                                    calls.push((name, arguments))
-                                }
-                                _ => {}
-                            };
-                            parser.push(&raw, &mut cb);
-                            parser.finish(&mut cb);
+                        let piece = hoshino_chat::decoded_suffix(parser.raw(), &raw, true);
+                        if !piece.is_empty() {
+                            parser.push(piece, &mut |_| {});
                         }
-                        for (i, (name, arguments)) in calls.iter().enumerate() {
+                        parser.finish(&mut |_| {});
+                        for (i, (name, arguments)) in parser.output().tool_calls.iter().enumerate()
+                        {
                             pending.push_back(chat_event(
                                 &model.id,
                                 &json!({"tool_calls": [{
@@ -1115,13 +1113,13 @@ fn chat_stream(
                                 cancel,
                                 stops,
                                 ids,
+                                parser,
                                 sent_reasoning,
                                 sent_content,
                                 closed,
                                 true,
                                 true,
                                 pending,
-                                thinking,
                             ),
                         ));
                     }

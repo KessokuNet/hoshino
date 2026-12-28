@@ -17,6 +17,8 @@ hoshino-text = { path = "../hoshino-text" }
 hoshino-chat = { path = "../hoshino-chat" }
 clap = { workspace = true }
 bytesize = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }
 axum = { workspace = true }
 futures-util = { workspace = true }
 serde = { workspace = true }

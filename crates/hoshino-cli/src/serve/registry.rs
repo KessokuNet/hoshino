@@ -83,6 +83,7 @@ pub fn startup_model(resolved: &ResolvedModel) -> CachedModel {
 pub struct ModelContext {
     pub id: String,
     pub path: PathBuf,
+    pub family: String,
     pub tokenizer: Arc<PromptTokenizer>,
     pub template: Arc<ChatTemplate>,
     pub eos_token: String,
@@ -93,9 +94,13 @@ pub struct ModelContext {
 impl ModelContext {
     pub fn open(entry: &CachedModel) -> Result<Self, String> {
         let gguf = hoshino_gguf::open_gguf(&entry.path)?;
+        let family = hoshino_gguf::metadata_str(&gguf.metadata, "general.architecture")
+            .unwrap_or_default()
+            .to_string();
         Ok(Self {
             id: entry.id.clone(),
             path: entry.path.clone(),
+            family,
             tokenizer: Arc::new(PromptTokenizer::from_gguf(&gguf)?),
             template: Arc::new(ChatTemplate::from_gguf(&gguf)?),
             eos_token: PromptTokenizer::from_gguf(&gguf)
