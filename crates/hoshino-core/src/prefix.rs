@@ -11,13 +11,13 @@
 //!
 //! f32 restore writes the captured device bytes back. PQ2_0M restore is the
 //! codec round-trip: lossy, and not a promise of the same greedy tokens.
-//! `HOSHINO_PREFIX_KV=f32` selects the exact payload. The default is `pq2_0m`.
+//! `--prefix-kv f32` selects the exact payload. The default is `pq2_0m`.
 //!
-//! Set `HOSHINO_PREFIX_CACHE` to a directory to turn the cache on. The store
+//! Set `--prefix-cache` to a directory to turn the cache on. The store
 //! creates it mode 0700 and writes files mode 0600, via a temp name and rename.
-//! Unset, a prefill starts from scratch. qwen35 stores whatever
-//! `HOSHINO_PREFIX_KV` names. qwen4exp always stores f32: the pq2_0m round
-//! trip is not checked against that attention layout.
+//! Unset, a prefill starts from scratch. qwen35 stores whatever `--prefix-kv`
+//! names. qwen4exp always stores f32: the pq2_0m round trip is not checked
+//! against that attention layout.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
@@ -50,6 +50,30 @@ const KIND_PLE: u32 = 8;
 pub enum KvDtype {
     F32 = 0,
     Pq2_0m = 1,
+}
+
+/// Prefix cache settings from the CLI / environment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefixConfig {
+    /// Cache directory; `None` disables the cache.
+    pub dir: Option<PathBuf>,
+    /// How full-attention KV is stored; recurrent sections stay f32.
+    pub kv: KvDtype,
+    /// RAM LRU budget in bytes.
+    pub ram_bytes: usize,
+    /// Disk LRU budget in bytes.
+    pub disk_bytes: usize,
+}
+
+impl Default for PrefixConfig {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            kv: KvDtype::Pq2_0m,
+            ram_bytes: 512 << 20,
+            disk_bytes: 8192 << 20,
+        }
+    }
 }
 
 impl KvDtype {
@@ -549,7 +573,7 @@ fn write_atomic(tmp: &Path, final_path: &Path, bytes: &[u8]) -> Result<(), Strin
     fs::rename(tmp, final_path).map_err(|e| format!("rename {}: {e}", final_path.display()))
 }
 
-/// qwen35's view of the cache. `None` from [`Cache::from_env`] means prefill
+/// qwen35's view of the cache. `None` from [`Cache::open`] means prefill
 /// does not look anything up.
 pub struct Cache {
     stamp: Vec<u8>,
@@ -558,47 +582,40 @@ pub struct Cache {
 }
 
 impl Cache {
-    pub fn from_env(path: &Path, gguf: &GgufFile, arch: &str) -> Option<Self> {
-        Self::open_env(path, gguf, arch, false)
+    pub fn open(path: &Path, gguf: &GgufFile, arch: &str, cfg: &PrefixConfig) -> Option<Self> {
+        Self::open_impl(path, gguf, arch, cfg, false)
     }
 
-    /// Same directory as [`Self::from_env`], but the stored KV is f32 even
-    /// when the environment asks for pq2_0m. qwen4exp uses this: that codec
-    /// has no parity check against its attention layout.
-    pub fn from_env_f32(path: &Path, gguf: &GgufFile, arch: &str) -> Option<Self> {
-        Self::open_env(path, gguf, arch, true)
+    /// Same directory as [`Self::open`], but the stored KV is f32 even when
+    /// the config asks for pq2_0m. qwen4exp uses this: that codec has no
+    /// parity check against its attention layout.
+    pub fn open_f32(path: &Path, gguf: &GgufFile, arch: &str, cfg: &PrefixConfig) -> Option<Self> {
+        Self::open_impl(path, gguf, arch, cfg, true)
     }
 
-    fn open_env(path: &Path, gguf: &GgufFile, arch: &str, force_f32: bool) -> Option<Self> {
-        let dir = std::env::var("HOSHINO_PREFIX_CACHE").ok()?;
-        if dir.is_empty() {
+    fn open_impl(
+        path: &Path,
+        gguf: &GgufFile,
+        arch: &str,
+        cfg: &PrefixConfig,
+        force_f32: bool,
+    ) -> Option<Self> {
+        let dir = cfg.dir.as_ref()?;
+        if dir.as_os_str().is_empty() {
             return None;
         }
-        let kv = match std::env::var("HOSHINO_PREFIX_KV").ok().as_deref() {
-            Some("f32") => KvDtype::F32,
-            Some("pq2_0m") | None => KvDtype::Pq2_0m,
-            Some(other) => {
-                tracing::warn!(
-                    dtype = other,
-                    "HOSHINO_PREFIX_KV is not f32 or pq2_0m; cache off"
-                );
-                return None;
-            }
-        };
         let kv = if force_f32 {
-            if kv == KvDtype::Pq2_0m {
+            if cfg.kv == KvDtype::Pq2_0m {
                 tracing::warn!(
                     "qwen4exp prefix KV stays f32; pq2_0m is not checked for this layout"
                 );
             }
             KvDtype::F32
         } else {
-            kv
+            cfg.kv
         };
-        let ram = (env_mb("HOSHINO_PREFIX_RAM_MB", 512) * 1024 * 1024) as usize;
-        let disk = env_mb("HOSHINO_PREFIX_DISK_MB", 8192) * 1024 * 1024;
         let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let store = match Store::open(PathBuf::from(dir), ram, disk) {
+        let store = match Store::open(dir.clone(), cfg.ram_bytes, cfg.disk_bytes as u64) {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(error = %e, "prefix cache disabled");
@@ -662,13 +679,6 @@ impl Cache {
         );
         self.store.put(&key, bytes);
     }
-}
-
-fn env_mb(name: &str, default: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(default)
 }
 
 #[cfg(test)]

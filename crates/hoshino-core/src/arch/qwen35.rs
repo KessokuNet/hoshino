@@ -65,9 +65,14 @@ impl Qwen35Arch {
         Self { inf: None, eos_id }
     }
 
-    pub fn setup(&mut self, gguf: &GgufFile, ctx: usize) -> Result<(), String> {
+    pub fn setup(
+        &mut self,
+        gguf: &GgufFile,
+        ctx: usize,
+        cfg: &crate::TrunkConfig,
+    ) -> Result<(), String> {
         let path = gguf.path.clone();
-        let inf = Inference::load(&path, gguf, ctx, self.eos_id)?;
+        let inf = Inference::load(&path, gguf, ctx, self.eos_id, cfg)?;
         self.inf = Some(inf);
         Ok(())
     }
@@ -231,19 +236,14 @@ fn alloc_f32(device: &burn::tensor::Device, n: usize) -> Buf {
     backend::alloc_f32(device, n)
 }
 
-/// How many leading KV positions stay on the device. `HOSHINO_KV_GPU_CTX`
-/// names the cut; absent, unparseable, or at least `ctx` keeps everything on
-/// the device, which is the behaviour from before the split existed.
-fn kv_gpu_positions(ctx: usize) -> Result<usize, String> {
-    let Some(raw) = std::env::var("HOSHINO_KV_GPU_CTX").ok() else {
+/// How many leading KV positions stay on the device. The `--kv-gpu-ctx`
+/// cut; absent or at least `ctx` keeps everything on the device.
+fn kv_gpu_positions(ctx: usize, override_ctx: Option<usize>) -> Result<usize, String> {
+    let Some(g) = override_ctx else {
         return Ok(ctx);
     };
-    let g: usize = raw
-        .trim()
-        .parse()
-        .map_err(|_| format!("HOSHINO_KV_GPU_CTX={raw:?} is not a position count"))?;
     if g == 0 {
-        return Err("HOSHINO_KV_GPU_CTX must leave at least one position on the device".into());
+        return Err("--kv-gpu-ctx must leave at least one position on the device".into());
     }
     Ok(g.min(ctx))
 }
@@ -330,7 +330,13 @@ pub fn vram_used_mb() -> f64 {
 }
 
 impl Inference {
-    pub fn load(path: &Path, gguf: &GgufFile, ctx: usize, eos_id: u32) -> Result<Self, String> {
+    pub fn load(
+        path: &Path,
+        gguf: &GgufFile,
+        ctx: usize,
+        eos_id: u32,
+        cfg: &crate::TrunkConfig,
+    ) -> Result<Self, String> {
         let n_embd = metadata_u64(&gguf.metadata, "qwen35.embedding_length")
             .map(|v| v as usize)
             .unwrap_or(HIDDEN);
@@ -384,7 +390,7 @@ impl Inference {
 
         let ids = backend::upload_bytes(&device, &vec![0u8; ctx * 4]);
         let tok_out = backend::upload_bytes(&device, &[0u8; 4]);
-        let kv_gpu = kv_gpu_positions(ctx)?;
+        let kv_gpu = kv_gpu_positions(ctx, cfg.kv_gpu_ctx)?;
 
         let mut kv_cache = HashMap::new();
         let mut kv_host = HashMap::new();
@@ -424,7 +430,7 @@ impl Inference {
         let arch = format!(
             "qwen35 embd={n_embd} ff={n_ff} vocab={n_vocab} layers={N_LAYER} heads={N_HEADS} kv={N_KV} hd={HEAD_DIM} kh={N_K_HEADS} vh={N_V_HEADS} gdn={GDN_DIM} conv={CONV_CHANNELS} full={FULL_ATTN_INTERVAL} hadamard={hadamard_v}"
         );
-        let prefix = crate::prefix::Cache::from_env(path, gguf, &arch);
+        let prefix = crate::prefix::Cache::open(path, gguf, &arch, &cfg.prefix);
         let inf = Self {
             device: device.clone(),
             ctx,
@@ -2194,38 +2200,11 @@ mod tests {
 
     #[test]
     fn kv_gpu_positions_defaults_to_the_whole_context() {
-        let _guard = EnvLock::acquire();
-        // SAFETY: the lock above is the only thing reading this variable.
-        unsafe { std::env::remove_var("HOSHINO_KV_GPU_CTX") };
-        assert_eq!(kv_gpu_positions(64).unwrap(), 64);
-
-        unsafe { std::env::set_var("HOSHINO_KV_GPU_CTX", "32") };
-        assert_eq!(kv_gpu_positions(64).unwrap(), 32);
+        assert_eq!(kv_gpu_positions(64, None).unwrap(), 64);
+        assert_eq!(kv_gpu_positions(64, Some(32)).unwrap(), 32);
 
         // A cut past the context is the same as no cut.
-        unsafe { std::env::set_var("HOSHINO_KV_GPU_CTX", "128") };
-        assert_eq!(kv_gpu_positions(64).unwrap(), 64);
-
-        unsafe { std::env::set_var("HOSHINO_KV_GPU_CTX", "nope") };
-        assert!(kv_gpu_positions(64).is_err());
-    }
-
-    impl Drop for EnvLock {
-        fn drop(&mut self) {
-            unsafe { std::env::remove_var("HOSHINO_KV_GPU_CTX") };
-        }
-    }
-
-    /// `std::env` is process-global, so the tests that poke it must not overlap.
-    struct EnvLock;
-
-    impl EnvLock {
-        fn acquire() -> Self {
-            static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            // Poison means an earlier test panicked while holding it; the
-            // variable is cleared on the way out, so carry on.
-            drop(LOCK.lock().unwrap_or_else(|p| p.into_inner()));
-            Self
-        }
+        assert_eq!(kv_gpu_positions(64, Some(128)).unwrap(), 64);
+        assert!(kv_gpu_positions(64, Some(0)).is_err());
     }
 }

@@ -27,7 +27,7 @@ use crate::serve::registry::Registry;
 /// Resolve the startup model, bind the listener, warm up, then serve until
 /// SIGTERM.
 pub async fn run(cfg: ServeConfig) -> Result<(), String> {
-    let store = Arc::new(ModelStore::from_env()?);
+    let store = Arc::new(ModelStore::with_offline(cfg.runtime.offline)?);
     let startup = match (
         cfg.model.as_deref(),
         cfg.repo.as_deref(),

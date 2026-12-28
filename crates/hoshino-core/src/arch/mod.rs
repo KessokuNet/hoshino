@@ -20,7 +20,7 @@ pub mod qwen35;
 pub mod qwen4exp;
 pub mod scale;
 
-pub use dory2::Dory2Arch;
+pub use dory2::{Dory2Arch, DoryKvMode};
 pub use forward::Qwen4expArch;
 pub use gemma4::Gemma4Arch;
 pub use lfm3::Lfm3Arch;
@@ -39,7 +39,7 @@ pub fn load_arch(
             hoshino_gguf::validate_qwen35_q4_k_m(gguf)?;
             let eos_id = gguf.eos_id().unwrap_or(248046);
             let mut arch = Qwen35Arch::new(gguf, eos_id);
-            arch.setup(gguf, ctx)?;
+            arch.setup(gguf, ctx, cfg)?;
             Ok(Box::new(arch))
         }
         "lfm3" => {
@@ -55,7 +55,7 @@ pub fn load_arch(
                 .eos_id()
                 .ok_or("GGUF is missing tokenizer.ggml.eos_token_id")?;
             let mut arch = Dory2Arch::new(eos_id);
-            arch.setup(gguf, ctx)?;
+            arch.setup(gguf, ctx, cfg)?;
             Ok(Box::new(arch))
         }
         "qwen4exp" => {

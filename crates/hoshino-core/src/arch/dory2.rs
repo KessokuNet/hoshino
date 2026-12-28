@@ -6,8 +6,9 @@
 //! `last_loop` mode. The graph matches `llama_model_dory2`
 //! (shan18/llama.cpp `957aeb2`).
 //!
-//! `HOSHINO_DORY_LOOPS` overrides the GGUF loop count. `HOSHINO_DORY_KV` is
-//! `last_loop` or `per_loop`; a file that omits the key uses `last_loop`.
+//! `TrunkConfig::dory_loops` overrides the GGUF loop count and
+//! `TrunkConfig::dory_kv` selects `last_loop` or `per_loop`; a file that omits
+//! the key uses `last_loop`.
 
 use crate::ModelArch;
 use cubecl_common::bytes::Bytes;
@@ -154,6 +155,13 @@ struct Cfg {
     conv_dim: usize,
 }
 
+/// dory2 recurrent KV cache sharing across loops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DoryKvMode {
+    LastLoop,
+    PerLoop,
+}
+
 pub struct Dory2Arch {
     inf: Option<Inference>,
     eos_id: u32,
@@ -164,8 +172,13 @@ impl Dory2Arch {
         Self { inf: None, eos_id }
     }
 
-    pub fn setup(&mut self, gguf: &GgufFile, ctx: usize) -> Result<(), String> {
-        self.inf = Some(Inference::load(gguf, ctx, self.eos_id)?);
+    pub fn setup(
+        &mut self,
+        gguf: &GgufFile,
+        ctx: usize,
+        cfg: &crate::TrunkConfig,
+    ) -> Result<(), String> {
+        self.inf = Some(Inference::load(gguf, ctx, self.eos_id, cfg)?);
         Ok(())
     }
 }
@@ -257,8 +270,13 @@ struct Inference {
 }
 
 impl Inference {
-    fn load(gguf: &GgufFile, ctx: usize, eos_id: u32) -> Result<Self, String> {
-        let cfg = read_cfg(gguf)?;
+    fn load(
+        gguf: &GgufFile,
+        ctx: usize,
+        eos_id: u32,
+        trunk_cfg: &crate::TrunkConfig,
+    ) -> Result<Self, String> {
+        let cfg = read_cfg(gguf, trunk_cfg)?;
         let layers = schedule(
             cfg.n_input,
             cfg.n_recurrent,
@@ -1208,7 +1226,7 @@ fn condition_embed(progress: f32, budget: f32, n_cond: usize) -> Vec<f32> {
     cur
 }
 
-fn read_cfg(gguf: &GgufFile) -> Result<Cfg, String> {
+fn read_cfg(gguf: &GgufFile, cfg: &crate::TrunkConfig) -> Result<Cfg, String> {
     let meta = &gguf.metadata;
     let need = |key: &str| -> Result<usize, String> {
         metadata_u64(meta, key)
@@ -1222,7 +1240,7 @@ fn read_cfg(gguf: &GgufFile) -> Result<Cfg, String> {
     let n_output = need("dory2.output_layer_count")?;
     let file_loops = need("dory2.num_loops")?;
     let max_loops = need("dory2.loop_conditioning.max_loops")?;
-    let n_loops = loops_override(file_loops, max_loops)?;
+    let n_loops = loops_override(cfg.dory_loops, file_loops, max_loops)?;
     let n_cond = need("dory2.loop_conditioning.hidden_size")?;
     let adapter_rank = metadata_u64(meta, "dory2.loop_adapter_rank").unwrap_or(0) as usize;
     let pattern = metadata_str(meta, "dory2.layer_pattern")
@@ -1230,7 +1248,7 @@ fn read_cfg(gguf: &GgufFile) -> Result<Cfg, String> {
         .to_string();
     let input_mixing = meta_bool(meta, "dory2.loop_input_mixing").unwrap_or(false);
     let mode = metadata_str(meta, "dory2.recurrent_kv_cache_mode").unwrap_or("last_loop");
-    let last_loop = kv_override(mode)?;
+    let last_loop = kv_override(cfg.dory_kv, mode)?;
     let n_heads = need("dory2.attention.head_count")?;
     let n_kv = need("dory2.attention.head_count_kv")?;
     let head_dim = need("dory2.attention.key_length")?;
@@ -1305,25 +1323,32 @@ fn read_cfg(gguf: &GgufFile) -> Result<Cfg, String> {
     })
 }
 
-fn loops_override(file: usize, max_loops: usize) -> Result<usize, String> {
-    match std::env::var("HOSHINO_DORY_LOOPS") {
-        Ok(s) => {
-            let n: usize = s
-                .trim()
-                .parse()
-                .map_err(|_| format!("HOSHINO_DORY_LOOPS={s:?} is not an integer"))?;
+fn loops_override(
+    override_loops: Option<usize>,
+    file: usize,
+    max_loops: usize,
+) -> Result<usize, String> {
+    match override_loops {
+        Some(n) => {
             if n == 0 || n > max_loops {
-                return Err(format!("HOSHINO_DORY_LOOPS={n} is outside 1..={max_loops}"));
+                return Err(format!("--dory-loops={n} is outside 1..={max_loops}"));
             }
             Ok(n)
         }
-        Err(_) => Ok(file),
+        None => Ok(file),
     }
 }
 
-fn kv_override(file_mode: &str) -> Result<bool, String> {
-    let mode = std::env::var("HOSHINO_DORY_KV").unwrap_or_else(|_| file_mode.to_string());
-    match mode.as_str() {
+fn kv_override(override_mode: Option<crate::DoryKvMode>, file_mode: &str) -> Result<bool, String> {
+    match override_mode {
+        Some(crate::DoryKvMode::LastLoop) => Ok(true),
+        Some(crate::DoryKvMode::PerLoop) => Ok(false),
+        None => kv_mode_from_str(file_mode),
+    }
+}
+
+fn kv_mode_from_str(mode: &str) -> Result<bool, String> {
+    match mode {
         "last_loop" => Ok(true),
         "per_loop" => Ok(false),
         other => Err(format!(

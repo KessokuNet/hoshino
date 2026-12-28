@@ -10,16 +10,16 @@ pub mod tracing_init;
 pub use tracing_init::init_tracing;
 
 pub use arch::{
-    Dory2Arch, Gemma4Arch, GenReport, Lfm3Arch, ModelArch, PLANNED, Planned, Qwen4expArch,
-    Qwen35Arch, StopReason, load_arch, planned,
+    Dory2Arch, DoryKvMode, Gemma4Arch, GenReport, Lfm3Arch, ModelArch, PLANNED, Planned,
+    Qwen4expArch, Qwen35Arch, StopReason, load_arch, planned,
 };
 pub use buffer::{AllocationLedger, BufferPlan, plan_within_budget};
 pub use expert::{ExpertKey, ExpertPool};
 pub use sample::{GenerateOptions, SampleParams, Sampler};
 
-/// Runtime sizing knobs for a model load, set from the CLI (`--cpu-expert-
-/// layers`, `--arena-bytes`, `--kv-vram-bytes`).
-#[derive(Debug, Clone, Copy)]
+/// Runtime knobs for a model load, set from the CLI (`--cpu-expert-layers`,
+/// `--arena-bytes`, `--kv-vram-bytes`, and the prefix/dory flags).
+#[derive(Debug, Clone)]
 pub struct TrunkConfig {
     /// First N trunk layers compute routed experts on the host from mapped
     /// pages; 0 keeps every layer on the device.
@@ -28,6 +28,14 @@ pub struct TrunkConfig {
     pub arena_bytes: usize,
     /// Paged KV cache VRAM budget in bytes across all attention layers.
     pub kv_vram_bytes: usize,
+    /// Leading KV positions kept on the device; `None` keeps the whole context.
+    pub kv_gpu_ctx: Option<usize>,
+    /// dory2 recurrent loop count override; `None` uses the GGUF value.
+    pub dory_loops: Option<usize>,
+    /// dory2 recurrent KV cache mode; `None` uses the GGUF value.
+    pub dory_kv: Option<DoryKvMode>,
+    /// Prefix cache store configuration (off when `dir` is `None`).
+    pub prefix: prefix::PrefixConfig,
 }
 
 impl Default for TrunkConfig {
@@ -36,6 +44,10 @@ impl Default for TrunkConfig {
             cpu_expert_layers: 0,
             arena_bytes: 2 << 30,
             kv_vram_bytes: 64 << 20,
+            kv_gpu_ctx: None,
+            dory_loops: None,
+            dory_kv: None,
+            prefix: prefix::PrefixConfig::default(),
         }
     }
 }

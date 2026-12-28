@@ -108,12 +108,17 @@ pub struct ModelStore {
 
 impl ModelStore {
     /// Build the store from the environment; `offline` disables all network
-    /// access (and falls back to `HF_HUB_OFFLINE`/`HOSHINO_OFFLINE`).
+    /// access (and still honors `HF_HUB_OFFLINE`).
     pub fn from_env() -> Result<Self, String> {
+        let offline = std::env::var("HOSHINO_OFFLINE").is_ok();
+        Self::with_offline(offline)
+    }
+
+    /// Build the store with an explicit offline flag, as passed from the CLI.
+    pub fn with_offline(offline: bool) -> Result<Self, String> {
         let client = HFClientSync::new().map_err(|e| format!("Hugging Face client: {e}"))?;
         let cache = hf_hub::resolve_cache_dir();
-        let offline =
-            std::env::var("HOSHINO_OFFLINE").is_ok() || std::env::var("HF_HUB_OFFLINE").is_ok();
+        let offline = offline || std::env::var("HF_HUB_OFFLINE").is_ok();
         Ok(Self {
             client,
             cache,

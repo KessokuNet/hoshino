@@ -13,7 +13,7 @@ Three architectures generate:
 |---|---|
 | `qwen35` | dense Qwen3.5 / 3.6: gated DeltaNet hybrid, full attention every few layers. |
 | `lfm3` | Liquid LFM3: gated short convolution or QK-norm attention (full or sliding window) per layer, interleaved RoPE, per-head sigmoid. |
-| `dory2` | NVIDIA Dory 2.0: input block, a recurrent block repeated `num_loops` times, then an output block. Layers are Gated Delta Product (`M`), full attention (`*`) or squared-ReLU MLP (`-`). `HOSHINO_DORY_LOOPS` overrides the loop count (the 4B file stores 4; the card recommends 2). `HOSHINO_DORY_KV` is `last_loop` or `per_loop`; the 4B file's default is `per_loop`. |
+| `dory2` | NVIDIA Dory 2.0: input block, a recurrent block repeated `num_loops` times, then an output block. Layers are Gated Delta Product (`M`), full attention (`*`) or squared-ReLU MLP (`-`). `--dory-loops` (env `HOSHINO_DORY_LOOPS`) overrides the loop count (the 4B file stores 4; the card recommends 2). `--dory-kv` (env `HOSHINO_DORY_KV`) is `last_loop` or `per_loop`; the 4B file's default is `per_loop`. |
 
 `hoshino` and `hoshino serve` both load through `load_arch`. An architecture is served as soon as that function returns it; a stub is refused there, before the listener binds.
 
@@ -54,7 +54,7 @@ that architecture and its experts are what the streaming work is for:
   `Qwen4expArch` runs that trunk through
   `load_arch`. Routed experts stay mapped and are prefetched before the step
   reads the first of them. The router file pages are pinned with `mlock2`;
-  an expert is pinned one at a time, not the bank. `HOSHINO_PREFIX_CACHE`
+  an expert is pinned one at a time, not the bank. `--prefix-cache`
   resumes a qwen4exp prompt on a 256-token boundary; the stored KV is f32.
   Attention keys live in pages of 16 tokens. Past 256 hot pages the oldest
   page moves to a host spill list, and the score reads it through the block

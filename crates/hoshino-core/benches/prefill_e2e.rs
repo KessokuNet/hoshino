@@ -24,11 +24,7 @@ fn prefill_e2e(c: &mut Criterion) {
         .unwrap_or("")
         .to_string();
     let tok = PromptTokenizer::from_gguf(&gguf).expect("tokenizer");
-    let cfg = TrunkConfig {
-        cpu_expert_layers: 0,
-        arena_bytes: 2 << 30,
-        kv_vram_bytes: 64 << 20,
-    };
+    let cfg = TrunkConfig::default();
     let prompt = "The quick brown fox jumps over the lazy dog while the morning sun rises over the quiet valley and the river carries the cold water toward the distant sea. ".repeat(8);
     let ids = tok.encode(&prompt).expect("encode");
     let mut model = load_arch(&gguf, &family, 512, &cfg).expect("load arch");

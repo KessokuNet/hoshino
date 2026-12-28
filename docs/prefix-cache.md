@@ -38,13 +38,14 @@ device state is consistent. A prompt shorter than 256 stores nothing.
 
 ## Tiers
 
-`HOSHINO_PREFIX_CACHE` is the directory. Unset means the cache is off.
-The store creates it mode 0700 and each file mode 0600, written to a temp name
-and renamed. RAM is an LRU in front of that directory (`HOSHINO_PREFIX_RAM_MB`,
-default 512). Disk eviction is LRU by mtime (`HOSHINO_PREFIX_DISK_MB`, default
-8192). A snapshot larger than a cap is not kept on that tier.
+`--prefix-cache` is the directory (env `HOSHINO_PREFIX_CACHE`). Unset means
+the cache is off. The store creates it mode 0700 and each file mode 0600,
+written to a temp name and renamed. RAM is an LRU in front of that directory
+(`--prefix-ram`, default `512MiB`). Disk eviction is LRU by mtime
+(`--prefix-disk`, default `8GiB`). A snapshot larger than a cap is not kept on
+that tier.
 
-`HOSHINO_PREFIX_KV` is `pq2_0m` (default) or `f32`.
+`--prefix-kv` (env `HOSHINO_PREFIX_KV`) is `pq2_0m` (default) or `f32`.
 
 ## Restore
 
@@ -64,7 +65,7 @@ the cold run (`The above-mentioned 这个字的拼音`). Prefill went from 22.3 
 
 `pq2_0m` is lossy. The same prompt matched the first generated token (id 3294)
 and diverged at the second (f32 id 12, pq2_0m id 373). The load path says the
-guarantee does not hold. `HOSHINO_PREFIX_KV=f32` is the exact payload. There
+guarantee does not hold. `--prefix-kv f32` is the exact payload. There
 is no silent fallback to KV-only.
 
 On that file the f32 snapshots were 70 MB at 256 tokens and 87 MB at 512.

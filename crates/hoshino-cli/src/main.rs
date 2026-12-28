@@ -1,6 +1,7 @@
 mod serve;
 mod span_time;
 
+use bytesize::ByteSize;
 use clap::{Args, Parser, Subcommand};
 use hoshino_core::ModelArch;
 use hoshino_gguf::metadata_str;
@@ -18,27 +19,83 @@ struct Cli {
     command: Command,
 }
 
-#[derive(Args, Debug, Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum PrefixKvArg {
+    #[value(name = "pq2_0m")]
+    Pq2_0m,
+    #[value(name = "f32")]
+    F32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum DoryKvArg {
+    #[value(name = "last_loop")]
+    LastLoop,
+    #[value(name = "per_loop")]
+    PerLoop,
+}
+
+#[derive(Args, Debug, Clone)]
 struct RuntimeArgs {
     /// First N trunk layers compute routed experts on the host from mapped pages (0 = all device)
     #[arg(long, env = "HOSHINO_CPU_EXPERT_LAYERS", default_value_t = 0)]
     cpu_expert_layers: usize,
 
-    /// Expert arena VRAM budget in bytes across <=256 MiB chunks, clamped to 4 GiB
-    #[arg(long, env = "HOSHINO_ARENA_BYTES", default_value_t = 2 * 1024 * 1024 * 1024)]
-    arena_bytes: usize,
+    /// Expert arena VRAM budget across <=256 MiB chunks, clamped to 4 GiB (e.g. 2GiB)
+    #[arg(long, env = "HOSHINO_ARENA_BYTES", default_value = "2GiB")]
+    arena_bytes: ByteSize,
 
-    /// Paged KV cache VRAM budget in bytes across attention layers
-    #[arg(long, env = "HOSHINO_KV_VRAM_BYTES", default_value_t = 64 * 1024 * 1024)]
-    kv_vram_bytes: usize,
+    /// Paged KV cache VRAM budget across attention layers (e.g. 64MiB)
+    #[arg(long, env = "HOSHINO_KV_VRAM_BYTES", default_value = "64MiB")]
+    kv_vram_bytes: ByteSize,
+
+    /// Prefix cache directory (off when unset or empty)
+    #[arg(long, env = "HOSHINO_PREFIX_CACHE")]
+    prefix_cache: Option<PathBuf>,
+
+    /// Prefix cache full-attention KV storage dtype
+    #[arg(long, env = "HOSHINO_PREFIX_KV", value_enum, default_value_t = PrefixKvArg::Pq2_0m)]
+    prefix_kv: PrefixKvArg,
+
+    /// Prefix cache RAM LRU budget (e.g. 512MiB)
+    #[arg(long, env = "HOSHINO_PREFIX_RAM", default_value = "512MiB")]
+    prefix_ram: ByteSize,
+
+    /// Prefix cache disk LRU budget (e.g. 8GiB)
+    #[arg(long, env = "HOSHINO_PREFIX_DISK", default_value = "8GiB")]
+    prefix_disk: ByteSize,
+
+    /// Leading KV positions kept on the device (default: whole context)
+    #[arg(long, env = "HOSHINO_KV_GPU_CTX")]
+    kv_gpu_ctx: Option<usize>,
+
+    /// dory2 recurrent loop count override
+    #[arg(long, env = "HOSHINO_DORY_LOOPS")]
+    dory_loops: Option<usize>,
+
+    /// dory2 recurrent KV cache mode
+    #[arg(long, env = "HOSHINO_DORY_KV", value_enum)]
+    dory_kv: Option<DoryKvArg>,
+
+    /// Resolve models from the local cache only
+    #[arg(long, env = "HOSHINO_OFFLINE")]
+    offline: bool,
 }
 
 impl Default for RuntimeArgs {
     fn default() -> Self {
         Self {
             cpu_expert_layers: 0,
-            arena_bytes: 2 << 30,
-            kv_vram_bytes: 64 << 20,
+            arena_bytes: ByteSize::gib(2),
+            kv_vram_bytes: ByteSize::mib(64),
+            prefix_cache: None,
+            prefix_kv: PrefixKvArg::Pq2_0m,
+            prefix_ram: ByteSize::mib(512),
+            prefix_disk: ByteSize::gib(8),
+            kv_gpu_ctx: None,
+            dory_loops: None,
+            dory_kv: None,
+            offline: false,
         }
     }
 }
@@ -47,8 +104,23 @@ impl RuntimeArgs {
     fn trunk_config(&self) -> hoshino_core::TrunkConfig {
         hoshino_core::TrunkConfig {
             cpu_expert_layers: self.cpu_expert_layers,
-            arena_bytes: self.arena_bytes,
-            kv_vram_bytes: self.kv_vram_bytes,
+            arena_bytes: self.arena_bytes.0 as usize,
+            kv_vram_bytes: self.kv_vram_bytes.0 as usize,
+            kv_gpu_ctx: self.kv_gpu_ctx,
+            dory_loops: self.dory_loops,
+            dory_kv: self.dory_kv.map(|m| match m {
+                DoryKvArg::LastLoop => hoshino_core::DoryKvMode::LastLoop,
+                DoryKvArg::PerLoop => hoshino_core::DoryKvMode::PerLoop,
+            }),
+            prefix: hoshino_core::prefix::PrefixConfig {
+                dir: self.prefix_cache.clone(),
+                kv: match self.prefix_kv {
+                    PrefixKvArg::Pq2_0m => hoshino_core::prefix::KvDtype::Pq2_0m,
+                    PrefixKvArg::F32 => hoshino_core::prefix::KvDtype::F32,
+                },
+                ram_bytes: self.prefix_ram.0 as usize,
+                disk_bytes: self.prefix_disk.0 as usize,
+            },
         }
     }
 }
@@ -270,6 +342,7 @@ fn run_bench(args: BenchArgs) -> Result<(), String> {
         args.model.as_deref(),
         args.repo.as_deref(),
         args.file.as_deref(),
+        args.runtime.offline,
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -386,6 +459,7 @@ fn load_runner(
         args.model.as_deref(),
         args.repo.as_deref(),
         args.file.as_deref(),
+        args.runtime.offline,
     )?;
     info!(path = %path.display(), model = %model_id, "resolved model");
     let gguf = hoshino_gguf::open_gguf(&path).map_err(|e| e.to_string())?;
@@ -595,9 +669,10 @@ fn resolve_model(
     model: Option<&std::path::Path>,
     repo: Option<&str>,
     file: Option<&str>,
+    offline: bool,
 ) -> Result<(std::path::PathBuf, String), String> {
     let spec = ModelSpec::from_args(model, repo, file)?;
-    let store = ModelStore::from_env()?;
+    let store = ModelStore::with_offline(offline)?;
     let resolved = store.resolve(&spec)?;
     Ok((resolved.path, resolved.id))
 }

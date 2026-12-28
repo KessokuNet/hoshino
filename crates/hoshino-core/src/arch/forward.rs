@@ -1993,7 +1993,7 @@ impl Qwen4expArch {
             hp.n_expert,
             hp.hc
         );
-        self.prefix = crate::prefix::Cache::from_env_f32(&file.path, file, &arch);
+        self.prefix = crate::prefix::Cache::open_f32(&file.path, file, &arch, &cfg.prefix);
         self.trunk = Some(trunk);
         self.ctx = ctx;
         Ok(())
