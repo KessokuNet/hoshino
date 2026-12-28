@@ -89,7 +89,7 @@ knows what a tensor is.
 - Time work with tracing spans, never hand-rolled `Instant` accumulators or
   profile structs threaded through the model. Put `#[tracing::instrument]` on
   the functions that do the work (step, block, MoE FFN, head); for a section
-  that is not a function, run it inside `tracing::info_span!("name").in_scope(|| { ... })`
+  that is not a function, run it inside `tracing::trace_span!("name").in_scope(|| { ... })`
   instead of holding an `.entered()` guard and dropping it by hand. `in_scope`
   keeps the span's lifetime tied to the closure and avoids the enter/drop
   dance. Never hold an `Entered`/`EnteredSpan` guard across an `.await`.
@@ -115,9 +115,12 @@ knows what a tensor is.
 - Async/threads: use `#[instrument]` on `async fn` or `.instrument(span)` on
   futures; use `span.or_current()` when propagating to spawned tasks/threads so
   a disabled child still inherits its parent.
-- Levels: `trace_span!`/`debug_span!` for per-layer detail, `info_span!` for
-  phases; rely on `RUST_LOG`/`EnvFilter` and the compile-time level filters,
-  not hand-rolled gates. Use `target:` to categorize (e.g. `"hoshino::moe"`).
+- Levels: per-step inference and GPU/device spans are `trace` (including
+  `#[tracing::instrument(..., level = "trace")]` and `trace_span!`); `info`
+  is for one-off phases such as model load and warmup. Per-token `info`
+  spans flood stderr and break streaming output, so rely on the tracing
+  filter at `trace` for profiling detail. Use `target:` to categorize
+  (e.g. `"hoshino::moe"`).
 - Prefer `in_scope` for sync sections and `#[instrument]` for functions; use
   `entered()` only when the guard must outlive the construction expression, and
   never send an `EnteredSpan` across threads.
@@ -125,10 +128,10 @@ knows what a tensor is.
   Example:
 
   ```rust
-  #[tracing::instrument(skip_all, fields(pos, tok))]
+  #[tracing::instrument(skip_all, level = "trace", fields(pos, tok))]
   pub fn step(&mut self, token: u32, pos: usize, state: &mut TrunkState) -> Result<u32, String> {
       let mixed = self.forward_trunk(token, pos, state)?;
-      let tok = tracing::debug_span!("head").in_scope(|| self.head.greedy_device(&mixed, &self.head_dev))?;
+      let tok = tracing::trace_span!("head").in_scope(|| self.head.greedy_device(&mixed, &self.head_dev))?;
       tracing::Span::current().record("tok", tok);
       Ok(tok)
   }
@@ -137,7 +140,7 @@ knows what a tensor is.
   For a block of work that is not its own function:
 
   ```rust
-  let out = tracing::info_span!("moe_route_sync").in_scope(|| backend::read_f32(&router_t, n))?;
+  let out = tracing::trace_span!("moe_route_sync").in_scope(|| backend::read_f32(&router_t, n))?;
   ```
 
   For a Result-returning leaf:
@@ -150,28 +153,28 @@ knows what a tensor is.
   More patterns:
 
   ```rust
-  use tracing::{debug_span, field, info_span, instrument};
+  use tracing::{field, instrument, trace_span};
 
   // Display vs Debug sigils, dotted field, empty field recorded later.
-  #[instrument(skip_all, fields(layer, out_dim, in_dim, ms = field::Empty))]
+  #[instrument(skip_all, level = "trace", fields(layer, out_dim, in_dim, ms = field::Empty))]
   pub fn matvec(&mut self, x: &Tensor, w: &Weights) -> Result<Tensor, String> {
       let span = tracing::Span::current();
-      let y = info_span!("matvec_kernel", %w.name, ?x.shape).in_scope(|| w.dot(x))?;
+      let y = trace_span!("matvec_kernel", %w.name, ?x.shape).in_scope(|| w.dot(x))?;
       span.record("out_elems", y.len());
       Ok(y)
   }
 
   // Constant as field name, quoted/reserved names, local shorthand.
   const OP: &str = "decode";
-  #[instrument(skip_all, fields({OP} = "step", "type" = "fwd", user))]
+  #[instrument(skip_all, level = "trace", fields({OP} = "step", "type" = "fwd", user))]
   pub fn step(&mut self, user: &str) -> Result<u32, String> { ... }
 
   // Parent / follows_from / or_current for spawned work.
-  #[instrument(skip_all, parent = &self.span)]
+  #[instrument(skip_all, level = "trace", parent = &self.span)]
   pub fn block(&mut self, layer: usize) -> Result<(), String> { ... }
 
   pub fn spawn_decode(&self, cause: tracing::span::Id) {
-      let span = debug_span!("decode_task").or_current();
+      let span = trace_span!("decode_task").or_current();
       // causal, not parent:
       span.follows_from(cause);
       std::thread::spawn(move || span.in_scope(|| { /* ... */ }));
@@ -186,7 +189,7 @@ knows what a tensor is.
 
   // record_all! for several late values at once.
   pub fn finish(&self) {
-      let span = tracing::info_span!("finish", a = field::Empty, b = field::Empty);
+      let span = tracing::trace_span!("finish", a = field::Empty, b = field::Empty);
       let _e = span.entered();
       record_all!(span, a = ?self.a, b = %self.b);
   }
