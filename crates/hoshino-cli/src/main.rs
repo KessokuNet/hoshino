@@ -591,7 +591,7 @@ fn run_chat(args: RunArgs) {
     }
 }
 
-pub(crate) fn load_arch(
+pub fn load_arch(
     gguf: &hoshino_gguf::GgufFile,
     family: &str,
     ctx: usize,

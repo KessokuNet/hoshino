@@ -16,3 +16,10 @@ tracing = { workspace = true }
 blake3 = { workspace = true }
 cubecl-common = { workspace = true }
 rayon = { workspace = true }
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "prefill_e2e"
+harness = false
