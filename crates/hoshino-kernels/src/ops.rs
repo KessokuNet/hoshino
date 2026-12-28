@@ -10,7 +10,7 @@ use hoshino_num::blocks::{
     VALUES, iq1s_grid, iq2s_grid, iq2xs_grid, iq2xxs_grid, iq3s_grid, iq3xxs_grid, ksigns_iq2xs,
 };
 use hoshino_num::{
-    QuantFormat, eq_slice_dot, iq1_s_chunk, iq1_s_chunk4, iq2_s_chunk, iq2_s_chunk4,
+    QuantFormat, eq_slice_dot, eq_slice_dot4, iq1_s_chunk, iq1_s_chunk4, iq2_s_chunk, iq2_s_chunk4,
     iq2_xs_chunk, iq2_xs_chunk4, iq2_xxs_chunk, iq2_xxs_chunk4, iq3_s_chunk, iq3_s_chunk4,
     iq3_xxs_chunk, iq3_xxs_chunk4, iq4_nl_chunk, iq4_xs_chunk, iq4_xs_chunk4, load_pq2_slice,
     load_q4_0_word, load_q4k_chunk, load_q5k_chunk, load_q6k_word, load_q8_0_word, p5_slice_dot,
@@ -938,9 +938,21 @@ pub fn matmul_iq(
         let chunk = lane % 8usize;
         let base0 = row * nb * block_bytes;
         let base1 = row2 * nb * block_bytes;
-        let t1 = if t0 + 1usize < m { t0 + 1usize } else { m - 1usize };
-        let t2 = if t0 + 2usize < m { t0 + 2usize } else { m - 1usize };
-        let t3 = if t0 + 3usize < m { t0 + 3usize } else { m - 1usize };
+        let t1 = if t0 + 1usize < m {
+            t0 + 1usize
+        } else {
+            m - 1usize
+        };
+        let t2 = if t0 + 2usize < m {
+            t0 + 2usize
+        } else {
+            m - 1usize
+        };
+        let t3 = if t0 + 3usize < m {
+            t0 + 3usize
+        } else {
+            m - 1usize
+        };
         let mut a0 = 0.0f32;
         let mut a1 = 0.0f32;
         let mut a2 = 0.0f32;
@@ -1045,9 +1057,21 @@ pub fn matmul_bf16(
         let nb = in_dim / 32usize;
         let base0 = row * nb * 16usize;
         let base1 = row2 * nb * 16usize;
-        let t1 = if t0 + 1usize < m { t0 + 1usize } else { m - 1usize };
-        let t2 = if t0 + 2usize < m { t0 + 2usize } else { m - 1usize };
-        let t3 = if t0 + 3usize < m { t0 + 3usize } else { m - 1usize };
+        let t1 = if t0 + 1usize < m {
+            t0 + 1usize
+        } else {
+            m - 1usize
+        };
+        let t2 = if t0 + 2usize < m {
+            t0 + 2usize
+        } else {
+            m - 1usize
+        };
+        let t3 = if t0 + 3usize < m {
+            t0 + 3usize
+        } else {
+            m - 1usize
+        };
         let chunk = lane % 8usize;
         let mut a0 = 0.0f32;
         let mut a1 = 0.0f32;
@@ -1153,14 +1177,7 @@ pub fn matmul_bf16(
 /// (router, shared-expert gate scalar) stay on the f32 path in decode, so the
 /// batched path does too.
 #[cube(launch)]
-pub fn matmul_f32(
-    w: &[f32],
-    x: &[f32],
-    out: &mut [f32],
-    out_dim: usize,
-    in_dim: usize,
-    m: usize,
-) {
+pub fn matmul_f32(w: &[f32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim: usize, m: usize) {
     let tid = UNIT_POS_X as usize;
     let lane = tid % 64usize;
     let t0 = (CUBE_POS_Z as usize) * TOKENS_PER_TILE;
@@ -1170,9 +1187,21 @@ pub fn matmul_f32(
         * ROWS_PER_LANE;
     if row < out_dim && t0 < m {
         let row2 = clamp_row(row + 1usize, out_dim);
-        let t1 = if t0 + 1usize < m { t0 + 1usize } else { m - 1usize };
-        let t2 = if t0 + 2usize < m { t0 + 2usize } else { m - 1usize };
-        let t3 = if t0 + 3usize < m { t0 + 3usize } else { m - 1usize };
+        let t1 = if t0 + 1usize < m {
+            t0 + 1usize
+        } else {
+            m - 1usize
+        };
+        let t2 = if t0 + 2usize < m {
+            t0 + 2usize
+        } else {
+            m - 1usize
+        };
+        let t3 = if t0 + 3usize < m {
+            t0 + 3usize
+        } else {
+            m - 1usize
+        };
         let mut a0 = 0.0f32;
         let mut a1 = 0.0f32;
         let mut a2 = 0.0f32;
@@ -1263,21 +1292,27 @@ pub fn matmul_iq_grouped(
         let base1 = w_base + row2 * nb * block_bytes;
         let last = pair_start + n_tokens - 1usize;
         let p0 = usize::cast_from(pairs[pair_start + t0]);
-        let p1 = usize::cast_from(pairs[if pair_start + t0 + 1usize <= last {
-            pair_start + t0 + 1usize
-        } else {
-            last
-        }]);
-        let p2 = usize::cast_from(pairs[if pair_start + t0 + 2usize <= last {
-            pair_start + t0 + 2usize
-        } else {
-            last
-        }]);
-        let p3 = usize::cast_from(pairs[if pair_start + t0 + 3usize <= last {
-            pair_start + t0 + 3usize
-        } else {
-            last
-        }]);
+        let p1 = usize::cast_from(
+            pairs[if pair_start + t0 + 1usize <= last {
+                pair_start + t0 + 1usize
+            } else {
+                last
+            }],
+        );
+        let p2 = usize::cast_from(
+            pairs[if pair_start + t0 + 2usize <= last {
+                pair_start + t0 + 2usize
+            } else {
+                last
+            }],
+        );
+        let p3 = usize::cast_from(
+            pairs[if pair_start + t0 + 3usize <= last {
+                pair_start + t0 + 3usize
+            } else {
+                last
+            }],
+        );
         let (r0, r1, r2, r3) = if by_pair == 0u32 {
             (p0 / n_used, p1 / n_used, p2 / n_used, p3 / n_used)
         } else {
@@ -1396,21 +1431,27 @@ pub fn matmul_q4k_grouped(
         let base1 = w_base + row2 * nb * 9usize;
         let last = pair_start + n_tokens - 1usize;
         let p0 = usize::cast_from(pairs[pair_start + t0]);
-        let p1 = usize::cast_from(pairs[if pair_start + t0 + 1usize <= last {
-            pair_start + t0 + 1usize
-        } else {
-            last
-        }]);
-        let p2 = usize::cast_from(pairs[if pair_start + t0 + 2usize <= last {
-            pair_start + t0 + 2usize
-        } else {
-            last
-        }]);
-        let p3 = usize::cast_from(pairs[if pair_start + t0 + 3usize <= last {
-            pair_start + t0 + 3usize
-        } else {
-            last
-        }]);
+        let p1 = usize::cast_from(
+            pairs[if pair_start + t0 + 1usize <= last {
+                pair_start + t0 + 1usize
+            } else {
+                last
+            }],
+        );
+        let p2 = usize::cast_from(
+            pairs[if pair_start + t0 + 2usize <= last {
+                pair_start + t0 + 2usize
+            } else {
+                last
+            }],
+        );
+        let p3 = usize::cast_from(
+            pairs[if pair_start + t0 + 3usize <= last {
+                pair_start + t0 + 3usize
+            } else {
+                last
+            }],
+        );
         let (r0, r1, r2, r3) = if by_pair == 0u32 {
             (p0 / n_used, p1 / n_used, p2 / n_used, p3 / n_used)
         } else {
@@ -1488,9 +1529,7 @@ fn iq_chunk_dot4(
     vals: &[f32],
 ) -> (f32, f32, f32, f32) {
     match kind {
-        16u32 => iq2_xxs_chunk4(
-            w, base, chunk, y, ys, xb0, xb1, xb2, xb3, grid64, signs,
-        ),
+        16u32 => iq2_xxs_chunk4(w, base, chunk, y, ys, xb0, xb1, xb2, xb3, grid64, signs),
         17u32 => iq2_xs_chunk4(w, base, chunk, y, ys, xb0, xb1, xb2, xb3, grid64, signs),
         18u32 => iq3_xxs_chunk4(w, base, chunk, y, ys, xb0, xb1, xb2, xb3, grid32, signs),
         19u32 => iq1_s_chunk4(w, base, chunk, y, ys, xb0, xb1, xb2, xb3, grid64),
@@ -1913,13 +1952,7 @@ pub fn kv_store_chunk(
 
 /// Batched shared-expert gate: `routed[t, i] += sigmoid(glyph[t]) * shared[t, i]`.
 #[cube(launch)]
-pub fn gated_add_batch(
-    routed: &mut [f32],
-    shared: &[f32],
-    glyph: &[f32],
-    count: usize,
-    ne: usize,
-) {
+pub fn gated_add_batch(routed: &mut [f32], shared: &[f32], glyph: &[f32], count: usize, ne: usize) {
     let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
     if i < count * ne {
         let tok = i / ne;
@@ -2875,11 +2908,16 @@ pub fn matvec_ternary(
 }
 
 /// Elastic (EQ1/EQ2/EQ3/EQ4/EQ6/EQ8) routed-expert matvec. One decoded block
-/// drives 256 weights; `tab` is the 2 KiB SignSwap base table.
+/// drives 256 weights; `tab` is the 2 KiB SignSwap base table. `scale_base1`
+/// is 0 for unscaled weights, else `offset + 1` into the companion row-scale
+/// table so the output row is multiplied by its effective row scale.
 #[cube(launch)]
+#[allow(clippy::too_many_arguments)]
 pub fn matvec_eq(
     w: &[u32],
     tab: &[u32],
+    scale: &[f32],
+    scale_base1: usize,
     y: &[Vector<i32, Const<4>>],
     ys: &[f32],
     out: &mut [f32],
@@ -2915,9 +2953,291 @@ pub fn matvec_eq(
         }
         let s0 = plane_sum(acc0);
         let s1 = plane_sum(acc1);
+        let m0 = eq_row_scale(scale, scale_base1, row);
+        let m1 = eq_row_scale(scale, scale_base1, row2);
         if lane == 0usize {
-            out[row] = s0;
-            out[row2] = s1;
+            out[row] = s0 * m0;
+            out[row2] = s1 * m1;
+        }
+    }
+}
+
+#[cube]
+fn eq_row_scale(scale: &[f32], scale_base1: usize, row: usize) -> f32 {
+    if scale_base1 == 0usize {
+        1.0f32
+    } else {
+        scale[scale_base1 - 1usize + row]
+    }
+}
+
+/// Elastic batched matmul over `m` Q8 activation rows: 4-token tile, two
+/// output rows per lane pair, each decoded weight reused across all four
+/// tokens via `eq_slice_dot4`.
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_eq(
+    w: &[u32],
+    tab: &[u32],
+    scale: &[f32],
+    scale_base1: usize,
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    out: &mut [f32],
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+    elems: usize,
+    block_bytes: usize,
+    kind: u32,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let t0 = (CUBE_POS_Z as usize) * TOKENS_PER_TILE;
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+        * ROWS_PER_GROUP
+        + tid / 64usize)
+        * ROWS_PER_LANE;
+    if row < out_dim && t0 < m {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        let last = m - 1usize;
+        let t1 = if t0 + 1usize <= last {
+            t0 + 1usize
+        } else {
+            last
+        };
+        let t2 = if t0 + 2usize <= last {
+            t0 + 2usize
+        } else {
+            last
+        };
+        let t3 = if t0 + 3usize <= last {
+            t0 + 3usize
+        } else {
+            last
+        };
+        let slices = elems / 32usize;
+        let nb = in_dim / elems;
+        let base0 = row * nb * block_bytes;
+        let base1 = row2 * nb * block_bytes;
+        let mut a0 = 0.0f32;
+        let mut a1 = 0.0f32;
+        let mut a2 = 0.0f32;
+        let mut a3 = 0.0f32;
+        let mut c0 = 0.0f32;
+        let mut c1 = 0.0f32;
+        let mut c2 = 0.0f32;
+        let mut c3 = 0.0f32;
+        let mut wi = lane;
+        while wi < nb * slices {
+            let b = wi / slices;
+            let si = wi % slices;
+            let x = b * elems + si * 32usize;
+            let (q0, q1, q2, q3) = eq_slice_dot4(
+                w,
+                tab,
+                base0 + b * block_bytes,
+                si,
+                y,
+                ys,
+                t0 * in_dim + x,
+                t1 * in_dim + x,
+                t2 * in_dim + x,
+                t3 * in_dim + x,
+                kind,
+            );
+            a0 += q0;
+            a1 += q1;
+            a2 += q2;
+            a3 += q3;
+            let (u0, u1, u2, u3) = eq_slice_dot4(
+                w,
+                tab,
+                base1 + b * block_bytes,
+                si,
+                y,
+                ys,
+                t0 * in_dim + x,
+                t1 * in_dim + x,
+                t2 * in_dim + x,
+                t3 * in_dim + x,
+                kind,
+            );
+            c0 += u0;
+            c1 += u1;
+            c2 += u2;
+            c3 += u3;
+            wi += 64usize;
+        }
+        let s0 = plane_sum(a0);
+        let s1 = plane_sum(a1);
+        let s2 = plane_sum(a2);
+        let s3 = plane_sum(a3);
+        let v0 = plane_sum(c0);
+        let v1 = plane_sum(c1);
+        let v2 = plane_sum(c2);
+        let v3 = plane_sum(c3);
+        let m0 = eq_row_scale(scale, scale_base1, row);
+        let m1 = eq_row_scale(scale, scale_base1, row2);
+        if lane == 0usize {
+            out[t0 * out_dim + row] = s0 * m0;
+            out[t0 * out_dim + row2] = v0 * m1;
+            if t0 + 1usize < m {
+                out[t1 * out_dim + row] = s1 * m0;
+                out[t1 * out_dim + row2] = v1 * m1;
+            }
+            if t0 + 2usize < m {
+                out[t2 * out_dim + row] = s2 * m0;
+                out[t2 * out_dim + row2] = v2 * m1;
+            }
+            if t0 + 3usize < m {
+                out[t3 * out_dim + row] = s3 * m0;
+                out[t3 * out_dim + row2] = v3 * m1;
+            }
+        }
+    }
+}
+
+/// Elastic matmul for one routed expert over its pair list, the grouped
+/// counterpart of [`matmul_eq`] with pair indirection and a row-scale table
+/// offset.
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_eq_grouped(
+    w: &[u32],
+    tab: &[u32],
+    scale: &[f32],
+    scale_base1: usize,
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    pairs: &[u32],
+    out: &mut [f32],
+    w_base: usize,
+    out_dim: usize,
+    in_dim: usize,
+    pair_start: usize,
+    n_tokens: usize,
+    elems: usize,
+    block_bytes: usize,
+    kind: u32,
+    by_pair: u32,
+    n_used: usize,
+) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let t0 = (CUBE_POS_Z as usize) * TOKENS_PER_TILE;
+    let row = ((CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize)
+        * ROWS_PER_GROUP
+        + tid / 64usize)
+        * ROWS_PER_LANE;
+    if row < out_dim && t0 < n_tokens {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        let last = pair_start + n_tokens - 1usize;
+        let p0 = usize::cast_from(pairs[pair_start + t0]);
+        let p1 = usize::cast_from(
+            pairs[if pair_start + t0 + 1usize <= last {
+                pair_start + t0 + 1usize
+            } else {
+                last
+            }],
+        );
+        let p2 = usize::cast_from(
+            pairs[if pair_start + t0 + 2usize <= last {
+                pair_start + t0 + 2usize
+            } else {
+                last
+            }],
+        );
+        let p3 = usize::cast_from(
+            pairs[if pair_start + t0 + 3usize <= last {
+                pair_start + t0 + 3usize
+            } else {
+                last
+            }],
+        );
+        let (r0, r1, r2, r3) = if by_pair == 0u32 {
+            (p0 / n_used, p1 / n_used, p2 / n_used, p3 / n_used)
+        } else {
+            (p0, p1, p2, p3)
+        };
+        let slices = elems / 32usize;
+        let nb = in_dim / elems;
+        let base0 = w_base + row * nb * block_bytes;
+        let base1 = w_base + row2 * nb * block_bytes;
+        let mut a0 = 0.0f32;
+        let mut a1 = 0.0f32;
+        let mut a2 = 0.0f32;
+        let mut a3 = 0.0f32;
+        let mut c0 = 0.0f32;
+        let mut c1 = 0.0f32;
+        let mut c2 = 0.0f32;
+        let mut c3 = 0.0f32;
+        let mut wi = lane;
+        while wi < nb * slices {
+            let b = wi / slices;
+            let si = wi % slices;
+            let x = b * elems + si * 32usize;
+            let (q0, q1, q2, q3) = eq_slice_dot4(
+                w,
+                tab,
+                base0 + b * block_bytes,
+                si,
+                y,
+                ys,
+                r0 * in_dim + x,
+                r1 * in_dim + x,
+                r2 * in_dim + x,
+                r3 * in_dim + x,
+                kind,
+            );
+            a0 += q0;
+            a1 += q1;
+            a2 += q2;
+            a3 += q3;
+            let (u0, u1, u2, u3) = eq_slice_dot4(
+                w,
+                tab,
+                base1 + b * block_bytes,
+                si,
+                y,
+                ys,
+                r0 * in_dim + x,
+                r1 * in_dim + x,
+                r2 * in_dim + x,
+                r3 * in_dim + x,
+                kind,
+            );
+            c0 += u0;
+            c1 += u1;
+            c2 += u2;
+            c3 += u3;
+            wi += 64usize;
+        }
+        let s0 = plane_sum(a0);
+        let s1 = plane_sum(a1);
+        let s2 = plane_sum(a2);
+        let s3 = plane_sum(a3);
+        let v0 = plane_sum(c0);
+        let v1 = plane_sum(c1);
+        let v2 = plane_sum(c2);
+        let v3 = plane_sum(c3);
+        let m0 = eq_row_scale(scale, scale_base1, row);
+        let m1 = eq_row_scale(scale, scale_base1, row2);
+        if lane == 0usize {
+            out[p0 * out_dim + row] = s0 * m0;
+            out[p0 * out_dim + row2] = v0 * m1;
+            if t0 + 1usize < n_tokens {
+                out[p1 * out_dim + row] = s1 * m0;
+                out[p1 * out_dim + row2] = v1 * m1;
+            }
+            if t0 + 2usize < n_tokens {
+                out[p2 * out_dim + row] = s2 * m0;
+                out[p2 * out_dim + row2] = v2 * m1;
+            }
+            if t0 + 3usize < n_tokens {
+                out[p3 * out_dim + row] = s3 * m0;
+                out[p3 * out_dim + row2] = v3 * m1;
+            }
         }
     }
 }
@@ -3294,7 +3614,7 @@ fn bytes_words(bytes: &[u8]) -> Vec<u32> {
 /// The 2 KiB SignSwap base table, uploaded once per client. Re-uploading it
 /// on every EQ expert matvec added a small transfer to each launch in the
 /// busiest loop.
-fn eq_tab(client: &Client) -> Handle {
+pub(crate) fn eq_tab(client: &Client) -> Handle {
     static CACHE: OnceLock<Mutex<HashMap<ServiceId, Handle>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let key = client.service_id();
@@ -3303,6 +3623,18 @@ fn eq_tab(client: &Client) -> Handle {
     }
     let base_bytes: Vec<u8> = hoshino_num::EQ_BASE.iter().map(|&v| v as u8).collect();
     let h = client.create_from_slice(&base_bytes);
+    cache.lock().unwrap().insert(key, h.clone());
+    h
+}
+
+fn eq_unit_scale(client: &Client) -> Handle {
+    static CACHE: OnceLock<Mutex<HashMap<ServiceId, Handle>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = client.service_id();
+    if let Some(h) = cache.lock().unwrap().get(&key) {
+        return h.clone();
+    }
+    let h = client.create_from_slice(&1.0f32.to_le_bytes());
     cache.lock().unwrap().insert(key, h.clone());
     h
 }
@@ -3499,12 +3831,15 @@ fn launch_matvec(
         | QuantFormat::EQ6
         | QuantFormat::EQ8 => {
             let tab = eq_tab(client);
+            let unit = eq_unit_scale(client);
             matvec_eq::launch(
                 client,
                 count,
                 dim,
                 arg(w, words),
                 arg(&tab, 512),
+                arg(&unit, 1),
+                0usize,
                 arg(y, in_dim),
                 arg(ys, in_dim / 32),
                 arg(out, out_dim),
@@ -3735,6 +4070,33 @@ fn launch_matmul(
                 fmt.block_bytes,
             )
         }
+        QuantFormat::EQ1
+        | QuantFormat::EQ2
+        | QuantFormat::EQ3
+        | QuantFormat::EQ4
+        | QuantFormat::EQ6
+        | QuantFormat::EQ8 => {
+            let tab = eq_tab(client);
+            let unit = eq_unit_scale(client);
+            matmul_eq::launch(
+                client,
+                count,
+                dim,
+                arg(w, words),
+                arg(&tab, 512),
+                arg(&unit, 1),
+                0usize,
+                arg(y, in_dim * m),
+                arg(ys, in_dim / 32 * m),
+                arg(out, out_dim * m),
+                out_dim,
+                in_dim,
+                m,
+                fmt.block_elems,
+                fmt.block_bytes,
+                fmt.kind,
+            )
+        }
         // F32 weights take f32 activations (`matmul_f32`), not a Q8 y.
         QuantFormat::F32 => {
             let _ = (client, w, y, ys, out, out_dim, in_dim, m);
@@ -3828,6 +4190,166 @@ pub fn launch_matmul_iq_grouped(
     );
 }
 
+/// Quantized matvec with the companion row-scale table for Elastic formats.
+/// `scale_base1` is 0 for unscaled, else `row_offset + 1` into `scale`.
+#[allow(clippy::too_many_arguments)]
+fn launch_matvec_scaled(
+    client: &Client,
+    fmt: QuantFormat,
+    w: &Handle,
+    scale: &Handle,
+    scale_len: usize,
+    scale_base1: usize,
+    y: &Handle,
+    ys: &Handle,
+    out: &Handle,
+    out_dim: usize,
+    in_dim: usize,
+) {
+    match fmt {
+        QuantFormat::EQ1
+        | QuantFormat::EQ2
+        | QuantFormat::EQ3
+        | QuantFormat::EQ4
+        | QuantFormat::EQ6
+        | QuantFormat::EQ8 => {
+            let groups = out_dim.div_ceil(ROWS_PER_GROUP * ROWS_PER_LANE);
+            let gx = groups.min(65535);
+            let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, 1);
+            let dim = CubeDim::new_1d(64 * ROWS_PER_GROUP as u32);
+            let words = out_dim * fmt.row_words(in_dim);
+            let tab = eq_tab(client);
+            matvec_eq::launch(
+                client,
+                count,
+                dim,
+                arg(w, words),
+                arg(&tab, 512),
+                arg(scale, scale_len),
+                scale_base1,
+                arg(y, in_dim),
+                arg(ys, in_dim / 32),
+                arg(out, out_dim),
+                out_dim,
+                in_dim,
+                fmt.block_elems,
+                fmt.block_bytes,
+                fmt.kind,
+            )
+        }
+        _ => launch_matvec(client, fmt, w, y, ys, out, out_dim, in_dim),
+    }
+}
+
+/// Batched matmul with the companion row-scale table for Elastic formats.
+#[allow(clippy::too_many_arguments)]
+fn launch_matmul_scaled(
+    client: &Client,
+    fmt: QuantFormat,
+    w: &Handle,
+    scale: &Handle,
+    scale_len: usize,
+    scale_base1: usize,
+    y: &Handle,
+    ys: &Handle,
+    out: &Handle,
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+) {
+    match fmt {
+        QuantFormat::EQ1
+        | QuantFormat::EQ2
+        | QuantFormat::EQ3
+        | QuantFormat::EQ4
+        | QuantFormat::EQ6
+        | QuantFormat::EQ8 => {
+            let groups = out_dim.div_ceil(ROWS_PER_GROUP * ROWS_PER_LANE);
+            let gx = groups.min(65535);
+            let tiles = m.div_ceil(TOKENS_PER_TILE) as u32;
+            let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, tiles);
+            let dim = CubeDim::new_1d(64 * ROWS_PER_GROUP as u32);
+            let words = out_dim * fmt.row_words(in_dim);
+            let tab = eq_tab(client);
+            matmul_eq::launch(
+                client,
+                count,
+                dim,
+                arg(w, words),
+                arg(&tab, 512),
+                arg(scale, scale_len),
+                scale_base1,
+                arg(y, in_dim * m),
+                arg(ys, in_dim / 32 * m),
+                arg(out, out_dim * m),
+                out_dim,
+                in_dim,
+                m,
+                fmt.block_elems,
+                fmt.block_bytes,
+                fmt.kind,
+            )
+        }
+        _ => launch_matmul(client, fmt, w, y, ys, out, out_dim, in_dim, m),
+    }
+}
+
+/// One grouped Elastic expert matmul: one expert's pairs in `pairs`, weights
+/// at byte `w_base` of the staging buffer, row scales at `scale_base1`.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_matmul_eq_grouped(
+    client: &Client,
+    fmt: QuantFormat,
+    w: &Handle,
+    w_words: usize,
+    scale: &Handle,
+    scale_len: usize,
+    scale_base1: usize,
+    y: &Handle,
+    ys: &Handle,
+    pairs: &Handle,
+    pairs_len: usize,
+    out: &Handle,
+    out_dim: usize,
+    in_dim: usize,
+    pair_start: usize,
+    n_tokens: usize,
+    m_pairs: usize,
+    w_base: usize,
+    by_pair: u32,
+    n_used: usize,
+) {
+    let tab = eq_tab(client);
+    let groups = out_dim.div_ceil(ROWS_PER_GROUP * ROWS_PER_LANE);
+    let gx = groups.min(65535);
+    let tiles = n_tokens.div_ceil(TOKENS_PER_TILE) as u32;
+    let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, tiles.max(1));
+    let dim = CubeDim::new_1d(64 * ROWS_PER_GROUP as u32);
+    matmul_eq_grouped::launch(
+        client,
+        count,
+        dim,
+        arg(w, w_words),
+        arg(&tab, 512),
+        arg(scale, scale_len),
+        scale_base1,
+        arg(y, in_dim * m_pairs),
+        arg(ys, in_dim / 32 * m_pairs),
+        arg(pairs, pairs_len),
+        arg(out, out_dim * m_pairs),
+        w_base,
+        out_dim,
+        in_dim,
+        pair_start,
+        n_tokens,
+        fmt.block_elems,
+        fmt.block_bytes,
+        fmt.kind,
+        by_pair,
+        n_used,
+    );
+}
+
 /// One grouped expert matmul for the Q4_K expert layer.
 pub fn launch_matmul_q4k_grouped(
     client: &Client,
@@ -3890,6 +4412,36 @@ impl Ops {
         in_dim: usize,
     ) {
         launch_matvec(client, fmt, w, y, ys, out, out_dim, in_dim);
+    }
+
+    /// Quantized matvec with companion row scales (Elastic formats).
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_scaled(
+        client: &Client,
+        fmt: QuantFormat,
+        w: &Handle,
+        scale: &Handle,
+        scale_len: usize,
+        scale_base1: usize,
+        y: &Handle,
+        ys: &Handle,
+        out: &Handle,
+        out_dim: usize,
+        in_dim: usize,
+    ) {
+        launch_matvec_scaled(
+            client,
+            fmt,
+            w,
+            scale,
+            scale_len,
+            scale_base1,
+            y,
+            ys,
+            out,
+            out_dim,
+            in_dim,
+        );
     }
 
     /// Batched IQ matvec over several expert slots of one arena tensor.
@@ -3964,6 +4516,38 @@ impl Ops {
         launch_matmul(client, fmt, w, y, ys, out, out_dim, in_dim, m);
     }
 
+    /// Batched quantized matmul with companion row scales (Elastic formats).
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_scaled(
+        client: &Client,
+        fmt: QuantFormat,
+        w: &Handle,
+        scale: &Handle,
+        scale_len: usize,
+        scale_base1: usize,
+        y: &Handle,
+        ys: &Handle,
+        out: &Handle,
+        out_dim: usize,
+        in_dim: usize,
+        m: usize,
+    ) {
+        launch_matmul_scaled(
+            client,
+            fmt,
+            w,
+            scale,
+            scale_len,
+            scale_base1,
+            y,
+            ys,
+            out,
+            out_dim,
+            in_dim,
+            m,
+        );
+    }
+
     /// Batched F32 matmul: f32 weights and f32 activations, 4-token tile.
     pub fn matmul_f32(
         client: &Client,
@@ -3975,6 +4559,92 @@ impl Ops {
         m: usize,
     ) {
         launch_matmul_f32(client, w, x, out, out_dim, in_dim, m);
+    }
+
+    /// Whether the all-experts EQ1 prefill GEMM covers this shape.
+    pub fn eq1_group_fma_covers(out_dim: usize, in_dim: usize) -> bool {
+        crate::eq1_group_fma_covers(out_dim, in_dim)
+    }
+
+    /// All-experts EQ1 prefill GEMM over f32 activations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_eq1_grouped_all(
+        client: &Client,
+        w: &Handle,
+        w_words: usize,
+        scale: &Handle,
+        scale_len: usize,
+        x: &Handle,
+        x_len: usize,
+        pairs: &Handle,
+        pairs_len: usize,
+        starts: &Handle,
+        starts_len: usize,
+        out: &Handle,
+        out_dim: usize,
+        in_dim: usize,
+        n_expert: usize,
+        slice_bytes: usize,
+        w_base0: usize,
+        m_pairs: usize,
+        by_pair: u32,
+        n_used: usize,
+    ) {
+        crate::eq_group_fma::launch_all(
+            client,
+            w,
+            w_words,
+            scale,
+            scale_len,
+            x,
+            x_len,
+            pairs,
+            pairs_len,
+            starts,
+            starts_len,
+            out,
+            out_dim,
+            in_dim,
+            n_expert,
+            slice_bytes,
+            w_base0,
+            m_pairs,
+            by_pair,
+            n_used,
+        );
+    }
+
+    /// Big-tile Elastic prefill GEMM: dequantized weights staged once per
+    /// 128-token tile, f32 activations.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_eq_fma(
+        client: &Client,
+        kind: u32,
+        w: &Handle,
+        scale: &Handle,
+        scale_len: usize,
+        scale_base1: usize,
+        x: &Handle,
+        out: &Handle,
+        out_dim: usize,
+        in_dim: usize,
+        m: usize,
+    ) {
+        let tab = eq_tab(client);
+        crate::eq_fma::launch(
+            client,
+            w,
+            &tab,
+            scale,
+            scale_len,
+            scale_base1,
+            x,
+            out,
+            out_dim,
+            in_dim,
+            m,
+            kind,
+        );
     }
 
     /// One routed expert's batched IQ matmul over its pair list.
@@ -3999,8 +4669,8 @@ impl Ops {
         n_used: usize,
     ) {
         launch_matmul_iq_grouped(
-            client, fmt, w, w_words, y, ys, pairs, pairs_len, out, out_dim, in_dim,
-            pair_start, n_tokens, m_pairs, w_base, by_pair, n_used,
+            client, fmt, w, w_words, y, ys, pairs, pairs_len, out, out_dim, in_dim, pair_start,
+            n_tokens, m_pairs, w_base, by_pair, n_used,
         );
     }
 
@@ -4027,6 +4697,54 @@ impl Ops {
         launch_matmul_q4k_grouped(
             client, w, w_words, y, ys, pairs, pairs_len, out, out_dim, in_dim, pair_start,
             n_tokens, m_pairs, w_base, by_pair, n_used,
+        );
+    }
+
+    /// One routed Elastic expert's batched matmul over its pair list.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_eq_grouped(
+        client: &Client,
+        fmt: QuantFormat,
+        w: &Handle,
+        w_words: usize,
+        scale: &Handle,
+        scale_len: usize,
+        scale_base1: usize,
+        y: &Handle,
+        ys: &Handle,
+        pairs: &Handle,
+        pairs_len: usize,
+        out: &Handle,
+        out_dim: usize,
+        in_dim: usize,
+        pair_start: usize,
+        n_tokens: usize,
+        m_pairs: usize,
+        w_base: usize,
+        by_pair: u32,
+        n_used: usize,
+    ) {
+        launch_matmul_eq_grouped(
+            client,
+            fmt,
+            w,
+            w_words,
+            scale,
+            scale_len,
+            scale_base1,
+            y,
+            ys,
+            pairs,
+            pairs_len,
+            out,
+            out_dim,
+            in_dim,
+            pair_start,
+            n_tokens,
+            m_pairs,
+            w_base,
+            by_pair,
+            n_used,
         );
     }
 

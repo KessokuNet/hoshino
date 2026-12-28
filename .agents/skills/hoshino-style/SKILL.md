@@ -76,13 +76,16 @@ knows what a tensor is.
 
 ## Measurement before and after
 
-- Performance work is not done until it is measured: extend a bench example,
-  run it before and after on the GPU, and put both numbers in the commit body.
+- Performance work is not done until it is measured: extend a bench example
+  and use the justfile recipes (`just bench-prefill`, `just profile-prefill`,
+  `just bench-kernels`); run before and after on the GPU and put both numbers
+  in the commit body.
 - Prefer the smallest change that moves the measured number; report what is
   still on the table instead of guessing further.
 
 ## Profiling
 
+- Split code into small, focused functions whenever possible — even single-use stages — so each stage can carry `#[tracing::instrument]` and profiles read as named functions instead of ad-hoc scoped spans. `in_scope` is the fallback for a block that genuinely cannot be its own function.
 - Time work with tracing spans, never hand-rolled `Instant` accumulators or
   profile structs threaded through the model. Put `#[tracing::instrument]` on
   the functions that do the work (step, block, MoE FFN, head); for a section

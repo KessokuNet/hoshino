@@ -315,6 +315,34 @@ pub trait Backend: burn::backend::Backend {
     }
 
     #[fusion(dtype = out, shape = out)]
+    fn matvec_scaled(
+        kind: u32,
+        w: FloatTensor<Self>,
+        scale: FloatTensor<Self>,
+        scale_len: usize,
+        scale_base1: usize,
+        y: FloatTensor<Self>,
+        ys: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (
+            kind,
+            w,
+            scale,
+            scale_len,
+            scale_base1,
+            y,
+            ys,
+            out,
+            out_dim,
+            in_dim,
+        );
+        unimplemented!("matvec_scaled runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
     fn matvec_iq_slots(
         kind: u32,
         w: FloatTensor<Self>,
@@ -347,6 +375,82 @@ pub trait Backend: burn::backend::Backend {
     ) -> FloatTensor<Self> {
         let _ = (kind, w, y, ys, out, out_dim, in_dim, m);
         unimplemented!("matmul runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
+    fn matmul_scaled(
+        kind: u32,
+        w: FloatTensor<Self>,
+        scale: FloatTensor<Self>,
+        scale_len: usize,
+        scale_base1: usize,
+        y: FloatTensor<Self>,
+        ys: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        out_dim: usize,
+        in_dim: usize,
+        m: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (
+            kind,
+            w,
+            scale,
+            scale_len,
+            scale_base1,
+            y,
+            ys,
+            out,
+            out_dim,
+            in_dim,
+            m,
+        );
+        unimplemented!("matmul_scaled runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
+    fn matmul_eq_grouped(
+        kind: u32,
+        w: FloatTensor<Self>,
+        w_words: usize,
+        scale: FloatTensor<Self>,
+        scale_len: usize,
+        scale_base1: usize,
+        y: FloatTensor<Self>,
+        ys: FloatTensor<Self>,
+        pairs: FloatTensor<Self>,
+        pairs_len: usize,
+        out: FloatTensor<Self>,
+        out_dim: usize,
+        in_dim: usize,
+        pair_start: usize,
+        n_tokens: usize,
+        m_pairs: usize,
+        w_base: usize,
+        by_pair: u32,
+        n_used: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (
+            kind,
+            w,
+            w_words,
+            scale,
+            scale_len,
+            scale_base1,
+            y,
+            ys,
+            pairs,
+            pairs_len,
+            out,
+            out_dim,
+            in_dim,
+            pair_start,
+            n_tokens,
+            m_pairs,
+            w_base,
+            by_pair,
+            n_used,
+        );
+        unimplemented!("matmul_eq_grouped runs on the cube backend")
     }
 
     #[fusion(dtype = out, shape = out)]
@@ -1113,6 +1217,34 @@ impl Backend for CubeBackend {
         out
     }
 
+    fn matvec_scaled(
+        kind: u32,
+        w: FloatTensor<Self>,
+        scale: FloatTensor<Self>,
+        scale_len: usize,
+        scale_base1: usize,
+        y: FloatTensor<Self>,
+        ys: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> FloatTensor<Self> {
+        Ops::matvec_scaled(
+            &out.client,
+            format(kind),
+            &w.handle,
+            &scale.handle,
+            scale_len,
+            scale_base1,
+            &y.handle,
+            &ys.handle,
+            &out.handle,
+            out_dim,
+            in_dim,
+        );
+        out
+    }
+
     fn matvec_iq_slots(
         kind: u32,
         w: FloatTensor<Self>,
@@ -1163,6 +1295,82 @@ impl Backend for CubeBackend {
             out_dim,
             in_dim,
             m,
+        );
+        out
+    }
+
+    fn matmul_scaled(
+        kind: u32,
+        w: FloatTensor<Self>,
+        scale: FloatTensor<Self>,
+        scale_len: usize,
+        scale_base1: usize,
+        y: FloatTensor<Self>,
+        ys: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        out_dim: usize,
+        in_dim: usize,
+        m: usize,
+    ) -> FloatTensor<Self> {
+        Ops::matmul_scaled(
+            &out.client,
+            format(kind),
+            &w.handle,
+            &scale.handle,
+            scale_len,
+            scale_base1,
+            &y.handle,
+            &ys.handle,
+            &out.handle,
+            out_dim,
+            in_dim,
+            m,
+        );
+        out
+    }
+
+    fn matmul_eq_grouped(
+        kind: u32,
+        w: FloatTensor<Self>,
+        w_words: usize,
+        scale: FloatTensor<Self>,
+        scale_len: usize,
+        scale_base1: usize,
+        y: FloatTensor<Self>,
+        ys: FloatTensor<Self>,
+        pairs: FloatTensor<Self>,
+        pairs_len: usize,
+        out: FloatTensor<Self>,
+        out_dim: usize,
+        in_dim: usize,
+        pair_start: usize,
+        n_tokens: usize,
+        m_pairs: usize,
+        w_base: usize,
+        by_pair: u32,
+        n_used: usize,
+    ) -> FloatTensor<Self> {
+        Ops::matmul_eq_grouped(
+            &out.client,
+            format(kind),
+            &w.handle,
+            w_words,
+            &scale.handle,
+            scale_len,
+            scale_base1,
+            &y.handle,
+            &ys.handle,
+            &pairs.handle,
+            pairs_len,
+            &out.handle,
+            out_dim,
+            in_dim,
+            pair_start,
+            n_tokens,
+            m_pairs,
+            w_base,
+            by_pair,
+            n_used,
         );
         out
     }
@@ -1735,10 +1943,8 @@ pub fn write_owned_at(arena: &Tensor<1>, offset: usize, bytes: Vec<u8>) {
         .clone()
         .offset_start(offset as u64)
         .offset_end(total.saturating_sub(offset + bytes.len()) as u64);
-    cube.client.write(
-        &handle,
-        burn::cubecl::bytes::Bytes::from_bytes_vec(bytes),
-    );
+    cube.client
+        .write(&handle, burn::cubecl::bytes::Bytes::from_bytes_vec(bytes));
 }
 
 /// Batched form of [`write_bytes_at`]: one cube-tensor conversion for the
@@ -2217,6 +2423,34 @@ pub fn matvec(
     ))
 }
 
+/// Quantized matvec with companion row scales (Elastic formats).
+#[allow(clippy::too_many_arguments)]
+pub fn matvec_scaled(
+    kind: u32,
+    w: Tensor<1>,
+    scale: Tensor<1>,
+    scale_len: usize,
+    scale_base1: usize,
+    y: Tensor<1>,
+    ys: Tensor<1>,
+    out: Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+) -> Tensor<1> {
+    float(Dispatch::matvec_scaled(
+        kind,
+        w.into_dispatch(),
+        scale.into_dispatch(),
+        scale_len,
+        scale_base1,
+        y.into_dispatch(),
+        ys.into_dispatch(),
+        out.into_dispatch(),
+        out_dim,
+        in_dim,
+    ))
+}
+
 /// Batched IQ matvec over several expert slots in one arena tensor: expert
 /// `e`'s rows start at byte offset `slots[e] * slot_bytes`; activation is
 /// shared (`act_stride == 0`) or at `e * in_dim` in a concatenated buffer.
@@ -2270,6 +2504,129 @@ pub fn matmul(
     ))
 }
 
+/// Batched quantized matmul with companion row scales (Elastic formats).
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_scaled(
+    kind: u32,
+    w: Tensor<1>,
+    scale: Tensor<1>,
+    scale_len: usize,
+    scale_base1: usize,
+    y: Tensor<1>,
+    ys: Tensor<1>,
+    out: Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+) -> Tensor<1> {
+    float(Dispatch::matmul_scaled(
+        kind,
+        w.into_dispatch(),
+        scale.into_dispatch(),
+        scale_len,
+        scale_base1,
+        y.into_dispatch(),
+        ys.into_dispatch(),
+        out.into_dispatch(),
+        out_dim,
+        in_dim,
+        m,
+    ))
+}
+
+/// Big-tile Elastic prefill GEMM over f32 activations.
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_eq_fma(
+    kind: u32,
+    w: Tensor<1>,
+    scale: Tensor<1>,
+    scale_len: usize,
+    scale_base1: usize,
+    x: Tensor<1>,
+    out: Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+) -> Tensor<1> {
+    let wc = cube_of(&w, "matmul_eq_fma weight");
+    let sc = cube_of(&scale, "matmul_eq_fma scale");
+    let xc = cube_of(&x, "matmul_eq_fma input");
+    let oc = cube_of(&out, "matmul_eq_fma output");
+    Ops::matmul_eq_fma(
+        &oc.client,
+        kind,
+        &wc.handle,
+        &sc.handle,
+        scale_len,
+        scale_base1,
+        &xc.handle,
+        &oc.handle,
+        out_dim,
+        in_dim,
+        m,
+    );
+    out
+}
+
+/// Whether the all-experts EQ1 prefill GEMM covers this shape.
+pub fn eq1_group_fma_covers(out_dim: usize, in_dim: usize) -> bool {
+    Ops::eq1_group_fma_covers(out_dim, in_dim)
+}
+
+/// All-experts EQ1 prefill GEMM over f32 activations.
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_eq1_grouped_all(
+    w: Tensor<1>,
+    scale: Tensor<1>,
+    x: Tensor<1>,
+    pairs: Tensor<1>,
+    starts: Tensor<1>,
+    out: Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+    n_expert: usize,
+    slice_bytes: usize,
+    w_base0: usize,
+    m_pairs: usize,
+    by_pair: u32,
+    n_used: usize,
+) -> Tensor<1> {
+    let wc = cube_of(&w, "eq1_grouped weight");
+    let sc = cube_of(&scale, "eq1_grouped scale");
+    let xc = cube_of(&x, "eq1_grouped input");
+    let pc = cube_of(&pairs, "eq1_grouped pairs");
+    let stc = cube_of(&starts, "eq1_grouped starts");
+    let oc = cube_of(&out, "eq1_grouped output");
+    let scale_len = scale.dims()[0];
+    let w_words = w.dims()[0];
+    let x_len = x.dims()[0];
+    let pairs_len = pairs.dims()[0];
+    let starts_len = starts.dims()[0];
+    Ops::matmul_eq1_grouped_all(
+        &oc.client,
+        &wc.handle,
+        w_words,
+        &sc.handle,
+        scale_len,
+        &xc.handle,
+        x_len,
+        &pc.handle,
+        pairs_len,
+        &stc.handle,
+        starts_len,
+        &oc.handle,
+        out_dim,
+        in_dim,
+        n_expert,
+        slice_bytes,
+        w_base0,
+        m_pairs,
+        by_pair,
+        n_used,
+    );
+    out
+}
+
 fn cube_of(t: &Tensor<1>, what: &str) -> CubeTensor {
     t.clone()
         .try_into_primitive::<burn_cubecl::Cube>()
@@ -2290,13 +2647,7 @@ pub fn matmul_f32(
     let xc = cube_of(&x, "matmul_f32 input");
     let oc = cube_of(&out, "matmul_f32 output");
     Ops::matmul_f32(
-        &oc.client,
-        &wc.handle,
-        &xc.handle,
-        &oc.handle,
-        out_dim,
-        in_dim,
-        m,
+        &oc.client, &wc.handle, &xc.handle, &oc.handle, out_dim, in_dim, m,
     );
     out
 }
@@ -2332,6 +2683,60 @@ pub fn matmul_iq_grouped(
         format(kind),
         &wc.handle,
         w_words,
+        &yc.handle,
+        &ysc.handle,
+        &pc.handle,
+        pairs_len,
+        &oc.handle,
+        out_dim,
+        in_dim,
+        pair_start,
+        n_tokens,
+        m_pairs,
+        w_base,
+        by_pair,
+        n_used,
+    );
+    out
+}
+
+/// One routed Elastic expert's batched matmul over its pair list.
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_eq_grouped(
+    kind: u32,
+    w: Tensor<1>,
+    w_words: usize,
+    scale: Tensor<1>,
+    scale_len: usize,
+    scale_base1: usize,
+    y: Tensor<1>,
+    ys: Tensor<1>,
+    pairs: Tensor<1>,
+    pairs_len: usize,
+    out: Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+    pair_start: usize,
+    n_tokens: usize,
+    m_pairs: usize,
+    w_base: usize,
+    by_pair: u32,
+    n_used: usize,
+) -> Tensor<1> {
+    let wc = cube_of(&w, "grouped weight");
+    let sc = cube_of(&scale, "grouped row scale");
+    let yc = cube_of(&y, "grouped input");
+    let ysc = cube_of(&ys, "grouped scale");
+    let pc = cube_of(&pairs, "grouped pairs");
+    let oc = cube_of(&out, "grouped output");
+    Ops::matmul_eq_grouped(
+        &oc.client,
+        format(kind),
+        &wc.handle,
+        w_words,
+        &sc.handle,
+        scale_len,
+        scale_base1,
         &yc.handle,
         &ysc.handle,
         &pc.handle,
@@ -2440,14 +2845,7 @@ pub fn hc_gate_sum_batch(
     let gc = cube_of(&gate, "hc_gate_sum_batch gate");
     let oc = cube_of(&out, "hc_gate_sum_batch out");
     Ops::hc_gate_sum_batch(
-        &oc.client,
-        &xc.handle,
-        &gc.handle,
-        &oc.handle,
-        count,
-        hc,
-        ne,
-        scale,
+        &oc.client, &xc.handle, &gc.handle, &oc.handle, count, hc, ne, scale,
     );
     out
 }
@@ -2465,14 +2863,7 @@ pub fn hc_combine_batch(
     let sc = cube_of(&sub, "hc_combine_batch sub");
     let ic = cube_of(&inject, "hc_combine_batch inject");
     Ops::hc_combine_batch(
-        &rc.client,
-        &rc.handle,
-        &sc.handle,
-        &ic.handle,
-        count,
-        hc,
-        ne,
-        inv_hc,
+        &rc.client, &rc.handle, &sc.handle, &ic.handle, count, hc, ne, inv_hc,
     );
     res
 }
@@ -2493,15 +2884,7 @@ pub fn rms_norm_heads_batch(
     let wc = cube_of(&w, "rms_norm_heads_batch w");
     let oc = cube_of(&out, "rms_norm_heads_batch out");
     Ops::rms_norm_heads_batch(
-        &oc.client,
-        &xc.handle,
-        &wc.handle,
-        &oc.handle,
-        count,
-        n_heads,
-        dim,
-        in_stride,
-        row_stride,
+        &oc.client, &xc.handle, &wc.handle, &oc.handle, count, n_heads, dim, in_stride, row_stride,
         eps,
     );
     out
@@ -2519,14 +2902,7 @@ pub fn rope_tail_apply_batch(
 ) -> Tensor<1> {
     let xc = cube_of(&x, "rope_tail_apply_batch x");
     Ops::rope_tail_apply_batch(
-        &xc.client,
-        &xc.handle,
-        n_heads,
-        head_dim,
-        rope_dim,
-        start,
-        count,
-        freq_base,
+        &xc.client, &xc.handle, n_heads, head_dim, rope_dim, start, count, freq_base,
     );
     x
 }
@@ -2543,13 +2919,7 @@ pub fn attn_gate_batch(
     let qc = cube_of(&qfull, "attn_gate_batch qfull");
     let oc = cube_of(&out, "attn_gate_batch out");
     Ops::attn_gate_batch(
-        &oc.client,
-        &ac.handle,
-        &qc.handle,
-        &oc.handle,
-        count,
-        n_heads,
-        head_dim,
+        &oc.client, &ac.handle, &qc.handle, &oc.handle, count, n_heads, head_dim,
     );
     out
 }
@@ -2593,14 +2963,7 @@ pub fn gated_add_batch(
     let rc = cube_of(&routed, "gated_add_batch routed");
     let sc = cube_of(&shared, "gated_add_batch shared");
     let gc = cube_of(&glyph, "gated_add_batch glyph");
-    Ops::gated_add_batch(
-        &rc.client,
-        &rc.handle,
-        &sc.handle,
-        &gc.handle,
-        count,
-        ne,
-    );
+    Ops::gated_add_batch(&rc.client, &rc.handle, &sc.handle, &gc.handle, count, ne);
     routed
 }
 
@@ -2616,13 +2979,7 @@ pub fn routed_combine(
     let pc = cube_of(&pair_out, "routed_combine pair_out");
     let wc = cube_of(&weights, "routed_combine weights");
     Ops::routed_combine(
-        &rc.client,
-        &rc.handle,
-        &pc.handle,
-        &wc.handle,
-        count,
-        ne,
-        n_used,
+        &rc.client, &rc.handle, &pc.handle, &wc.handle, count, ne, n_used,
     );
     routed
 }
@@ -2889,18 +3246,8 @@ pub fn attn_cubek_prefill_cached(
     let vc = cube_of(&vcache, "attn prefill vcache");
     let oc = cube_of(&out, "attn prefill out");
     Ops::attn_cubek_prefill(
-        &oc.client,
-        &qc.handle,
-        &kc.handle,
-        &vc.handle,
-        &oc.handle,
-        n_heads,
-        n_kv,
-        head_dim,
-        n_queries,
-        seq_len,
-        scale,
-        scratch,
+        &oc.client, &qc.handle, &kc.handle, &vc.handle, &oc.handle, n_heads, n_kv, head_dim,
+        n_queries, seq_len, scale, scratch,
     )?;
     Ok(out)
 }

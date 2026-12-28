@@ -9,11 +9,34 @@ build:
 test:
     cargo test --workspace
 
+test-num:
+    cargo test -p hoshino-num
+
+test-text:
+    cargo test -p hoshino-text -p hoshino-chat
+
+test-kernels:
+    cargo test -p hoshino-kernels
+
 lint:
     cargo clippy --workspace --all-targets -- -D warnings
 
 fmt:
     cargo fmt --all
 
+fmt-check:
+    cargo fmt --all -- --check
+
+bench-kernels:
+    cargo bench -p hoshino-kernels --bench prefillbench
+
+bench-prefill *args:
+    test -n "${MODEL_PATH:-}" || { echo "set MODEL_PATH to the EQ1 GGUF" >&2; exit 1; }
+    MODEL_PATH="$MODEL_PATH" cargo bench -p hoshino-core --bench prefill_e2e -- {{args}}
+
+profile-prefill seconds="10":
+    test -n "${MODEL_PATH:-}" || { echo "set MODEL_PATH to the EQ1 GGUF" >&2; exit 1; }
+    MODEL_PATH="$MODEL_PATH" RUST_LOG="${RUST_LOG:-hoshino_core=debug}" cargo bench -p hoshino-core --bench prefill_e2e -- --profile-time {{seconds}}
+
 run prompt:
-    cargo run --release -p hoshino-cli -- "{{prompt}}"
+    cargo run --release -p hoshino-cli -- generate "{{prompt}}"

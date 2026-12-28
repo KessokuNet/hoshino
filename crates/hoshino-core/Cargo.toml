@@ -13,6 +13,7 @@ hoshino-num = { path = "../hoshino-num" }
 hoshino-kernels = { path = "../hoshino-kernels" }
 serde_json = { workspace = true }
 tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
 blake3 = { workspace = true }
 cubecl-common = { workspace = true }
 rayon = { workspace = true }

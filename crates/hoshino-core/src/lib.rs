@@ -6,6 +6,8 @@ pub mod kv;
 pub mod prefix;
 mod resident;
 pub mod sample;
+pub mod tracing_init;
+pub use tracing_init::init_tracing;
 
 pub use arch::{
     Dory2Arch, Gemma4Arch, GenReport, Lfm3Arch, ModelArch, PLANNED, Planned, Qwen4expArch,

@@ -20,11 +20,14 @@ into tracked files.
 ## Commands
 
 ```bash
-cargo fmt --check                               # formatting gate
-cargo clippy --workspace                      # lint check (uses clippy.toml)
-cargo test -p hoshino-num                       # quant block oracle (fast, CPU only)
-cargo test -p hoshino-text -p hoshino-chat       # tokenizer + chat template
-cargo test -p hoshino-kernels                    # incl. the #[ignore]d GPU-vs-oracle test
-cargo test --workspace                           # full suite
-cargo build --release --workspace                # build (systemd-run MemoryMax + pueue on shared hosts)
+just fmt-check                                  # formatting gate
+just lint                                       # lint check (uses clippy.toml)
+just test-num                                   # quant block oracle (fast, CPU only)
+just test-text                                  # tokenizer + chat template
+just test-kernels                               # incl. the #[ignore]d GPU-vs-oracle test
+just test                                       # full suite
+just build                                      # build (systemd-run MemoryMax + pueue on shared hosts)
+MODEL_PATH=<eq1.gguf> just bench-prefill        # end-to-end prefill throughput
+MODEL_PATH=<eq1.gguf> just profile-prefill      # tracing span profile via --profile-time
+just bench-kernels                              # kernel-level prefill benchmark
 ```

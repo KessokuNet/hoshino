@@ -490,7 +490,9 @@ fn dot_bytes_signed(
     let c5 = iq_code((hi >> 8u32) & 0xFFu32, s & 32u32);
     let c6 = iq_code((hi >> 16u32) & 0xFFu32, s & 64u32);
     let c7 = iq_code(hi >> 24u32, s & 128u32);
-    dot8_i32x4(c0, c1, c2, c3, c4, c5, c6, c7, y, a0, b0, a1, b1, a2, b2, a3, b3)
+    dot8_i32x4(
+        c0, c1, c2, c3, c4, c5, c6, c7, y, a0, b0, a1, b1, a2, b2, a3, b3,
+    )
 }
 
 #[cube]
@@ -527,7 +529,9 @@ fn dot_bytes_iq1(
     let c5 = iq1_code((hi >> 8u32) & 0xFFu32, d);
     let c6 = iq1_code((hi >> 16u32) & 0xFFu32, d);
     let c7 = iq1_code(hi >> 24u32, d);
-    dot8_i32x4(c0, c1, c2, c3, c4, c5, c6, c7, y, a0, b0, a1, b1, a2, b2, a3, b3)
+    dot8_i32x4(
+        c0, c1, c2, c3, c4, c5, c6, c7, y, a0, b0, a1, b1, a2, b2, a3, b3,
+    )
 }
 
 #[cube]
@@ -553,7 +557,9 @@ fn dot_bytes_nibbles(
     let c5 = i32::cast_from(vals[usize::cast_from((wj >> 12u32) & 0x0Fu32)]);
     let c6 = i32::cast_from(vals[usize::cast_from((wj >> 20u32) & 0x0Fu32)]);
     let c7 = i32::cast_from(vals[usize::cast_from(wj >> 28u32)]);
-    dot8_i32x4(c0, c1, c2, c3, c4, c5, c6, c7, y, a0, b0, a1, b1, a2, b2, a3, b3)
+    dot8_i32x4(
+        c0, c1, c2, c3, c4, c5, c6, c7, y, a0, b0, a1, b1, a2, b2, a3, b3,
+    )
 }
 
 #[cube]
@@ -836,7 +842,11 @@ pub fn iq1_s_chunk4(
     let d = f16_word_at(w, base);
     let hw = iq_u16(w, base + 34usize + 2usize * chunk);
     let dl = d * (2.0f32 * f32::cast_from((hw >> 12u32) & 7u32) + 1.0f32);
-    let dbit = if (hw & 0x8000u32) != 0u32 { -1i32 } else { 1i32 };
+    let dbit = if (hw & 0x8000u32) != 0u32 {
+        -1i32
+    } else {
+        1i32
+    };
     let qwords = word_at(w, base + 2usize + chunk * 4usize);
     let yb0 = xb0 / 4usize;
     let yb1 = xb1 / 4usize;

@@ -154,11 +154,7 @@ impl GdnDevState {
         self.s.clone()
     }
 
-    pub(crate) fn set_tensors(
-        &mut self,
-        ring: backend::Tensor<1>,
-        state: backend::Tensor<1>,
-    ) {
+    pub(crate) fn set_tensors(&mut self, ring: backend::Tensor<1>, state: backend::Tensor<1>) {
         self.ring = ring;
         self.s = state;
     }
@@ -477,15 +473,8 @@ pub fn gdn_prefill(
         gate,
     );
     st.set_tensors(ring, state);
-    Ok(dense.matmul_q(
-        &device,
-        &w.ssm_out,
-        &out,
-        None,
-        w.n_embd,
-        value_dim,
-        count,
-    ))
+    let out = dense.matmul_q(&device, &w.ssm_out, &out, None, w.n_embd, value_dim, count);
+    Ok(out)
 }
 
 /// The host-state wrapper around [`gdn_block_tensor`]: upload the input, run

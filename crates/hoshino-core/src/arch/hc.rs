@@ -185,7 +185,7 @@ pub fn mix_tensor(
 
 /// The batched form of [`mix_tensor`]: the residual is `count` token-major
 /// rows of `hc * ne` and every projection runs the prefill matmul.
-#[tracing::instrument(skip_all, err)]
+#[tracing::instrument(skip_all, fields(count), err)]
 pub fn mix_tensor_batch(
     res: &backend::Tensor<1>,
     w: &HcMix,
@@ -209,18 +209,17 @@ pub fn mix_tensor_batch(
     });
     let scale = 1.0 / w.hc as f32;
     let q8x = (qy, qys);
-    let lo = tracing::debug_span!("mix_lo").in_scope(|| {
-        dense.matmul_q(&device, &w.lo, &xn, Some(&q8x), w.low_rank, hcw, count)
-    });
+    let lo = tracing::debug_span!("mix_lo")
+        .in_scope(|| dense.matmul_q(&device, &w.lo, &xn, Some(&q8x), w.low_rank, hcw, count));
     let lo = backend::hc_lo_act(lo, scale, count * w.low_rank);
-    let gate = tracing::debug_span!("mix_up").in_scope(|| {
-        dense.matmul_q(&device, &w.up, &lo, None, hcw, w.low_rank, count)
-    });
+    let gate = tracing::debug_span!("mix_up")
+        .in_scope(|| dense.matmul_q(&device, &w.up, &lo, None, hcw, w.low_rank, count));
     let dst = backend::alloc_f32(&device, count * w.ne);
     let dst = backend::hc_gate_sum_batch(xn.clone(), gate, dst, count, w.hc, w.ne, scale);
-    let inject = w.inject.as_ref().map(|inj_w| {
-        dense.matmul_q(&device, inj_w, &xn, Some(&q8x), w.hc, hcw, count)
-    });
+    let inject = w
+        .inject
+        .as_ref()
+        .map(|inj_w| dense.matmul_q(&device, inj_w, &xn, Some(&q8x), w.hc, hcw, count));
     Ok((dst, inject))
 }
 
@@ -544,7 +543,7 @@ impl HcMix {
         let hcw = hc * ne;
         Ok(HcMix {
             norm: dense(file, &p(&format!("hc_{sub}_norm.weight")), hcw)?,
-            up: crate::arch::dense::load(file, &p(&format!("hc_{sub}_up.weight")), low_rank, hcw)?,
+            up: crate::arch::dense::load(file, &p(&format!("hc_{sub}_up.weight")), hcw, low_rank)?,
             lo: crate::arch::dense::load_rows(
                 file,
                 &p(&format!("hc_{sub}_down_inject.weight")),

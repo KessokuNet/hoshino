@@ -137,10 +137,28 @@ impl ExpertArena {
     }
 
     pub fn new(device: &burn::tensor::Device, slot_bytes: usize, cap: usize) -> Self {
+        Self::new_aligned(device, slot_bytes, cap, 1)
+    }
+
+    /// Like [`ExpertArena::new`], but each chunk holds a whole number of
+    /// `align_slots` groups so a layer's static slices never straddle chunks.
+    pub fn new_aligned(
+        device: &burn::tensor::Device,
+        slot_bytes: usize,
+        cap: usize,
+        align_slots: usize,
+    ) -> Self {
         let slot_words = slot_bytes.max(4).div_ceil(4);
         let slot_bytes = slot_words * 4;
         let cap = cap.max(1);
-        let chunk_slots = (CHUNK_TARGET_BYTES / slot_bytes).max(1);
+        let raw_chunk_slots = (CHUNK_TARGET_BYTES / slot_bytes).max(1);
+        let align_slots = align_slots.max(1);
+        let aligned = (raw_chunk_slots / align_slots) * align_slots;
+        let chunk_slots = if aligned >= align_slots {
+            aligned
+        } else {
+            raw_chunk_slots
+        };
         let n_chunks = cap.div_ceil(chunk_slots);
         let mut chunks = Vec::with_capacity(n_chunks);
         let mut left = cap;
@@ -237,6 +255,63 @@ impl ExpertArena {
     /// One resident slice as a device view, for the batched path to launch.
     pub fn view_of_slot(&self, slot: usize) -> backend::Tensor<1> {
         self.view_at(slot)
+    }
+
+    /// The gate/up/down slab addresses of a statically placed layer, when
+    /// its three banks occupy consecutive slots of one chunk.
+    pub fn resident_layer_slab(
+        &self,
+        layer: usize,
+        n_expert: usize,
+    ) -> Option<(backend::Tensor<1>, usize, usize, usize, usize)> {
+        if n_expert == 0 {
+            return None;
+        }
+        let s0 = self.slots.map.get(&(layer, 0, 0)).map(|(s, _)| *s)?;
+        let s1 = self.slots.map.get(&(layer, 1, 0)).map(|(s, _)| *s)?;
+        let s2 = self.slots.map.get(&(layer, 2, 0)).map(|(s, _)| *s)?;
+        if s1 != s0 + n_expert || s2 != s0 + 2 * n_expert {
+            return None;
+        }
+        if self
+            .slots
+            .map
+            .get(&(layer, 0, n_expert - 1))
+            .map(|(s, _)| *s)?
+            != s0 + n_expert - 1
+            || self
+                .slots
+                .map
+                .get(&(layer, 1, n_expert - 1))
+                .map(|(s, _)| *s)?
+                != s1 + n_expert - 1
+            || self
+                .slots
+                .map
+                .get(&(layer, 2, n_expert - 1))
+                .map(|(s, _)| *s)?
+                != s2 + n_expert - 1
+        {
+            return None;
+        }
+        let (c0, l0) = self.chunk_of(s0);
+        let (c1, l1) = self.chunk_of(s1);
+        let (c2, l2) = self.chunk_of(s2);
+        if c0 != c1 || c0 != c2 {
+            return None;
+        }
+        let total_bytes = self.chunk_words(c0) * 4;
+        let end = (l2 + n_expert) * self.slot_bytes;
+        if end > total_bytes {
+            return None;
+        }
+        Some((
+            self.chunks[c0].clone(),
+            l0 * self.slot_bytes,
+            l1 * self.slot_bytes,
+            l2 * self.slot_bytes,
+            self.slot_bytes,
+        ))
     }
 
     /// Cube primitives for every chunk, converted once per layer so the 24
@@ -643,6 +718,13 @@ pub fn moe_ffn(
     Ok(out)
 }
 
+/// A device row-scale table plus the offset of one matrix's rows in it.
+struct ScaleRef {
+    tensor: backend::Tensor<1>,
+    len: usize,
+    base1: usize,
+}
+
 /// The same FFN on the device, over a device-resident input. The router
 /// matvec runs on the device and only its `n_expert` logits come back for the
 /// sort. The shared expert and every routed projection are matvecs and run on
@@ -705,14 +787,17 @@ pub fn moe_ffn_device(
         gate_slot: usize,
         gate_rows: usize,
         gate_cols: usize,
+        gate_scale: Option<ScaleRef>,
         up_kind: u32,
         up_slot: usize,
         up_rows: usize,
         up_cols: usize,
+        up_scale: Option<ScaleRef>,
         down_kind: u32,
         down_slot: usize,
         down_rows: usize,
         down_cols: usize,
+        down_scale: Option<ScaleRef>,
         weight: f32,
     }
     // Only slices that will actually be fetched pay the readahead/mlock: the
@@ -757,19 +842,36 @@ pub fn moe_ffn_device(
                 if let Some(bytes) = down_bytes {
                     pending.push((down_slot, bytes));
                 }
+                let scale_ref = |group: &crate::experts::ExpertGroup,
+                                 expert: usize,
+                                 dense: &mut DenseCache|
+                 -> Option<ScaleRef> {
+                    let s = group.scales();
+                    (!s.is_empty()).then(|| ScaleRef {
+                        tensor: dense.get(&device, s),
+                        len: s.len(),
+                        base1: group.scale_offset(expert).expect("scaled expert") + 1,
+                    })
+                };
+                let gate_scale = scale_ref(gate_group, expert, dense);
+                let up_scale = scale_ref(up_group, expert, dense);
+                let down_scale = scale_ref(down_group, expert, dense);
                 resolved.push(Resolved {
                     gate_kind,
                     gate_slot,
                     gate_rows: gate_slice.rows,
                     gate_cols: gate_slice.cols,
+                    gate_scale,
                     up_kind,
                     up_slot,
                     up_rows: up_slice.rows,
                     up_cols: up_slice.cols,
+                    up_scale,
                     down_kind,
                     down_slot,
                     down_rows: down_slice.rows,
                     down_cols: down_slice.cols,
+                    down_scale,
                     weight,
                 });
             }
@@ -868,6 +970,7 @@ pub fn moe_ffn_device(
             let gate = launch_expert(
                 res.gate_kind,
                 arena.view_of_slot_cube(&arena_cubes, res.gate_slot),
+                res.gate_scale.as_ref(),
                 x_t,
                 &ys,
                 &qx,
@@ -878,6 +981,7 @@ pub fn moe_ffn_device(
             let up = launch_expert(
                 res.up_kind,
                 arena.view_of_slot_cube(&arena_cubes, res.up_slot),
+                res.up_scale.as_ref(),
                 x_t,
                 &ys,
                 &qx,
@@ -890,6 +994,7 @@ pub fn moe_ffn_device(
             let down = launch_expert(
                 res.down_kind,
                 arena.view_of_slot_cube(&arena_cubes, res.down_slot),
+                res.down_scale.as_ref(),
                 &act,
                 &ys,
                 &qa,
@@ -920,6 +1025,8 @@ fn prefill_expert_projection(
     w_words: usize,
     slab_base: usize,
     slice_bytes: usize,
+    scale: Option<&(backend::Tensor<1>, usize)>,
+    scale_bases: &[usize],
     groups: &[(usize, usize)],
     y: &backend::Tensor<1>,
     ys: &backend::Tensor<1>,
@@ -933,16 +1040,24 @@ fn prefill_expert_projection(
     n_used: usize,
 ) -> Result<(), String> {
     let is_iq = matches!(kind, 16 | 17 | 18 | 19 | 21 | 22 | 23);
-    if kind != 12 && !is_iq {
+    let is_eq = (10101..=10108).contains(&kind);
+    if kind != 12 && !is_iq && !is_eq {
         return Err(format!(
             "prefill has no grouped matmul for expert codec {kind}"
+        ));
+    }
+    if is_eq && scale.is_some() && scale_bases.len() != groups.len() {
+        return Err(format!(
+            "{} expert scale offsets for {} groups",
+            scale_bases.len(),
+            groups.len()
         ));
     }
     for (j, &(pair_start, n_tokens)) in groups.iter().enumerate() {
         let w_base_bytes = slab_base + j * slice_bytes;
         // The IQ kernel addresses weights as u32 words; Q4_K addresses them
-        // as 4-word vectors (the backend divides by 16).
-        let w_base = if kind == 12 {
+        // as 4-word vectors (the backend divides by 16). EQ uses bytes.
+        let w_base = if kind == 12 || is_eq {
             w_base_bytes
         } else {
             w_base_bytes / 4
@@ -951,6 +1066,32 @@ fn prefill_expert_projection(
             let _ = backend::matmul_q4k_grouped(
                 stage.clone(),
                 w_words,
+                y.clone(),
+                ys.clone(),
+                pairs.clone(),
+                pairs_len,
+                out.clone(),
+                out_dim,
+                in_dim,
+                pair_start,
+                n_tokens,
+                m_pairs,
+                w_base,
+                by_pair,
+                n_used,
+            );
+        } else if is_eq {
+            let (st, slen, base1) = match scale {
+                Some((s, len)) => (s.clone(), *len, scale_bases[j]),
+                None => (stage.clone(), 0usize, 0usize),
+            };
+            let _ = backend::matmul_eq_grouped(
+                kind,
+                stage.clone(),
+                w_words,
+                st,
+                slen,
+                base1,
                 y.clone(),
                 ys.clone(),
                 pairs.clone(),
@@ -1010,6 +1151,23 @@ fn select_slab<'a>(
     }
 }
 
+/// Writes every source slab into the staging tensor at its byte base in one
+/// batched queue pass of 256 KiB pieces.
+fn stage_slabs(stage: &backend::Tensor<1>, parts: &[(usize, &[u8])]) {
+    const PIECE: usize = 256 * 1024;
+    let count: usize = parts.iter().map(|(_, s)| s.len().div_ceil(PIECE)).sum();
+    let mut items: Vec<(usize, Vec<u8>)> = Vec::with_capacity(count);
+    for &(base, src) in parts {
+        let mut off = 0usize;
+        while off < src.len() {
+            let n = PIECE.min(src.len() - off);
+            items.push((base + off, src[off..off + n].to_vec()));
+            off += n;
+        }
+    }
+    backend::write_owned_at_many(stage, items);
+}
+
 /// Grows the reusable staging tensor when a batch needs more words.
 fn ensure_stage(
     stage: &mut Option<backend::Tensor<1>>,
@@ -1052,6 +1210,8 @@ pub fn moe_ffn_prefill(
     w: &MoeWeights,
     banks: &MoeBanks,
     n_used: usize,
+    layer: usize,
+    arena: &ExpertArena,
     dense: &mut DenseCache,
     stage: &mut Option<backend::Tensor<1>>,
 ) -> Result<backend::Tensor<1>, String> {
@@ -1068,24 +1228,28 @@ pub fn moe_ffn_prefill(
     let q8x = (qy, qys);
 
     // Router over the whole prompt: F32 weights and f32 activations.
-    let logits_host = tracing::debug_span!("moe_prefill_router")
-        .in_scope(|| -> Result<Vec<f32>, String> {
-            let router_w = dense.get(&device, &w.router[..]);
-            let logits = backend::matmul_f32(
-                router_w,
-                x_t.clone(),
-                backend::alloc_f32(&device, n * w.n_expert),
-                w.n_expert,
-                ne,
-                n,
-            );
-            backend::read_f32(&logits, n * w.n_expert)
+    let logits_host =
+        tracing::debug_span!("moe_prefill_router").in_scope(|| -> Result<Vec<f32>, String> {
+            let router_w = tracing::debug_span!("router_weights")
+                .in_scope(|| dense.get(&device, &w.router[..]));
+            let logits = tracing::debug_span!("router_matmul").in_scope(|| {
+                backend::matmul_f32(
+                    router_w,
+                    x_t.clone(),
+                    backend::alloc_f32(&device, n * w.n_expert),
+                    w.n_expert,
+                    ne,
+                    n,
+                )
+            });
+            tracing::debug_span!("router_readback")
+                .in_scope(|| backend::read_f32(&logits, n * w.n_expert))
         })?;
 
     // Route every token and build the pair CSR: pairs sorted by expert so one
     // grouped launch per expert takes its whole token list.
-    let (pairs_t, weights_t, starts, sorted) = tracing::debug_span!("moe_prefill_route")
-        .in_scope(|| -> Result<_, String> {
+    let (pairs_t, weights_t, starts, sorted) =
+        tracing::debug_span!("moe_prefill_route").in_scope(|| -> Result<_, String> {
             let mut expert_of = vec![0u32; m_pairs];
             let mut weights = vec![0.0f32; m_pairs];
             let mut starts = vec![0usize; w.n_expert + 1];
@@ -1115,13 +1279,12 @@ pub fn moe_ffn_prefill(
         })?;
 
     // Shared expert: Q8_0 projections through the prefill matmul.
-    let (shared, glyph) = tracing::debug_span!("moe_prefill_shared")
-        .in_scope(|| -> Result<_, String> {
+    let (shared, glyph) =
+        tracing::debug_span!("moe_prefill_shared").in_scope(|| -> Result<_, String> {
             if w.n_ff_shexp > 0 {
                 let gate =
                     dense.matmul_q(&device, &w.shexp_gate, x_t, Some(&q8x), w.n_ff_shexp, ne, n);
-                let up =
-                    dense.matmul_q(&device, &w.shexp_up, x_t, Some(&q8x), w.n_ff_shexp, ne, n);
+                let up = dense.matmul_q(&device, &w.shexp_up, x_t, Some(&q8x), w.n_ff_shexp, ne, n);
                 let act = backend::alloc_f32(&device, n * w.n_ff_shexp);
                 let act = backend::swiglu_into(gate, up, act, n * w.n_ff_shexp);
                 let shared =
@@ -1168,6 +1331,154 @@ pub fn moe_ffn_prefill(
     let up_out = backend::alloc_f32(&device, m_pairs * w.n_ff);
     let act = backend::alloc_f32(&device, m_pairs * w.n_ff);
     let down_out = backend::alloc_f32(&device, m_pairs * ne);
+
+    let gate_scale_tbl = if banks.gate.lo.scales().is_empty() {
+        None
+    } else {
+        let s = banks.gate.lo.scales();
+        Some((dense.get(&device, s), s.len()))
+    };
+    let up_scale_tbl = if banks.up.lo.scales().is_empty() {
+        None
+    } else {
+        let s = banks.up.lo.scales();
+        Some((dense.get(&device, s), s.len()))
+    };
+    let down_scale_tbl = if banks.down.lo.scales().is_empty() {
+        None
+    } else {
+        let s = banks.down.lo.scales();
+        Some((dense.get(&device, s), s.len()))
+    };
+
+    let eq1_fast = gate_slice.kind == 10101
+        && up_slice.kind == 10101
+        && down_slice.kind == 10101
+        && backend::eq1_group_fma_covers(w.n_ff, ne)
+        && backend::eq1_group_fma_covers(ne, w.n_ff)
+        && gate_scale_tbl
+            .as_ref()
+            .is_none_or(|(_, len)| *len == w.n_expert * w.n_ff)
+        && up_scale_tbl
+            .as_ref()
+            .is_none_or(|(_, len)| *len == w.n_expert * w.n_ff)
+        && down_scale_tbl
+            .as_ref()
+            .is_none_or(|(_, len)| *len == w.n_expert * ne);
+    if eq1_fast {
+        let start_u32: Vec<u32> = starts.iter().map(|&v| v as u32).collect();
+        let starts_t = backend::upload_u32(&device, &start_u32);
+        let resident = arena.resident_layer_slab(layer, w.n_expert);
+        let (w_gate, g_base, g_stride, w_up, u_base, u_stride, w_down, d_base, d_stride, fallback) =
+            match resident {
+                Some((chunk, g_off, u_off, d_off, stride)) => (
+                    chunk.clone(),
+                    g_off,
+                    stride,
+                    chunk.clone(),
+                    u_off,
+                    stride,
+                    chunk.clone(),
+                    d_off,
+                    stride,
+                    None,
+                ),
+                None => {
+                    let g_len = gate_slab.len();
+                    let u_len = up_slab.len();
+                    let d_len = down_slab.len();
+                    let up_off = align16(g_len);
+                    let down_off = up_off + align16(u_len);
+                    let total = down_off + d_len;
+                    let words = total / 4 + 1usize;
+                    let stage_t = ensure_stage(stage, &device, words);
+                    stage_slabs(
+                        &stage_t,
+                        &[(0, gate_slab), (up_off, up_slab), (down_off, down_slab)],
+                    );
+                    (
+                        stage_t.clone(),
+                        0,
+                        gate_slice.bytes,
+                        stage_t.clone(),
+                        up_off,
+                        up_slice.bytes,
+                        stage_t.clone(),
+                        down_off,
+                        down_slice.bytes,
+                        Some(stage_t),
+                    )
+                }
+            };
+        let g_scale = match &gate_scale_tbl {
+            Some((t, len)) => (t.clone(), *len),
+            None => (w_gate.clone(), 0usize),
+        };
+        let u_scale = match &up_scale_tbl {
+            Some((t, len)) => (t.clone(), *len),
+            None => (w_up.clone(), 0usize),
+        };
+        let d_scale = match &down_scale_tbl {
+            Some((t, len)) => (t.clone(), *len),
+            None => (w_down.clone(), 0usize),
+        };
+        tracing::debug_span!("moe_prefill_eq1_fast").in_scope(|| {
+            let _ = backend::matmul_eq1_grouped_all(
+                w_gate.clone(),
+                g_scale.0,
+                x_t.clone(),
+                pairs_t.clone(),
+                starts_t.clone(),
+                gate_out.clone(),
+                w.n_ff,
+                ne,
+                w.n_expert,
+                g_stride,
+                g_base,
+                m_pairs,
+                0,
+                n_used,
+            );
+            let _ = backend::matmul_eq1_grouped_all(
+                w_up.clone(),
+                u_scale.0,
+                x_t.clone(),
+                pairs_t.clone(),
+                starts_t.clone(),
+                up_out.clone(),
+                w.n_ff,
+                ne,
+                w.n_expert,
+                u_stride,
+                u_base,
+                m_pairs,
+                0,
+                n_used,
+            );
+            let act = backend::swiglu_into(gate_out, up_out, act, m_pairs * w.n_ff);
+            let _ = backend::matmul_eq1_grouped_all(
+                w_down.clone(),
+                d_scale.0,
+                act,
+                pairs_t.clone(),
+                starts_t,
+                down_out.clone(),
+                ne,
+                w.n_ff,
+                w.n_expert,
+                d_stride,
+                d_base,
+                m_pairs,
+                1,
+                n_used,
+            );
+        });
+        let _ = fallback;
+        let routed = backend::alloc_f32(&device, n * ne);
+        let routed = backend::routed_combine(routed, down_out, weights_t, n, ne, n_used);
+        let out = backend::gated_add_batch(routed, shared, glyph, n, ne);
+        return Ok(out);
+    }
     const EXPERT_BATCH: usize = 32;
     let batch_active = |e0: usize, e1: usize| -> Vec<usize> {
         (e0..e1).filter(|&e| starts[e + 1] > starts[e]).collect()
@@ -1185,6 +1496,22 @@ pub fn moe_ffn_prefill(
                 .iter()
                 .map(|&e| (starts[e], starts[e + 1] - starts[e]))
                 .collect();
+            let gate_bases: Vec<usize> = if gate_scale_tbl.is_some() {
+                active
+                    .iter()
+                    .map(|&e| banks.gate.lo.scale_offset(e).expect("scaled expert") + 1)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let up_bases: Vec<usize> = if up_scale_tbl.is_some() {
+                active
+                    .iter()
+                    .map(|&e| banks.up.lo.scale_offset(e).expect("scaled expert") + 1)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let gc = select_slab(gate_slab, gate_slice.bytes, e0, e1, &active);
             let uc = select_slab(up_slab, up_slice.bytes, e0, e1, &active);
             let up_base = align16(gc.len());
@@ -1199,6 +1526,8 @@ pub fn moe_ffn_prefill(
                 words,
                 0,
                 gate_slice.bytes,
+                gate_scale_tbl.as_ref(),
+                &gate_bases,
                 &groups,
                 &q8x.0,
                 &q8x.1,
@@ -1217,6 +1546,8 @@ pub fn moe_ffn_prefill(
                 words,
                 up_base,
                 up_slice.bytes,
+                up_scale_tbl.as_ref(),
+                &up_bases,
                 &groups,
                 &q8x.0,
                 &q8x.1,
@@ -1249,6 +1580,14 @@ pub fn moe_ffn_prefill(
                 .iter()
                 .map(|&e| (starts[e], starts[e + 1] - starts[e]))
                 .collect();
+            let down_bases: Vec<usize> = if down_scale_tbl.is_some() {
+                active
+                    .iter()
+                    .map(|&e| banks.down.lo.scale_offset(e).expect("scaled expert") + 1)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let dc = select_slab(down_slab, down_slice.bytes, e0, e1, &active);
             let total = align16(dc.len());
             let words = total / 4 + 1;
@@ -1260,6 +1599,8 @@ pub fn moe_ffn_prefill(
                 words,
                 0,
                 down_slice.bytes,
+                down_scale_tbl.as_ref(),
+                &down_bases,
                 &groups,
                 &qa,
                 &qas,
@@ -1277,7 +1618,8 @@ pub fn moe_ffn_prefill(
     })?;
     let routed = backend::alloc_f32(&device, n * ne);
     let routed = backend::routed_combine(routed, down_out, weights_t, n, ne, n_used);
-    Ok(backend::gated_add_batch(routed, shared, glyph, n, ne))
+    let out = backend::gated_add_batch(routed, shared, glyph, n, ne);
+    Ok(out)
 }
 
 /// Queues the shared expert and its router head on the device. The two
@@ -1435,6 +1777,7 @@ pub(crate) fn cached_weight(
 fn launch_expert(
     kind: u32,
     w: backend::Tensor<1>,
+    scale: Option<&ScaleRef>,
     x: &backend::Tensor<1>,
     ys_f32: &backend::Tensor<1>,
     y: &backend::Tensor<1>,
@@ -1444,6 +1787,20 @@ fn launch_expert(
 ) -> backend::Tensor<1> {
     if kind == 0 {
         launch_packed(0, w, x, ys_f32, rows, cols)
+    } else if let Some(s) = scale {
+        let device = w.device();
+        backend::matvec_scaled(
+            kind,
+            w,
+            s.tensor.clone(),
+            s.len,
+            s.base1,
+            y.clone(),
+            ys.clone(),
+            backend::alloc_f32(&device, rows),
+            rows,
+            cols,
+        )
     } else {
         launch_packed(kind, w, y, ys, rows, cols)
     }

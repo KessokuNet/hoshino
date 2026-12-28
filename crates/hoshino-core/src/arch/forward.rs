@@ -400,7 +400,10 @@ pub struct Trunk {
 /// on GSQ ctx128) and the chunked layout lets a 3 GiB setting work where the
 /// old single-buffer arena panicked. Clamped to 4 GiB so a bad value cannot
 /// exhaust VRAM; chunks stop growing at that cap instead of failing.
-const MAX_ARENA_BYTES: usize = 4 << 30;
+const MAX_ARENA_BYTES: usize = 5 << 30;
+
+/// Per-chunk token cap for the batched prefill dense half.
+const PREFILL_CHUNK: usize = 256;
 
 impl Trunk {
     /// Load the trunk with the runtime sizing knobs from [`crate::TrunkConfig`].
@@ -504,13 +507,6 @@ impl Trunk {
             .max()
             .unwrap_or(4);
         let expert_slots = (arena_budget_bytes / slot_bytes.max(4)).max(1);
-        let head = Head::load(file, hp.n_embd)?;
-        let head_dev = head.to_device(&backend::vulkan_device())?;
-        let mut experts = ExpertArena::new(&backend::vulkan_device(), slot_bytes, expert_slots);
-        // Magnitude-style static placement: for the layers that stay on the
-        // device, upload every routed expert slice once at load so the token
-        // path never pays a per-miss upload. Only when the GPU layers' expert
-        // bytes fit in the arena budget (i.e. a split with enough host layers).
         let gpu_expert_bytes: usize = (cpu_expert_layers..layers)
             .map(|l| {
                 banks[l].gate.max_slice_bytes()
@@ -519,18 +515,45 @@ impl Trunk {
             })
             .sum::<usize>()
             * hp.n_expert;
-        if gpu_expert_bytes > 0 && gpu_expert_bytes <= arena_budget_bytes {
+        let needed_slots = (layers - cpu_expert_layers) * hp.n_expert * 3;
+        let static_fit = gpu_expert_bytes > 0
+            && gpu_expert_bytes <= arena_budget_bytes
+            && expert_slots >= needed_slots;
+        let align_slots = if static_fit { hp.n_expert * 3 } else { 1 };
+        let head = Head::load(file, hp.n_embd)?;
+        let head_dev = head.to_device(&backend::vulkan_device())?;
+        let mut experts = ExpertArena::new_aligned(
+            &backend::vulkan_device(),
+            slot_bytes,
+            expert_slots,
+            align_slots,
+        );
+        // Magnitude-style static placement: for the layers that stay on the
+        // device, upload every routed expert slice once at load so the token
+        // path never pays a per-miss upload. Only when the GPU layers' expert
+        // bytes fit in the arena budget (i.e. a split with enough host layers).
+        if static_fit {
             for layer in cpu_expert_layers..layers {
-                for expert in 0..hp.n_expert {
-                    let (gg, _) = banks[layer].gate.locate(expert).unwrap();
-                    let _ = cached_weight(&mut experts, layer, 0, expert, gg);
-                    let (ug, _) = banks[layer].up.locate(expert).unwrap();
-                    let _ = cached_weight(&mut experts, layer, 1, expert, ug);
-                    let (dg, _) = banks[layer].down.locate(expert).unwrap();
-                    let _ = cached_weight(&mut experts, layer, 2, expert, dg);
+                for proj in 0..3usize {
+                    for expert in 0..hp.n_expert {
+                        match proj {
+                            0 => {
+                                let (g, _) = banks[layer].gate.locate(expert).unwrap();
+                                let _ = cached_weight(&mut experts, layer, 0, expert, g);
+                            }
+                            1 => {
+                                let (g, _) = banks[layer].up.locate(expert).unwrap();
+                                let _ = cached_weight(&mut experts, layer, 1, expert, g);
+                            }
+                            _ => {
+                                let (g, _) = banks[layer].down.locate(expert).unwrap();
+                                let _ = cached_weight(&mut experts, layer, 2, expert, g);
+                            }
+                        }
+                    }
                 }
             }
-            tracing::debug!(
+            tracing::info!(
                 gpu_expert_bytes,
                 "statically uploaded all GPU-layer expert slices"
             );
@@ -739,8 +762,11 @@ impl Trunk {
     /// a layer's expert tensors are staged once per prompt instead of once per
     /// 256-token chunk. Returns the mixed hidden of the last prompt token.
     #[tracing::instrument(skip_all, fields(tokens = ids.len()), err)]
-    pub fn prefill(&mut self, ids: &[u32], state: &mut TrunkState) -> Result<backend::Tensor<1>, String> {
-        const PREFILL_CHUNK: usize = 256;
+    pub fn prefill(
+        &mut self,
+        ids: &[u32],
+        state: &mut TrunkState,
+    ) -> Result<backend::Tensor<1>, String> {
         let start = state.tokens.len();
         let n = ids.len().checked_sub(start).ok_or_else(|| {
             format!(
@@ -772,105 +798,23 @@ impl Trunk {
         drop(host);
 
         for layer in 0..layers {
-            // PLE: n-gram gather on the host before the attn mix.
-            if let Some(ple) = &self.ple[layer] {
-                let _ple = tracing::debug_span!("ple").entered();
-                let mut host = backend::read_f32(&res, n * hcw)?;
-                for (i, &tok) in ids[start..].iter().enumerate() {
-                    let pos = start + i;
-                    ple.apply(
-                        &mut host[i * hcw..(i + 1) * hcw],
-                        tok,
-                        &ids[..pos],
-                        &mut state.ple[layer],
-                    )?;
-                }
-                res = backend::upload_f32(&device, &host);
+            if self.ple[layer].is_some() {
+                res = self.prefill_ple(res, ids, start, n, state, layer)?;
             }
 
-            // Dense half: mix -> mixer (gdn/attention) -> combine -> ffn mix,
-            // chunked so per-chunk activations stay bounded.
-            let (moe_in, inject2) = tracing::debug_span!("prefill_dense")
-                .in_scope(|| -> Result<_, String> {
-            let mut moe_in = backend::alloc_f32(&device, n * ne);
-            let mut inject2 = backend::alloc_f32(&device, n * hc);
-            let mut off = 0usize;
-            while off < n {
-                let count = PREFILL_CHUNK.min(n - off);
-                let pos = start + off;
-                let res_chunk = res.clone().narrow(0, off * hcw, count * hcw);
-                let (attn_dst, attn_inject) =
-                    mix_tensor_batch(&res_chunk, &self.hc_attn[layer], &mut self.dense, count)?;
-                let attn_inject = attn_inject.expect("a block mixer has inject rows");
-                let sub = if hp.recurrent[layer] {
-                    let w = self.gdn[layer]
-                        .as_ref()
-                        .expect("a recurrent layer has its weights");
-                    let st = state.gdn[layer]
-                        .as_mut()
-                        .expect("a recurrent layer has its state");
-                    tracing::debug_span!("gdn").in_scope(|| {
-                        gdn_prefill(&attn_dst, w, st, pos, count, GateAct::Sigmoid, &mut self.dense)
-                    })?
-                } else {
-                    let w = self.attn[layer]
-                        .as_ref()
-                        .expect("an attention layer has its weights");
-                    if let Some(ix) = &self.indexer[layer] {
-                        indexer_prefill(
-                            ix,
-                            &attn_dst,
-                            &mut state.idx_k[layer],
-                            &mut state.idx_k_dev[layer],
-                            &mut state.idx_pos[layer],
-                            pos,
-                            count,
-                            &hp,
-                            &mut self.dense,
-                        )?;
-                    }
-                    tracing::debug_span!("attention").in_scope(|| {
-                        attention_prefill(
-                            &attn_dst,
-                            w,
-                            &mut state.kv[layer],
-                            &hp,
-                            pos,
-                            count,
-                            &mut self.dense,
-                            &mut self.attn_scratch,
-                        )
-                    })?
-                };
-                let _ = backend::hc_combine_batch(res_chunk, sub, attn_inject, count, hc, ne, inv_hc);
-                let res_chunk = res.clone().narrow(0, off * hcw, count * hcw);
-                let (ffn_dst, ffn_inject) =
-                    mix_tensor_batch(&res_chunk, &self.hc_ffn[layer], &mut self.dense, count)?;
-                let ffn_inject = ffn_inject.expect("a block mixer has inject rows");
-                moe_in = backend::copy_f32(ffn_dst, 0, moe_in, off * ne, count * ne);
-                inject2 = backend::copy_f32(ffn_inject, 0, inject2, off * hc, count * hc);
-                off += count;
-            }
-            Ok((moe_in, inject2))
-            })?;
-
-            // Expert half: serial per-token MoE for correctness.
-            let mut moe_out = backend::alloc_f32(&device, n * ne);
-            for t in 0..n {
-                let mut xbuf = backend::alloc_f32(&device, ne);
-                let _ = backend::copy_f32(moe_in.clone(), t * ne, xbuf.clone(), 0, ne);
-                let y = moe_ffn_device(
-                    &xbuf,
-                    &self.moe[layer],
-                    &self.banks[layer],
-                    hp.n_expert_used,
-                    layer,
-                    &mut self.experts,
-                    &mut self.dense,
-                )?;
-                let _ = backend::copy_f32(y, 0, moe_out.clone(), t * ne, ne);
-            }
-            res = backend::hc_combine_batch(res, moe_out, inject2, n, hc, ne, inv_hc);
+            let (moe_in, inject2) = self.prefill_dense(&res, start, n, state, layer)?;
+            let moe_out = moe_ffn_prefill(
+                &moe_in,
+                n,
+                &self.moe[layer],
+                &self.banks[layer],
+                hp.n_expert_used,
+                layer,
+                &self.experts,
+                &mut self.dense,
+                &mut self.prefill_stage,
+            )?;
+            res = combine_prefill(res, moe_out, inject2, n, hc, ne, inv_hc);
         }
 
         // Head input: the last prompt token's mixed residual.
@@ -878,6 +822,152 @@ impl Trunk {
         let (mixed, _) = mix_tensor_batch(&last, &self.head_mix, &mut self.dense, 1)?;
         state.tokens = ids.to_vec();
         Ok(mixed)
+    }
+
+    /// Host PLE pass over the whole prompt before the attn mix.
+    #[tracing::instrument(skip_all, fields(layer, tokens = n), err)]
+    fn prefill_ple(
+        &self,
+        res: backend::Tensor<1>,
+        ids: &[u32],
+        start: usize,
+        n: usize,
+        state: &mut TrunkState,
+        layer: usize,
+    ) -> Result<backend::Tensor<1>, String> {
+        let ple = self.ple[layer].as_ref().expect("PLE layer has weights");
+        let hcw = self.hp.hc * self.hp.n_embd;
+        let device = backend::vulkan_device();
+        let mut host = backend::read_f32(&res, n * hcw)?;
+        for (i, &tok) in ids[start..].iter().enumerate() {
+            ple.apply(
+                &mut host[i * hcw..(i + 1) * hcw],
+                tok,
+                &ids[..start + i],
+                &mut state.ple[layer],
+            )?;
+        }
+        let res = backend::upload_f32(&device, &host);
+        Ok(res)
+    }
+
+    /// Dense half of one layer, chunked so per-chunk activations stay bounded.
+    #[tracing::instrument(skip_all, fields(layer, tokens = n), err)]
+    fn prefill_dense(
+        &mut self,
+        res: &backend::Tensor<1>,
+        start: usize,
+        n: usize,
+        state: &mut TrunkState,
+        layer: usize,
+    ) -> Result<(backend::Tensor<1>, backend::Tensor<1>), String> {
+        let device = backend::vulkan_device();
+        let ne = self.hp.n_embd;
+        let hc = self.hp.hc;
+        let mut moe_in = backend::alloc_f32(&device, n * ne);
+        let mut inject2 = backend::alloc_f32(&device, n * hc);
+        let mut off = 0usize;
+        while off < n {
+            let count = PREFILL_CHUNK.min(n - off);
+            let (ffn_dst, ffn_inject) =
+                self.prefill_dense_chunk(res, state, layer, start, off, count)?;
+            moe_in = backend::copy_f32(ffn_dst, 0, moe_in, off * ne, count * ne);
+            inject2 = backend::copy_f32(ffn_inject, 0, inject2, off * hc, count * hc);
+            off += count;
+        }
+        Ok((moe_in, inject2))
+    }
+
+    /// Mix -> mixer -> combine -> ffn mix for one chunk of one layer.
+    #[allow(clippy::too_many_arguments)]
+    #[tracing::instrument(skip_all, fields(layer, start, off, count), err)]
+    fn prefill_dense_chunk(
+        &mut self,
+        res: &backend::Tensor<1>,
+        state: &mut TrunkState,
+        layer: usize,
+        start: usize,
+        off: usize,
+        count: usize,
+    ) -> Result<(backend::Tensor<1>, backend::Tensor<1>), String> {
+        let hp = self.hp.clone();
+        let hcw = hp.hc * hp.n_embd;
+        let res_chunk = res.clone().narrow(0, off * hcw, count * hcw);
+        let (attn_dst, attn_inject) =
+            mix_tensor_batch(&res_chunk, &self.hc_attn[layer], &mut self.dense, count)?;
+        let attn_inject = attn_inject.expect("a block mixer has inject rows");
+        let sub = self.prefill_mixer(&attn_dst, state, layer, start + off, count)?;
+        let _ = combine_prefill(
+            res_chunk,
+            sub,
+            attn_inject,
+            count,
+            hp.hc,
+            hp.n_embd,
+            1.0 / hp.hc as f32,
+        );
+        let res_chunk = res.clone().narrow(0, off * hcw, count * hcw);
+        let (ffn_dst, ffn_inject) =
+            mix_tensor_batch(&res_chunk, &self.hc_ffn[layer], &mut self.dense, count)?;
+        let ffn_inject = ffn_inject.expect("a block mixer has inject rows");
+        Ok((ffn_dst, ffn_inject))
+    }
+
+    /// One layer's mixer over a chunk: gated delta net or full attention.
+    #[tracing::instrument(skip_all, fields(layer, pos, count), err)]
+    fn prefill_mixer(
+        &mut self,
+        attn_dst: &backend::Tensor<1>,
+        state: &mut TrunkState,
+        layer: usize,
+        pos: usize,
+        count: usize,
+    ) -> Result<backend::Tensor<1>, String> {
+        let hp = self.hp.clone();
+        if hp.recurrent[layer] {
+            let w = self.gdn[layer]
+                .as_ref()
+                .expect("a recurrent layer has its weights");
+            let st = state.gdn[layer]
+                .as_mut()
+                .expect("a recurrent layer has its state");
+            gdn_prefill(
+                attn_dst,
+                w,
+                st,
+                pos,
+                count,
+                GateAct::Sigmoid,
+                &mut self.dense,
+            )
+        } else {
+            let w = self.attn[layer]
+                .as_ref()
+                .expect("an attention layer has its weights");
+            if let Some(ix) = &self.indexer[layer] {
+                indexer_prefill(
+                    ix,
+                    attn_dst,
+                    &mut state.idx_k[layer],
+                    &mut state.idx_k_dev[layer],
+                    &mut state.idx_pos[layer],
+                    pos,
+                    count,
+                    &hp,
+                    &mut self.dense,
+                )?;
+            }
+            attention_prefill(
+                attn_dst,
+                w,
+                &mut state.kv[layer],
+                &hp,
+                pos,
+                count,
+                &mut self.dense,
+                &mut self.attn_scratch,
+            )
+        }
     }
 
     /// Whether the batched prefill path can run a cold prompt of `tokens`:
@@ -919,9 +1009,25 @@ impl Trunk {
     }
 }
 
+/// Combine a sublayer output over the widened residual, instrumented as its own stage.
+#[tracing::instrument(skip_all, fields(count), level = "debug")]
+fn combine_prefill(
+    res: backend::Tensor<1>,
+    sub: backend::Tensor<1>,
+    inject: backend::Tensor<1>,
+    count: usize,
+    hc: usize,
+    ne: usize,
+    inv_hc: f32,
+) -> backend::Tensor<1> {
+    let out = backend::hc_combine_batch(res, sub, inject, count, hc, ne, inv_hc);
+    out
+}
+
 /// Batched prefill attention: projections at chunk width, batched norm/RoPE,
 /// a chunk KV store into the paged cache, cubek prefill attention over the
 /// whole causal prefix and the gated output projection.
+#[tracing::instrument(skip_all, fields(start, count), err)]
 fn attention_prefill(
     x_t: &backend::Tensor<1>,
     w: &AttnWeights,
@@ -1021,12 +1127,14 @@ fn attention_prefill(
     )?;
     let gated = backend::alloc_f32(&device, count * q_rows);
     let gated = backend::attn_gate_batch(raw, qg, gated, count, hp.n_head, hp.head_dim);
-    Ok(dense.matmul_q(&device, &w.out, &gated, None, ne, q_rows, count))
+    let out = dense.matmul_q(&device, &w.out, &gated, None, ne, q_rows, count);
+    Ok(out)
 }
 
 /// Batched indexer bookkeeping while every token is attended: projects the
 /// chunk's raw keys and appends them to the device buffer and position list.
 #[allow(clippy::too_many_arguments)]
+#[tracing::instrument(skip_all, fields(start, count), err)]
 fn indexer_prefill(
     ix: &IndexerWeights,
     x_t: &backend::Tensor<1>,

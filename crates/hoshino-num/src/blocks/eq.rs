@@ -259,6 +259,138 @@ pub fn eq_slice_dot(
     total * scale
 }
 
+/// One 32-weight slice of an Elastic block, dotted with four Q8 activation
+/// rows at once. Each decoded weight is reused across the tile instead of
+/// being unpacked per token, and every row is scaled by its own Q8 block scale.
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub fn eq_slice_dot4(
+    w: &[u32],
+    tab: &[u32],
+    base: usize,
+    si: usize,
+    y: &[Vector<i32, Const<4>>],
+    ys: &[f32],
+    xb0: usize,
+    xb1: usize,
+    xb2: usize,
+    xb3: usize,
+    kind: u32,
+) -> (f32, f32, f32, f32) {
+    let mut planes = 4usize;
+    if kind == 10101u32 {
+        planes = 1usize;
+    } else if kind == 10102u32 || kind == 10106u32 {
+        planes = 2usize;
+    } else if kind == 10103u32 {
+        planes = 3usize;
+    }
+    let residual = kind == 10106u32 || kind == 10108u32;
+    let init_bytes = (10usize * planes).div_ceil(8usize);
+    let words_off = 1usize + init_bytes;
+    let vec0 = xb0 / 4usize;
+    let vec1 = xb1 / 4usize;
+    let vec2 = xb2 / 4usize;
+    let vec3 = xb3 / 4usize;
+    let mut acc0 = 0i32;
+    let mut acc1 = 0i32;
+    let mut acc2 = 0i32;
+    let mut acc3 = 0i32;
+    let mut k = 0usize;
+    while k < planes {
+        let bit = 10usize * k;
+        let fword = word_at(w, base + 1usize + bit / 8usize);
+        let init_plane = (fword >> u32::cast_from(bit % 8usize)) & 0x3ffu32;
+        let plane = base + words_off + 32usize * k;
+        let wg = word_at(w, plane + si * 4usize);
+        let carry = if si == 0usize {
+            init_plane
+        } else {
+            word_at(w, plane + (si - 1usize) * 4usize) & 0x3ffu32
+        };
+        let mut lane0 = 0i32;
+        let mut lane1 = 0i32;
+        let mut lane2 = 0i32;
+        let mut lane3 = 0i32;
+        let mut q = 0usize;
+        while q < 8usize {
+            let shift = 28usize - 4usize * q;
+            let raw = if q >= 3usize {
+                (wg >> u32::cast_from(shift)) & 0x3fffu32
+            } else {
+                let low = wg >> u32::cast_from(shift);
+                let high = carry << u32::cast_from(32usize - shift);
+                (low | high) & 0x3fffu32
+            };
+            let sgn = raw >> 10u32;
+            let lo = raw & 0x3ffu32;
+            let h = (lo * 0x9e37_79b1u32) >> 21u32;
+            let perm = (h >> 9u32) & 3u32;
+            let idx = (h & 511u32) as usize;
+            #[unroll]
+            for jj in 0..4usize {
+                let perm_j = jj ^ (perm as usize);
+                let v = eq_base_byte(tab, idx * 4usize + perm_j);
+                let signed = if ((sgn >> u32::cast_from(jj)) & 1u32) != 0u32 {
+                    -v
+                } else {
+                    v
+                };
+                lane0 += signed * y[vec0 + q].extract(jj);
+                lane1 += signed * y[vec1 + q].extract(jj);
+                lane2 += signed * y[vec2 + q].extract(jj);
+                lane3 += signed * y[vec3 + q].extract(jj);
+            }
+            q += 1usize;
+        }
+        acc0 = acc0 * 2i32 + lane0;
+        acc1 = acc1 * 2i32 + lane1;
+        acc2 = acc2 * 2i32 + lane2;
+        acc3 = acc3 * 2i32 + lane3;
+        k += 1usize;
+    }
+    let scale = eq_scale(word_at(w, base) & 0xFFu32);
+    let mut t0 = f32::cast_from(acc0);
+    let mut t1 = f32::cast_from(acc1);
+    let mut t2 = f32::cast_from(acc2);
+    let mut t3 = f32::cast_from(acc3);
+    if residual {
+        let at = 1usize + init_bytes + 32usize * planes;
+        let rel = eq_scale(word_at(w, base + at) & 0xFFu32) * 0.0625f32;
+        let mut res0 = 0i32;
+        let mut res1 = 0i32;
+        let mut res2 = 0i32;
+        let mut res3 = 0i32;
+        #[unroll]
+        for m in 0..32usize {
+            let word = word_at(w, base + at + 1usize + 16usize * si + m / 2usize);
+            let byte = (word >> u32::cast_from((m % 2usize) * 8usize)) & 0xFFu32;
+            let nib = if m % 2usize == 0usize {
+                byte & 0xfu32
+            } else {
+                byte >> 4u32
+            };
+            let qv = 2i32 * i32::cast_from(nib) - 15i32;
+            let qi = m / 4usize;
+            let qj = m % 4usize;
+            res0 += qv * y[vec0 + qi].extract(qj);
+            res1 += qv * y[vec1 + qi].extract(qj);
+            res2 += qv * y[vec2 + qi].extract(qj);
+            res3 += qv * y[vec3 + qi].extract(qj);
+        }
+        t0 += rel * f32::cast_from(res0);
+        t1 += rel * f32::cast_from(res1);
+        t2 += rel * f32::cast_from(res2);
+        t3 += rel * f32::cast_from(res3);
+    }
+    (
+        t0 * scale * ys[xb0 / 32usize],
+        t1 * scale * ys[xb1 / 32usize],
+        t2 * scale * ys[xb2 / 32usize],
+        t3 * scale * ys[xb3 / 32usize],
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

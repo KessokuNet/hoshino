@@ -1,6 +1,8 @@
 pub mod attention;
 pub mod backend;
 pub mod dory;
+mod eq_fma;
+mod eq_group_fma;
 mod gdn;
 pub mod hadamard;
 mod kq_fma;
@@ -8,6 +10,16 @@ mod lfm3;
 pub mod ops;
 pub mod quant;
 pub use ops::Ops;
+
+/// Whether the big-tile Elastic prefill GEMM covers this shape.
+pub fn eq_fma_covers(out_dim: usize, in_dim: usize) -> bool {
+    eq_fma::covers(out_dim, in_dim)
+}
+
+/// Whether the all-experts EQ1 prefill GEMM covers this shape.
+pub fn eq1_group_fma_covers(out_dim: usize, in_dim: usize) -> bool {
+    eq_group_fma::covers(out_dim, in_dim)
+}
 
 pub fn probe_client() -> cubecl_runtime::client::Client {
     use cubecl_runtime::runtime::Runtime as RuntimeTrait;

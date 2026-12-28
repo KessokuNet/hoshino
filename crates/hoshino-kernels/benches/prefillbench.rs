@@ -1,5 +1,5 @@
 //! Prefill GEMM throughput probe at qwen4exp shapes.
-//! `cargo bench -p hoshino-kernels --bench prefillbench`
+//! `just bench-kernels`
 use criterion::{Criterion, criterion_group, criterion_main};
 use hoshino_kernels::ops::Ops;
 use hoshino_num::QuantFormat;

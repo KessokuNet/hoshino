@@ -42,10 +42,9 @@ pub struct ExpertGroup {
     rows: usize,
     cols: usize,
     row_bytes: usize,
-    /// One f32 per stored expert, or one for the whole tensor. Empty if absent.
-    tensor_scale: Vec<f32>,
-    /// f16 row scales, stored-row major. Empty if absent.
-    row_scale: Vec<f32>,
+    /// Effective row scale per stored expert (`tensor_scale * row_scale`),
+    /// laid out stored-expert major. Empty if the tensor has no companions.
+    scales: Vec<f32>,
 }
 
 impl ExpertGroup {
@@ -89,6 +88,44 @@ impl ExpertGroup {
         row_bytes: usize,
     ) -> Result<Self, String> {
         let (tensor_scale, row_scale) = crate::arch::scale::companions(file, &info.name)?;
+        let stored = row_of.iter().filter(|r| r.is_some()).count();
+        let scales = if tensor_scale.is_empty() && row_scale.is_empty() {
+            Vec::new()
+        } else {
+            if tensor_scale.len() > 1 && tensor_scale.len() != stored {
+                return Err(format!(
+                    "{} has {} tensor scales for {stored} stored experts",
+                    info.name,
+                    tensor_scale.len()
+                ));
+            }
+            if !row_scale.is_empty() && row_scale.len() < stored * rows {
+                return Err(format!(
+                    "{} has {} row scales, stored experts need {}",
+                    info.name,
+                    row_scale.len(),
+                    stored * rows
+                ));
+            }
+            let mut v = Vec::with_capacity(stored * rows);
+            for s in 0..stored {
+                let ts = match tensor_scale.as_slice() {
+                    [] => 1.0,
+                    [one] => *one,
+                    all => all[s],
+                };
+                let base = s * rows;
+                for r in 0..rows {
+                    let rs = if row_scale.is_empty() {
+                        1.0
+                    } else {
+                        row_scale[base + r]
+                    };
+                    v.push(ts * rs);
+                }
+            }
+            v
+        };
         Ok(Self {
             map: file.map_at(info.offset, info.size)?,
             row_of,
@@ -96,8 +133,7 @@ impl ExpertGroup {
             rows,
             cols,
             row_bytes,
-            tensor_scale,
-            row_scale,
+            scales,
         })
     }
 
@@ -113,34 +149,39 @@ impl ExpertGroup {
             .bytes(expert)
             .ok_or_else(|| format!("expert {expert} is not in this group"))?;
         let mut out = hoshino_num::dequant_row(self.kind, bytes, self.rows * self.cols)?;
-        let s = if self.tensor_scale.len() == 1 {
-            self.tensor_scale[0]
-        } else {
-            self.tensor_scale.get(stored).copied().unwrap_or(1.0)
-        };
-        if self.row_scale.is_empty() {
-            if s != 1.0 {
-                for v in &mut out {
-                    *v *= s;
-                }
-            }
+        if self.scales.is_empty() {
             return Ok(out);
         }
         let base = stored * self.rows;
-        if base + self.rows > self.row_scale.len() {
+        if base + self.rows > self.scales.len() {
             return Err(format!(
                 "expert {expert} needs {} row scales, the tensor has {}",
                 base + self.rows,
-                self.row_scale.len()
+                self.scales.len()
             ));
         }
         for r in 0..self.rows {
-            let m = s * self.row_scale[base + r];
-            for v in &mut out[r * self.cols..(r + 1) * self.cols] {
-                *v *= m;
+            let m = self.scales[base + r];
+            if m != 1.0 {
+                for v in &mut out[r * self.cols..(r + 1) * self.cols] {
+                    *v *= m;
+                }
             }
         }
         Ok(out)
+    }
+
+    /// Effective row scales per stored expert, stored-expert major, or empty
+    /// when the tensor has no companions.
+    pub fn scales(&self) -> &[f32] {
+        &self.scales
+    }
+
+    /// First index of `expert`'s rows in [`scales`](Self::scales), or `None`
+    /// when the group is unscaled or the expert lives in the other half.
+    pub fn scale_offset(&self, expert: usize) -> Option<usize> {
+        let stored = (*self.row_of.get(expert)?)?;
+        (!self.scales.is_empty()).then_some(stored * self.rows)
     }
 
     pub fn kind(&self) -> u32 {
@@ -151,11 +192,7 @@ impl ExpertGroup {
     /// (`row_of[e] == Some(e)`, no split-codec map): expert `e`'s slice is at
     /// `e * rows * row_bytes`, so one write stages the whole bank.
     pub fn whole_slab(&self) -> Option<&[u8]> {
-        let identity = self
-            .row_of
-            .iter()
-            .enumerate()
-            .all(|(e, r)| *r == Some(e));
+        let identity = self.row_of.iter().enumerate().all(|(e, r)| *r == Some(e));
         identity.then(|| self.map.as_slice())
     }
 
