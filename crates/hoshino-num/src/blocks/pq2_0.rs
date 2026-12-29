@@ -20,7 +20,7 @@
 
 use cubecl::prelude::*;
 
-use crate::cube::{f16_word_at, word_at};
+use crate::cube::{f16_word_at, q8_i32, word_at};
 use crate::floats::f16_at;
 
 pub const PQ2_0_BLOCK_BYTES: usize = 34;
@@ -84,7 +84,7 @@ impl Pq2Slice {
     /// product of the two scales with the integer sum.
     pub fn dot_q8(
         &self,
-        y: &[Vector<i32, Const<4>>],
+        y: &[u32],
         ys: &[f32],
         xbase: usize,
         sbase: usize,
@@ -119,7 +119,7 @@ fn store_pq2_word(word: u32, out: &mut [f32], base: usize, d: f32) {
 
 /// Integer dot of one word (16 codes) against 16 activation lanes.
 #[cube]
-fn pq2_word_dot(word: u32, y: &[Vector<i32, Const<4>>], base: usize) -> i32 {
+fn pq2_word_dot(word: u32, y: &[u32], base: usize) -> i32 {
     let mut acc = 0i32;
     #[unroll]
     for b in 0..4usize {
@@ -134,7 +134,7 @@ fn pq2_word_dot(word: u32, y: &[Vector<i32, Const<4>>], base: usize) -> i32 {
 /// Low bits of the four slots sit on mask `0x55`. High bits are shifted onto
 /// the same lanes. `pos` / `neg` / `both` are those lanes, not unpacked weights.
 #[cube]
-fn pq2_byte_dot(byte: u32, v: Vector<i32, Const<4>>) -> i32 {
+fn pq2_byte_dot(byte: u32, v: u32) -> i32 {
     let lo = byte & 0x55u32;
     let hi = (byte >> 1u32) & 0x55u32;
     let pos = hi & (lo ^ 0x55u32);
@@ -144,7 +144,7 @@ fn pq2_byte_dot(byte: u32, v: Vector<i32, Const<4>>) -> i32 {
     #[unroll]
     for k in 0..4usize {
         let sh = u32::cast_from(k * 2usize);
-        let a = v.extract(k);
+        let a = q8_i32(v, k);
         let p = i32::cast_from((pos >> sh) & 1u32);
         let n = i32::cast_from((neg >> sh) & 1u32);
         let t = i32::cast_from((both >> sh) & 1u32);

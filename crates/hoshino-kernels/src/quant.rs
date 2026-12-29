@@ -572,6 +572,7 @@ mod tests {
             (hoshino_num::QuantFormat::IQ3_XXS, 98, 256),
             (hoshino_num::QuantFormat::IQ3_S, 110, 256),
             (hoshino_num::QuantFormat::IQ1_S, 50, 256),
+            (hoshino_num::QuantFormat::IQ1_M, 56, 256),
             (hoshino_num::QuantFormat::IQ4_XS, 136, 256),
             (hoshino_num::QuantFormat::IQ4_NL, 18, 32),
         ];
@@ -587,6 +588,11 @@ mod tests {
                     }
                     let scale = hoshino_num::f32_to_f16(0.5).to_le_bytes();
                     blk[0..2].copy_from_slice(&scale);
+                    if fmt == hoshino_num::QuantFormat::IQ1_M {
+                        for s in 0..4usize {
+                            blk[48 + s * 2..50 + s * 2].copy_from_slice(&scale);
+                        }
+                    }
                     rows.extend_from_slice(&blk);
                 }
             }
@@ -692,6 +698,7 @@ mod tests {
             (hoshino_num::QuantFormat::IQ3_XXS, 98),
             (hoshino_num::QuantFormat::IQ3_S, 110),
             (hoshino_num::QuantFormat::IQ1_S, 50),
+            (hoshino_num::QuantFormat::IQ1_M, 56),
             (hoshino_num::QuantFormat::IQ4_XS, 136),
             (hoshino_num::QuantFormat::BF16, 0),
         ];
@@ -717,6 +724,11 @@ mod tests {
                         }
                         let scale = hoshino_num::f32_to_f16(0.5).to_le_bytes();
                         blk[0..2].copy_from_slice(&scale);
+                        if fmt == hoshino_num::QuantFormat::IQ1_M {
+                            for s in 0..4usize {
+                                blk[48 + s * 2..50 + s * 2].copy_from_slice(&scale);
+                            }
+                        }
                         rows.extend_from_slice(&blk);
                     }
                 }
@@ -814,6 +826,7 @@ mod tests {
             (hoshino_num::QuantFormat::IQ3_XXS, 98),
             (hoshino_num::QuantFormat::IQ3_S, 110),
             (hoshino_num::QuantFormat::IQ1_S, 50),
+            (hoshino_num::QuantFormat::IQ1_M, 56),
             (hoshino_num::QuantFormat::IQ4_XS, 136),
         ];
         let out_dim = 9usize;
@@ -832,6 +845,11 @@ mod tests {
                     }
                     let scale = hoshino_num::f32_to_f16(0.5).to_le_bytes();
                     blk[0..2].copy_from_slice(&scale);
+                    if fmt == hoshino_num::QuantFormat::IQ1_M {
+                        for s in 0..4usize {
+                            blk[48 + s * 2..50 + s * 2].copy_from_slice(&scale);
+                        }
+                    }
                     w.extend_from_slice(&blk);
                 }
             }

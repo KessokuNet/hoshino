@@ -882,7 +882,7 @@ pub fn moe_ffn_device(
     let _ls = tracing::trace_span!("moe_launch").entered();
     tracing::trace_span!("moe_flush").in_scope(|| arena.flush_pending(&pending));
     let n_exp = resolved.len();
-    let iq_kind = |k: u32| matches!(k, 16 | 17 | 18 | 19 | 21 | 22 | 23);
+    let iq_kind = |k: u32| matches!(k, 16 | 17 | 18 | 19 | 21 | 22 | 23 | 29);
     let batched = n_exp > 0
         && arena.single_chunk().is_some()
         && resolved.iter().all(|r| {
@@ -1039,7 +1039,7 @@ fn prefill_expert_projection(
     by_pair: u32,
     n_used: usize,
 ) -> Result<(), String> {
-    let is_iq = matches!(kind, 16 | 17 | 18 | 19 | 21 | 22 | 23);
+    let is_iq = matches!(kind, 16 | 17 | 18 | 19 | 21 | 22 | 23 | 29);
     let is_eq = (10101..=10108).contains(&kind);
     if kind != 12 && !is_iq && !is_eq {
         return Err(format!(

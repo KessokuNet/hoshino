@@ -90,6 +90,7 @@ pub mod ggml {
     pub const IQ2_XS: u32 = 17;
     pub const IQ3_XXS: u32 = 18;
     pub const IQ1_S: u32 = 19;
+    pub const IQ1_M: u32 = 29;
     pub const IQ3_S: u32 = 21;
     pub const IQ2_S: u32 = 22;
     pub const IQ4_XS: u32 = 23;
@@ -116,6 +117,7 @@ pub fn elems_per_block(kind: u32) -> Option<usize> {
         | ggml::IQ3_XXS
         | ggml::IQ3_S
         | ggml::IQ1_S
+        | ggml::IQ1_M
         | ggml::IQ4_XS => Some(QK_IQ),
         ggml::Q4_K | ggml::Q5_K | ggml::Q6_K => Some(QK_K),
         _ => None,
@@ -154,6 +156,7 @@ pub fn block_bytes(kind: u32) -> Option<usize> {
         ggml::IQ3_XXS => Some(IQ3_XXS_BLOCK_BYTES),
         ggml::IQ3_S => Some(IQ3_S_BLOCK_BYTES),
         ggml::IQ1_S => Some(IQ1_S_BLOCK_BYTES),
+        ggml::IQ1_M => Some(IQ1_M_BLOCK_BYTES),
         ggml::IQ4_XS => Some(IQ4_XS_BLOCK_BYTES),
         ggml::Q4_K => Some(Q4_K_BLOCK_BYTES),
         ggml::Q5_K => Some(Q5_K_BLOCK_BYTES),
@@ -333,6 +336,7 @@ pub fn dequant_row(kind: u32, bytes: &[u8], in_dim: usize) -> Result<Vec<f32>, S
         }
         ggml::IQ3_S => dequant_blocks(bytes, &mut out, QK_IQ, IQ3_S_BLOCK_BYTES, dequant_iq3_s),
         ggml::IQ1_S => dequant_blocks(bytes, &mut out, QK_IQ, IQ1_S_BLOCK_BYTES, dequant_iq1_s),
+        ggml::IQ1_M => dequant_blocks(bytes, &mut out, QK_IQ, IQ1_M_BLOCK_BYTES, dequant_iq1_m),
         ggml::IQ4_XS => dequant_blocks(bytes, &mut out, QK_IQ, IQ4_XS_BLOCK_BYTES, dequant_iq4_xs),
         ggml::Q4_K => {
             for (i, c) in bytes[..need].chunks_exact(Q4_K_BLOCK_BYTES).enumerate() {
@@ -427,6 +431,7 @@ fn block_decoder(kind: u32) -> Option<(usize, usize, fn(&[u8], &mut [f32]))> {
         ggml::IQ3_XXS => (QK_IQ, IQ3_XXS_BLOCK_BYTES, dequant_iq3_xxs),
         ggml::IQ3_S => (QK_IQ, IQ3_S_BLOCK_BYTES, dequant_iq3_s),
         ggml::IQ1_S => (QK_IQ, IQ1_S_BLOCK_BYTES, dequant_iq1_s),
+        ggml::IQ1_M => (QK_IQ, IQ1_M_BLOCK_BYTES, dequant_iq1_m),
         ggml::IQ4_XS => (QK_IQ, IQ4_XS_BLOCK_BYTES, dequant_iq4_xs),
         ggml::Q4_K => (QK_K, Q4_K_BLOCK_BYTES, dequant_q4_k),
         ggml::Q5_K => (QK_K, Q5_K_BLOCK_BYTES, dequant_q5_k),

@@ -12,7 +12,7 @@
 
 use crate::blocks::{
     EQ1_BLOCK_BYTES, EQ2_BLOCK_BYTES, EQ3_BLOCK_BYTES, EQ4_BLOCK_BYTES, EQ6_BLOCK_BYTES,
-    EQ8_BLOCK_BYTES, IQ1_S_BLOCK_BYTES, IQ2_S_BLOCK_BYTES, IQ2_XS_BLOCK_BYTES, IQ2_XXS_BLOCK_BYTES,
+    EQ8_BLOCK_BYTES, IQ1_S_BLOCK_BYTES, IQ1_M_BLOCK_BYTES, IQ2_S_BLOCK_BYTES, IQ2_XS_BLOCK_BYTES, IQ2_XXS_BLOCK_BYTES,
     IQ3_S_BLOCK_BYTES, IQ3_XXS_BLOCK_BYTES, IQ4_NL_BLOCK_BYTES, IQ4_XS_BLOCK_BYTES,
     P5_1_BLOCK_BYTES, PQ2_0_BLOCK_BYTES, PQ2_0M_BLOCK_BYTES, Q2_0_BLOCK_BYTES, Q4_0_BLOCK_BYTES,
     Q4_K_BLOCK_BYTES, Q5_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, Q8_0_BLOCK_BYTES, QK_EQ, QK_IQ, QK_K,
@@ -66,6 +66,7 @@ impl QuantFormat {
     pub const IQ3_XXS: Self = Self::new(ggml::IQ3_XXS, "IQ3_XXS", QK_IQ, IQ3_XXS_BLOCK_BYTES);
     pub const IQ3_S: Self = Self::new(ggml::IQ3_S, "IQ3_S", QK_IQ, IQ3_S_BLOCK_BYTES);
     pub const IQ1_S: Self = Self::new(ggml::IQ1_S, "IQ1_S", QK_IQ, IQ1_S_BLOCK_BYTES);
+    pub const IQ1_M: Self = Self::new(ggml::IQ1_M, "IQ1_M", QK_IQ, IQ1_M_BLOCK_BYTES);
     pub const IQ4_XS: Self = Self::new(ggml::IQ4_XS, "IQ4_XS", QK_IQ, IQ4_XS_BLOCK_BYTES);
     /// KV-cache codec. Absent from [`Self::from_kind`]: a model weight of this
     /// type is not a matvec the kernels can run.
@@ -115,6 +116,7 @@ impl QuantFormat {
             ggml::IQ3_XXS => Some(Self::IQ3_XXS),
             ggml::IQ3_S => Some(Self::IQ3_S),
             ggml::IQ1_S => Some(Self::IQ1_S),
+            ggml::IQ1_M => Some(Self::IQ1_M),
             ggml::IQ4_XS => Some(Self::IQ4_XS),
             _ => None,
         }

@@ -81,7 +81,7 @@ pub fn t3_slice_dot(
     w: &[u32],
     base: usize,
     si: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     xbase: usize,
 ) -> f32 {
     let sub = si / 4usize;

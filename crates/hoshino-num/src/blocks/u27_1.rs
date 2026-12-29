@@ -10,7 +10,7 @@
 
 use cubecl::prelude::*;
 
-use crate::cube::{f16_word_at, word_at};
+use crate::cube::{f16_word_at, q8_i32, word_at};
 use crate::floats::f16_at;
 
 /// Weights per U27_1 block.
@@ -89,7 +89,7 @@ pub fn ternary_chunk_dot(
     x1: u32,
     qh: u32,
     pair: u32,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     xbase: usize,
 ) -> i32 {
     let vec0 = xbase / 4usize;
@@ -100,24 +100,24 @@ pub fn ternary_chunk_dot(
         #[unroll]
         for l in 0..4usize {
             let byte = (w_word >> u32::cast_from(l * 8usize)) & 0xFFu32;
-            acc += trit(byte, u32::cast_from(i)) * v.extract(l);
+            acc += trit(byte, u32::cast_from(i)) * q8_i32(v, l);
         }
     }
     let v5 = y[vec0 + 5usize];
     #[unroll]
     for l in 0..4usize {
-        acc += trit(x0, u32::cast_from(l)) * v5.extract(l);
+        acc += trit(x0, u32::cast_from(l)) * q8_i32(v5, l);
     }
     let v6 = y[vec0 + 6usize];
     #[unroll]
     for l in 0..4usize {
-        acc += trit(x1, u32::cast_from(l)) * v6.extract(l);
+        acc += trit(x1, u32::cast_from(l)) * q8_i32(v6, l);
     }
     let v7 = y[vec0 + 7usize];
-    acc += trit(x0, 4u32) * v7.extract(0usize);
-    acc += trit(x1, 4u32) * v7.extract(1usize);
-    acc += trit(qh, pair) * v7.extract(2usize);
-    acc += trit(qh, pair + 1u32) * v7.extract(3usize);
+    acc += trit(x0, 4u32) * q8_i32(v7, 0usize);
+    acc += trit(x1, 4u32) * q8_i32(v7, 1usize);
+    acc += trit(qh, pair) * q8_i32(v7, 2usize);
+    acc += trit(qh, pair + 1u32) * q8_i32(v7, 3usize);
     acc
 }
 
@@ -129,7 +129,7 @@ pub fn ternary_part_dot(
     qh_off: usize,
     qs_off: usize,
     si: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     xbase: usize,
 ) -> i32 {
     let qh_at = base + qh_off + si / 2usize;
@@ -157,7 +157,7 @@ pub fn u27_slice_dot(
     w: &[u32],
     base: usize,
     si: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     xbase: usize,
 ) -> f32 {
     let d = f16_word_at(w, base);

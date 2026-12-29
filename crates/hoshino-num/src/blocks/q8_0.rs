@@ -58,20 +58,13 @@ impl Q8_0Word {
     /// (`y` int8 values in `i32`, `ys` per-32-element block scales).
     pub fn dot_q8(
         &self,
-        y: &[Vector<i32, Const<4>>],
+        y: &[u32],
         ys: &[f32],
         xbase: usize,
         sbase: usize,
     ) -> f32 {
         let off = (xbase + usize::cast_from(self.off)) / 4usize;
-        let v = y[off];
-        let mut s1 = 0i32;
-        #[unroll]
-        for k in 0..4usize {
-            let q = i32::cast_from((self.q >> u32::cast_from(k * 8usize)) & 0xFFu32);
-            let qs = if q >= 128i32 { q - 256i32 } else { q };
-            s1 += qs * v.extract(k);
-        }
+        let s1 = dp4a(i32::cast_from(self.q), i32::cast_from(y[off]), 0i32);
         ys[sbase + usize::cast_from(self.off) / 32usize] * self.d * f32::cast_from(s1)
     }
 }

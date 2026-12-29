@@ -7,7 +7,7 @@
 
 use cubecl::prelude::*;
 
-use crate::cube::{f16_word_at, word_at};
+use crate::cube::{f16_bits_to_f32, f16_word_at, q8_f32, word_at};
 
 #[cube]
 fn iq_byte(w: &[u32], off: usize) -> u32 {
@@ -40,7 +40,7 @@ pub fn iq2_xxs_chunk(
     w: &[u32],
     base: usize,
     chunk: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     ys: &[f32],
     xbase: usize,
     grid: &[u32],
@@ -65,7 +65,7 @@ pub fn iq2_xxs_chunk(
             let byte = (lo >> u32::cast_from(e * 8usize)) & 0xFFu32;
             let sgn =
                 f32::reinterpret(0x3F80_0000u32 | (((s >> u32::cast_from(e)) & 1u32) << 31u32));
-            acc += f32::cast_from(byte) * sgn * f32::cast_from(v0.extract(e));
+            acc += f32::cast_from(byte) * sgn * q8_f32(v0, e);
         }
         let v1 = y[yb + l * 2usize + 1usize];
         #[unroll]
@@ -74,7 +74,7 @@ pub fn iq2_xxs_chunk(
             let sgn = f32::reinterpret(
                 0x3F80_0000u32 | (((s >> u32::cast_from(e + 4usize)) & 1u32) << 31u32),
             );
-            acc += f32::cast_from(byte) * sgn * f32::cast_from(v1.extract(e));
+            acc += f32::cast_from(byte) * sgn * q8_f32(v1, e);
         }
     }
     ys[xbase / 32usize] * db * acc
@@ -85,7 +85,7 @@ pub fn iq2_xs_chunk(
     w: &[u32],
     base: usize,
     chunk: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     ys: &[f32],
     xbase: usize,
     grid: &[u32],
@@ -115,7 +115,7 @@ pub fn iq2_xs_chunk(
             } else {
                 1.0f32
             };
-            acc += db * f32::cast_from(byte) * sgn * f32::cast_from(v0.extract(e));
+            acc += db * f32::cast_from(byte) * sgn * q8_f32(v0, e);
         }
         let v1 = y[yb + l * 2usize + 1usize];
         #[unroll]
@@ -126,7 +126,7 @@ pub fn iq2_xs_chunk(
             } else {
                 1.0f32
             };
-            acc += db * f32::cast_from(byte) * sgn * f32::cast_from(v1.extract(e));
+            acc += db * f32::cast_from(byte) * sgn * q8_f32(v1, e);
         }
     }
     ys[xbase / 32usize] * acc
@@ -137,7 +137,7 @@ pub fn iq2_s_chunk(
     w: &[u32],
     base: usize,
     chunk: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     ys: &[f32],
     xbase: usize,
     grid: &[u32],
@@ -169,7 +169,7 @@ pub fn iq2_s_chunk(
             } else {
                 1.0f32
             };
-            acc += db * f32::cast_from(byte) * sgn * f32::cast_from(v0.extract(e));
+            acc += db * f32::cast_from(byte) * sgn * q8_f32(v0, e);
         }
         let v1 = y[yb + l * 2usize + 1usize];
         #[unroll]
@@ -180,7 +180,7 @@ pub fn iq2_s_chunk(
             } else {
                 1.0f32
             };
-            acc += db * f32::cast_from(byte) * sgn * f32::cast_from(v1.extract(e));
+            acc += db * f32::cast_from(byte) * sgn * q8_f32(v1, e);
         }
     }
     ys[xbase / 32usize] * acc
@@ -191,7 +191,7 @@ pub fn iq3_xxs_chunk(
     w: &[u32],
     base: usize,
     chunk: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     ys: &[f32],
     xbase: usize,
     grid: &[u32],
@@ -227,8 +227,8 @@ pub fn iq3_xxs_chunk(
             } else {
                 1.0f32
             };
-            acc += f32::cast_from(b1) * s1 * f32::cast_from(v0.extract(e))
-                + f32::cast_from(b2) * s2 * f32::cast_from(v1.extract(e));
+            acc += f32::cast_from(b1) * s1 * q8_f32(v0, e)
+                + f32::cast_from(b2) * s2 * q8_f32(v1, e);
         }
     }
     ys[xbase / 32usize] * db * acc
@@ -239,7 +239,7 @@ pub fn iq3_s_chunk(
     w: &[u32],
     base: usize,
     chunk: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     ys: &[f32],
     xbase: usize,
     grid: &[u32],
@@ -284,8 +284,8 @@ pub fn iq3_s_chunk(
             } else {
                 1.0f32
             };
-            acc += f32::cast_from(b1) * s1 * f32::cast_from(v0.extract(e))
-                + f32::cast_from(b2) * s2 * f32::cast_from(v1.extract(e));
+            acc += f32::cast_from(b1) * s1 * q8_f32(v0, e)
+                + f32::cast_from(b2) * s2 * q8_f32(v1, e);
         }
     }
     ys[xbase / 32usize] * db * acc
@@ -296,7 +296,7 @@ pub fn iq1_s_chunk(
     w: &[u32],
     base: usize,
     chunk: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     ys: &[f32],
     xbase: usize,
     grid: &[u32],
@@ -326,7 +326,7 @@ pub fn iq1_s_chunk(
             } else {
                 f32::cast_from(raw)
             };
-            acc += dl * (signed + delta) * f32::cast_from(v0.extract(e));
+            acc += dl * (signed + delta) * q8_f32(v0, e);
         }
         let v1 = y[yb + l * 2usize + 1usize];
         #[unroll]
@@ -337,9 +337,102 @@ pub fn iq1_s_chunk(
             } else {
                 f32::cast_from(raw)
             };
-            acc += dl * (signed + delta) * f32::cast_from(v1.extract(e));
+            acc += dl * (signed + delta) * q8_f32(v1, e);
         }
     }
+    ys[xbase / 32usize] * acc
+}
+
+#[cube]
+fn iq1_m_8(
+    idx: usize,
+    dl: f32,
+    delta: f32,
+    grid: &[u32],
+    y: &[u32],
+    yb: usize,
+    l: usize,
+) -> f32 {
+    let lo = grid[idx * 2usize];
+    let hi = grid[idx * 2usize + 1usize];
+    let v0 = y[yb + l * 2usize];
+    let v1 = y[yb + l * 2usize + 1usize];
+    let mut acc = 0.0f32;
+    #[unroll]
+    for e in 0..4usize {
+        let raw0 = (lo >> u32::cast_from(e * 8usize)) & 0xFFu32;
+        let s0 = if raw0 >= 128u32 {
+            f32::cast_from(raw0) - 256.0f32
+        } else {
+            f32::cast_from(raw0)
+        };
+        acc += dl * (s0 + delta) * q8_f32(v0, e);
+        let raw1 = (hi >> u32::cast_from(e * 8usize)) & 0xFFu32;
+        let s1 = if raw1 >= 128u32 {
+            f32::cast_from(raw1) - 256.0f32
+        } else {
+            f32::cast_from(raw1)
+        };
+        acc += dl * (s1 + delta) * q8_f32(v1, e);
+    }
+    acc
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
+pub fn iq1_m_chunk(
+    w: &[u32],
+    base: usize,
+    chunk: usize,
+    y: &[u32],
+    ys: &[f32],
+    xbase: usize,
+    grid: &[u32],
+) -> f32 {
+    let s0 = word_at(w, base + 48usize);
+    let s1 = word_at(w, base + 52usize);
+    let sc0 = s0 & 0xFFFFu32;
+    let sc1 = s0 >> 16u32;
+    let sc2 = s1 & 0xFFFFu32;
+    let sc3 = s1 >> 16u32;
+    let d_bits = (sc0 >> 12u32)
+        | ((sc1 >> 8u32) & 0x00F0u32)
+        | ((sc2 >> 4u32) & 0x0F00u32)
+        | (sc3 & 0xF000u32);
+    let d = f16_bits_to_f32(d_bits);
+    let sc = if chunk < 2usize {
+        sc0
+    } else if chunk < 4usize {
+        sc1
+    } else if chunk < 6usize {
+        sc2
+    } else {
+        sc3
+    };
+    let sh = if chunk % 2usize == 0usize {
+        0u32
+    } else {
+        6u32
+    };
+    let dl1 = d * (2.0f32 * f32::cast_from((sc >> sh) & 7u32) + 1.0f32);
+    let dl2 = d * (2.0f32 * f32::cast_from((sc >> (sh + 3u32)) & 7u32) + 1.0f32);
+    let qw = word_at(w, base + chunk * 4usize);
+    let qh = word_at(w, base + 32usize + chunk * 2usize);
+    let h0 = qh & 0xFFu32;
+    let h1 = (qh >> 8u32) & 0xFFu32;
+    let idx0 = usize::cast_from((qw & 0xFFu32) | ((h0 << 8u32) & 0x700u32));
+    let idx1 = usize::cast_from(((qw >> 8u32) & 0xFFu32) | ((h0 << 4u32) & 0x700u32));
+    let idx2 = usize::cast_from(((qw >> 16u32) & 0xFFu32) | ((h1 << 8u32) & 0x700u32));
+    let idx3 = usize::cast_from((qw >> 24u32) | ((h1 << 4u32) & 0x700u32));
+    let d0 = if (h0 & 0x08u32) != 0u32 { -0.125f32 } else { 0.125f32 };
+    let d1 = if (h0 & 0x80u32) != 0u32 { -0.125f32 } else { 0.125f32 };
+    let d2 = if (h1 & 0x08u32) != 0u32 { -0.125f32 } else { 0.125f32 };
+    let d3 = if (h1 & 0x80u32) != 0u32 { -0.125f32 } else { 0.125f32 };
+    let yb = xbase / 4usize;
+    let acc = iq1_m_8(idx0, dl1, d0, grid, y, yb, 0usize)
+        + iq1_m_8(idx1, dl1, d1, grid, y, yb, 1usize)
+        + iq1_m_8(idx2, dl2, d2, grid, y, yb, 2usize)
+        + iq1_m_8(idx3, dl2, d3, grid, y, yb, 3usize);
     ys[xbase / 32usize] * acc
 }
 
@@ -348,7 +441,7 @@ pub fn iq4_xs_chunk(
     w: &[u32],
     base: usize,
     chunk: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     ys: &[f32],
     xbase: usize,
     vals: &Shared<[f32]>,
@@ -380,7 +473,7 @@ pub fn iq4_xs_chunk(
             let b = (wj >> u32::cast_from(e * 8usize)) & 0xFFu32;
             let lo = vals[usize::cast_from(b & 0x0Fu32)];
             let hi = vals[usize::cast_from(b >> 4u32)];
-            acc += dl * (lo * f32::cast_from(vlo.extract(e)) + hi * f32::cast_from(vhi.extract(e)));
+            acc += dl * (lo * q8_f32(vlo, e) + hi * q8_f32(vhi, e));
         }
     }
     ys[xbase / 32usize] * acc
@@ -401,6 +494,15 @@ fn iq_code(byte: u32, neg: u32) -> i32 {
 /// Dot of 8 signed weight codes with four tokens' Q8 vectors: `c0..c3` pair
 /// with the four lanes of `y[a*]` and `c4..c7` with `y[b*]`.
 #[cube]
+fn pack_i8x4(c0: i32, c1: i32, c2: i32, c3: i32) -> i32 {
+    let w = (u32::cast_from(c0) & 0xFFu32)
+        | ((u32::cast_from(c1) & 0xFFu32) << 8u32)
+        | ((u32::cast_from(c2) & 0xFFu32) << 16u32)
+        | ((u32::cast_from(c3) & 0xFFu32) << 24u32);
+    i32::cast_from(w)
+}
+
+#[cube]
 #[allow(clippy::too_many_arguments)]
 fn dot8_i32x4(
     c0: i32,
@@ -411,7 +513,7 @@ fn dot8_i32x4(
     c5: i32,
     c6: i32,
     c7: i32,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     a0: usize,
     b0: usize,
     a1: usize,
@@ -421,46 +523,16 @@ fn dot8_i32x4(
     a3: usize,
     b3: usize,
 ) -> (i32, i32, i32, i32) {
-    let va0 = y[a0];
-    let vb0 = y[b0];
-    let s0 = c0 * va0.extract(0usize)
-        + c1 * va0.extract(1usize)
-        + c2 * va0.extract(2usize)
-        + c3 * va0.extract(3usize)
-        + c4 * vb0.extract(0usize)
-        + c5 * vb0.extract(1usize)
-        + c6 * vb0.extract(2usize)
-        + c7 * vb0.extract(3usize);
-    let va1 = y[a1];
-    let vb1 = y[b1];
-    let s1 = c0 * va1.extract(0usize)
-        + c1 * va1.extract(1usize)
-        + c2 * va1.extract(2usize)
-        + c3 * va1.extract(3usize)
-        + c4 * vb1.extract(0usize)
-        + c5 * vb1.extract(1usize)
-        + c6 * vb1.extract(2usize)
-        + c7 * vb1.extract(3usize);
-    let va2 = y[a2];
-    let vb2 = y[b2];
-    let s2 = c0 * va2.extract(0usize)
-        + c1 * va2.extract(1usize)
-        + c2 * va2.extract(2usize)
-        + c3 * va2.extract(3usize)
-        + c4 * vb2.extract(0usize)
-        + c5 * vb2.extract(1usize)
-        + c6 * vb2.extract(2usize)
-        + c7 * vb2.extract(3usize);
-    let va3 = y[a3];
-    let vb3 = y[b3];
-    let s3 = c0 * va3.extract(0usize)
-        + c1 * va3.extract(1usize)
-        + c2 * va3.extract(2usize)
-        + c3 * va3.extract(3usize)
-        + c4 * vb3.extract(0usize)
-        + c5 * vb3.extract(1usize)
-        + c6 * vb3.extract(2usize)
-        + c7 * vb3.extract(3usize);
+    let cw0 = pack_i8x4(c0, c1, c2, c3);
+    let cw1 = pack_i8x4(c4, c5, c6, c7);
+    let s0 = dp4a(cw0, i32::cast_from(y[a0]), 0i32)
+        + dp4a(cw1, i32::cast_from(y[b0]), 0i32);
+    let s1 = dp4a(cw0, i32::cast_from(y[a1]), 0i32)
+        + dp4a(cw1, i32::cast_from(y[b1]), 0i32);
+    let s2 = dp4a(cw0, i32::cast_from(y[a2]), 0i32)
+        + dp4a(cw1, i32::cast_from(y[b2]), 0i32);
+    let s3 = dp4a(cw0, i32::cast_from(y[a3]), 0i32)
+        + dp4a(cw1, i32::cast_from(y[b3]), 0i32);
     (s0, s1, s2, s3)
 }
 
@@ -472,7 +544,7 @@ fn dot_bytes_signed(
     lo: u32,
     hi: u32,
     s: u32,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     a0: usize,
     b0: usize,
     a1: usize,
@@ -511,7 +583,7 @@ fn dot_bytes_iq1(
     lo: u32,
     hi: u32,
     d: i32,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     a0: usize,
     b0: usize,
     a1: usize,
@@ -539,7 +611,7 @@ fn dot_bytes_iq1(
 fn dot_bytes_nibbles(
     wj: u32,
     vals: &[f32],
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     a0: usize,
     b0: usize,
     a1: usize,
@@ -568,7 +640,7 @@ pub fn iq2_xxs_chunk4(
     w: &[u32],
     base: usize,
     chunk: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     ys: &[f32],
     xb0: usize,
     xb1: usize,
@@ -631,7 +703,7 @@ pub fn iq2_xs_chunk4(
     w: &[u32],
     base: usize,
     chunk: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     ys: &[f32],
     xb0: usize,
     xb1: usize,
@@ -696,7 +768,7 @@ pub fn iq3_xxs_chunk4(
     w: &[u32],
     base: usize,
     chunk: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     ys: &[f32],
     xb0: usize,
     xb1: usize,
@@ -760,7 +832,7 @@ pub fn iq3_s_chunk4(
     w: &[u32],
     base: usize,
     chunk: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     ys: &[f32],
     xb0: usize,
     xb1: usize,
@@ -831,7 +903,7 @@ pub fn iq1_s_chunk4(
     w: &[u32],
     base: usize,
     chunk: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     ys: &[f32],
     xb0: usize,
     xb1: usize,
@@ -893,11 +965,150 @@ pub fn iq1_s_chunk4(
 
 #[cube]
 #[allow(clippy::too_many_arguments)]
+pub fn iq1_m_chunk4(
+    w: &[u32],
+    base: usize,
+    chunk: usize,
+    y: &[u32],
+    ys: &[f32],
+    xb0: usize,
+    xb1: usize,
+    xb2: usize,
+    xb3: usize,
+    grid: &[u32],
+) -> (f32, f32, f32, f32) {
+    let s0 = word_at(w, base + 48usize);
+    let s1 = word_at(w, base + 52usize);
+    let sc0 = s0 & 0xFFFFu32;
+    let sc1 = s0 >> 16u32;
+    let sc2 = s1 & 0xFFFFu32;
+    let sc3 = s1 >> 16u32;
+    let d_bits = (sc0 >> 12u32)
+        | ((sc1 >> 8u32) & 0x00F0u32)
+        | ((sc2 >> 4u32) & 0x0F00u32)
+        | (sc3 & 0xF000u32);
+    let d = f16_bits_to_f32(d_bits);
+    let sc = if chunk < 2usize {
+        sc0
+    } else if chunk < 4usize {
+        sc1
+    } else if chunk < 6usize {
+        sc2
+    } else {
+        sc3
+    };
+    let sh = if chunk % 2usize == 0usize {
+        0u32
+    } else {
+        6u32
+    };
+    let dl1 = d * (2.0f32 * f32::cast_from((sc >> sh) & 7u32) + 1.0f32);
+    let dl2 = d * (2.0f32 * f32::cast_from((sc >> (sh + 3u32)) & 7u32) + 1.0f32);
+    let m0 = dl1 * 0.125f32;
+    let m2 = dl2 * 0.125f32;
+    let qw = word_at(w, base + chunk * 4usize);
+    let qh = word_at(w, base + 32usize + chunk * 2usize);
+    let h0 = qh & 0xFFu32;
+    let h1 = (qh >> 8u32) & 0xFFu32;
+    let idx0 = usize::cast_from((qw & 0xFFu32) | ((h0 << 8u32) & 0x700u32));
+    let idx1 = usize::cast_from(((qw >> 8u32) & 0xFFu32) | ((h0 << 4u32) & 0x700u32));
+    let idx2 = usize::cast_from(((qw >> 16u32) & 0xFFu32) | ((h1 << 8u32) & 0x700u32));
+    let idx3 = usize::cast_from((qw >> 24u32) | ((h1 << 4u32) & 0x700u32));
+    let n0 = if (h0 & 0x08u32) != 0u32 { -1i32 } else { 1i32 };
+    let n1 = if (h0 & 0x80u32) != 0u32 { -1i32 } else { 1i32 };
+    let n2 = if (h1 & 0x08u32) != 0u32 { -1i32 } else { 1i32 };
+    let n3 = if (h1 & 0x80u32) != 0u32 { -1i32 } else { 1i32 };
+    let yb0 = xb0 / 4usize;
+    let yb1 = xb1 / 4usize;
+    let yb2 = xb2 / 4usize;
+    let yb3 = xb3 / 4usize;
+    let (p0, p1, p2, p3) = dot_bytes_iq1(
+        grid[idx0 * 2usize],
+        grid[idx0 * 2usize + 1usize],
+        n0,
+        y,
+        yb0,
+        yb0 + 1usize,
+        yb1,
+        yb1 + 1usize,
+        yb2,
+        yb2 + 1usize,
+        yb3,
+        yb3 + 1usize,
+    );
+    let mut a0 = m0 * f32::cast_from(p0);
+    let mut a1 = m0 * f32::cast_from(p1);
+    let mut a2 = m0 * f32::cast_from(p2);
+    let mut a3 = m0 * f32::cast_from(p3);
+    let (p0, p1, p2, p3) = dot_bytes_iq1(
+        grid[idx1 * 2usize],
+        grid[idx1 * 2usize + 1usize],
+        n1,
+        y,
+        yb0 + 2usize,
+        yb0 + 3usize,
+        yb1 + 2usize,
+        yb1 + 3usize,
+        yb2 + 2usize,
+        yb2 + 3usize,
+        yb3 + 2usize,
+        yb3 + 3usize,
+    );
+    a0 += m0 * f32::cast_from(p0);
+    a1 += m0 * f32::cast_from(p1);
+    a2 += m0 * f32::cast_from(p2);
+    a3 += m0 * f32::cast_from(p3);
+    let (p0, p1, p2, p3) = dot_bytes_iq1(
+        grid[idx2 * 2usize],
+        grid[idx2 * 2usize + 1usize],
+        n2,
+        y,
+        yb0 + 4usize,
+        yb0 + 5usize,
+        yb1 + 4usize,
+        yb1 + 5usize,
+        yb2 + 4usize,
+        yb2 + 5usize,
+        yb3 + 4usize,
+        yb3 + 5usize,
+    );
+    a0 += m2 * f32::cast_from(p0);
+    a1 += m2 * f32::cast_from(p1);
+    a2 += m2 * f32::cast_from(p2);
+    a3 += m2 * f32::cast_from(p3);
+    let (p0, p1, p2, p3) = dot_bytes_iq1(
+        grid[idx3 * 2usize],
+        grid[idx3 * 2usize + 1usize],
+        n3,
+        y,
+        yb0 + 6usize,
+        yb0 + 7usize,
+        yb1 + 6usize,
+        yb1 + 7usize,
+        yb2 + 6usize,
+        yb2 + 7usize,
+        yb3 + 6usize,
+        yb3 + 7usize,
+    );
+    a0 += m2 * f32::cast_from(p0);
+    a1 += m2 * f32::cast_from(p1);
+    a2 += m2 * f32::cast_from(p2);
+    a3 += m2 * f32::cast_from(p3);
+    (
+        ys[xb0 / 32usize] * a0,
+        ys[xb1 / 32usize] * a1,
+        ys[xb2 / 32usize] * a2,
+        ys[xb3 / 32usize] * a3,
+    )
+}
+
+#[cube]
+#[allow(clippy::too_many_arguments)]
 pub fn iq2_s_chunk4(
     w: &[u32],
     base: usize,
     chunk: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     ys: &[f32],
     xb0: usize,
     xb1: usize,
@@ -963,7 +1174,7 @@ pub fn iq4_xs_chunk4(
     w: &[u32],
     base: usize,
     chunk: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     ys: &[f32],
     xb0: usize,
     xb1: usize,
@@ -1026,7 +1237,7 @@ pub fn iq4_xs_chunk4(
 pub fn iq4_nl_chunk(
     w: &[u32],
     base: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     ys: &[f32],
     xbase: usize,
     vals: &[f32],
@@ -1042,7 +1253,7 @@ pub fn iq4_nl_chunk(
             let b = iq_byte(w, base + 2usize + j * 4usize + e);
             let lo = vals[usize::cast_from(b & 0x0Fu32)];
             let hi = vals[usize::cast_from(b >> 4u32)];
-            acc += d * (lo * f32::cast_from(vlo.extract(e)) + hi * f32::cast_from(vhi.extract(e)));
+            acc += d * (lo * q8_f32(vlo, e) + hi * q8_f32(vhi, e));
         }
     }
     ys[xbase / 32usize] * acc

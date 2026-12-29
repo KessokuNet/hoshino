@@ -12,7 +12,7 @@
 
 use cubecl::prelude::*;
 
-use crate::cube::{f16_word_at, word_at};
+use crate::cube::{f16_word_at, q8_i32, word_at};
 use crate::floats::f16_at;
 
 /// Weights per P5_1 block.
@@ -77,7 +77,7 @@ pub fn p5_slice_dot(
     w: &[u32],
     base: usize,
     si: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     xbase: usize,
 ) -> f32 {
     let d = f16_word_at(w, base + 38usize);
@@ -96,7 +96,7 @@ pub fn p5_slice_dot(
         for n in 0..3usize {
             let t = 5u32 * f;
             let code = i32::cast_from(t >> 8u32) - 2i32;
-            acc += code * y[vec0 + n].extract(j);
+            acc += code * q8_i32(y[vec0 + n], j);
             f = t & 0xFFu32;
         }
         f = b & 0xFEu32;
@@ -104,7 +104,7 @@ pub fn p5_slice_dot(
         for n in 0..3usize {
             let t = 5u32 * f;
             let code = i32::cast_from(t >> 8u32) - 2i32;
-            acc += code * y[vec0 + 3usize + n].extract(j);
+            acc += code * q8_i32(y[vec0 + 3usize + n], j);
             f = t & 0xFFu32;
         }
         let h = p5_bits3(h0, h1, u32::cast_from(12usize * si + 3usize * j));
@@ -113,7 +113,7 @@ pub fn p5_slice_dot(
         for n in 0..2usize {
             let t = 5u32 * f;
             let code = i32::cast_from(t >> 8u32) - 2i32;
-            acc += code * y[vec0 + 6usize + n].extract(j);
+            acc += code * q8_i32(y[vec0 + 6usize + n], j);
             f = t & 0xFFu32;
         }
     }

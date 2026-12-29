@@ -34,9 +34,43 @@ bench-prefill *args:
     test -n "${MODEL_PATH:-}" || { echo "set MODEL_PATH to the EQ1 GGUF" >&2; exit 1; }
     MODEL_PATH="$MODEL_PATH" cargo bench -p hoshino-core --bench prefill_e2e -- {{args}}
 
+bench-decode *args:
+    test -n "${MODEL_PATH:-}" || { echo "set MODEL_PATH to the GGUF" >&2; exit 1; }
+    MODEL_PATH="$MODEL_PATH" cargo bench -p hoshino-core --bench decode_e2e -- {{args}}
+
+profile-decode seconds="10":
+    test -n "${MODEL_PATH:-}" || { echo "set MODEL_PATH to the GGUF" >&2; exit 1; }
+    MODEL_PATH="$MODEL_PATH" RUST_LOG="${RUST_LOG:-hoshino_core=trace}" cargo bench -p hoshino-core --bench decode_e2e -- --profile-time {{seconds}}
+
 profile-prefill seconds="10":
     test -n "${MODEL_PATH:-}" || { echo "set MODEL_PATH to the EQ1 GGUF" >&2; exit 1; }
     MODEL_PATH="$MODEL_PATH" RUST_LOG="${RUST_LOG:-hoshino_core=debug}" cargo bench -p hoshino-core --bench prefill_e2e -- --profile-time {{seconds}}
+
+# One warmup + timed prefill/decode generation, printing the JSON report.
+bench-one *args:
+    test -n "${MODEL_PATH:-}" || { echo "set MODEL_PATH to the GGUF" >&2; exit 1; }
+    cargo run --release -q -p hoshino-cli -- generate \
+        --model "$MODEL_PATH" \
+        --context "${CONTEXT:-512}" \
+        --max-tokens "${MAX_TOKENS:-8}" \
+        ${WARMUP:+--warmup} \
+        {{args}} \
+        "${PROMPT:-The quick brown fox jumps over the lazy dog while the morning sun rises over the quiet valley and the river carries the cold water toward the distant sea. }"
+
+# Same workload through the llama.cpp CLI oracle.
+bench-llama *args:
+    test -n "${MODEL_PATH:-}" || { echo "set MODEL_PATH to the GGUF" >&2; exit 1; }
+    command -v llama >/dev/null || { echo "llama (llama.cpp) not found in PATH" >&2; exit 1; }
+    llama cli -m "$MODEL_PATH" \
+        -p "${PROMPT:-The quick brown fox jumps over the lazy dog while the morning sun rises over the quiet valley and the river carries the cold water toward the distant sea. }" \
+        -n "${MAX_TOKENS:-8}" \
+        -c "${CONTEXT:-512}" \
+        -st --simple-io --no-display-prompt --show-timings \
+        ${LLAMA_ARGS:-} {{args}}
+
+# Run the YAML model matrix (hoshino + llama.cpp oracle).
+bench-matrix *args:
+    python scripts/bench_matrix.py {{args}}
 
 run prompt:
     cargo run --release -p hoshino-cli -- generate "{{prompt}}"

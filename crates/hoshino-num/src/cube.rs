@@ -54,6 +54,23 @@ pub fn i8_from_bits(bits: u32) -> f32 {
     }
 }
 
+/// A signed byte `e` (0..4) of a packed Q8_1 activation word.
+#[cube]
+pub fn q8_f32(word: u32, e: usize) -> f32 {
+    i8_from_bits(word >> u32::cast_from(e * 8usize))
+}
+
+/// A signed byte `e` (0..4) of a packed Q8_1 activation word, as i32.
+#[cube]
+pub fn q8_i32(word: u32, e: usize) -> i32 {
+    let raw = (word >> u32::cast_from(e * 8usize)) & 0xFFu32;
+    if raw >= 128u32 {
+        i32::cast_from(raw) - 256i32
+    } else {
+        i32::cast_from(raw)
+    }
+}
+
 /// Byte `i` of the 12-byte scale/min table of a Q4_K/Q5_K block, held in the
 /// three words `s0..s2`.
 #[cube]

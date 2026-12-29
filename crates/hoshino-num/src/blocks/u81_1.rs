@@ -33,7 +33,7 @@ pub fn u81_slice_dot(
     w: &[u32],
     base: usize,
     si: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     xbase: usize,
 ) -> f32 {
     let d = f16_word_at(w, base);

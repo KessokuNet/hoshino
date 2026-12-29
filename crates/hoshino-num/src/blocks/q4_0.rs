@@ -6,7 +6,7 @@
 
 use cubecl::prelude::*;
 
-use crate::cube::{f16_word_at, word_at};
+use crate::cube::{f16_word_at, q8_i32, word_at};
 use crate::floats::f16_at;
 
 pub const Q4_0_BLOCK_BYTES: usize = 18;
@@ -64,7 +64,7 @@ impl Q4_0Word {
     /// (`y` int8 values in `i32`, `ys` per-32-element block scales).
     pub fn dot_q8(
         &self,
-        y: &[Vector<i32, Const<4>>],
+        y: &[u32],
         ys: &[f32],
         xbase: usize,
         sbase: usize,
@@ -76,8 +76,8 @@ impl Q4_0Word {
         #[unroll]
         for k in 0..4usize {
             let sh = u32::cast_from(k * 8usize);
-            s1 += s4((self.q >> sh) & 0x0Fu32) * vlo.extract(k);
-            s1 += s4((self.q >> (sh + 4u32)) & 0x0Fu32) * vhi.extract(k);
+            s1 += s4((self.q >> sh) & 0x0Fu32) * q8_i32(vlo, k);
+            s1 += s4((self.q >> (sh + 4u32)) & 0x0Fu32) * q8_i32(vhi, k);
         }
         ys[sbase] * self.d * f32::cast_from(s1)
     }

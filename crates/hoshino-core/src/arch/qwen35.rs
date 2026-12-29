@@ -785,9 +785,12 @@ impl Inference {
         self.hidden = self.unfold_rows(self.hidden.clone(), 1, self.n_embd)?;
 
         for il in 0..N_LAYER {
+            let layer_span = tracing::trace_span!("layer", il);
+            let _lg = layer_span.enter();
             let recurrent = (il + 1) % FULL_ATTN_INTERVAL != 0;
             let attn_norm = format!("blk.{il}.attn_norm.weight");
             let post_norm = format!("blk.{il}.post_attention_norm.weight");
+            let pre_span = tracing::trace_span!("pre_mixer").entered();
             let w = self.weight(&attn_norm)?.handle.clone();
             self.norm = backend::rms_norm_heads(
                 self.hidden.clone(),
@@ -798,10 +801,14 @@ impl Inference {
                 self.n_embd,
                 EPS,
             );
+            drop(pre_span);
 
             if recurrent {
+                let s = tracing::trace_span!("delta_net").entered();
                 self.delta_net_layer(il, pos, n)?;
+                drop(s);
             } else {
+                let s = tracing::trace_span!("full_attn").entered();
                 let qname = format!("blk.{il}.attn_q.weight");
                 if self.wants_fold(&qname) {
                     self.norm = self.fold_rows(self.norm.clone(), 1, self.n_embd)?;
@@ -811,10 +818,14 @@ impl Inference {
                     self.quantize_act(x, self.n_embd);
                 }
                 self.full_attn_layer(il, pos)?;
+                drop(s);
             }
+            let add_span = tracing::trace_span!("attn_add").entered();
             self.hidden =
                 backend::add_inplace(self.hidden.clone(), self.proj_out.clone(), self.n_embd);
+            drop(add_span);
 
+            let ffn_span = tracing::trace_span!("ffn").entered();
             let w = self.weight(&post_norm)?.handle.clone();
             self.norm = backend::rms_norm_heads(
                 self.hidden.clone(),
@@ -833,14 +844,18 @@ impl Inference {
                 let x = self.norm.clone();
                 self.quantize_act(x, self.n_embd);
             }
+            let gu_span = tracing::trace_span!("ffn_gate_up").entered();
             self.gate = self.matvec(&gate, self.gate.clone())?;
             self.up = self.matvec(&format!("blk.{il}.ffn_up.weight"), self.up.clone())?;
+            drop(gu_span);
+            let sw_span = tracing::trace_span!("ffn_swiglu").entered();
             self.mid = backend::swiglu_into(
                 self.gate.clone(),
                 self.up.clone(),
                 self.mid.clone(),
                 self.n_ff,
             );
+            drop(sw_span);
             let down = format!("blk.{il}.ffn_down.weight");
             if self.wants_fold(&down) {
                 self.mid = self.fold_rows(self.mid.clone(), 1, self.n_ff)?;
@@ -849,12 +864,18 @@ impl Inference {
                 let x = self.mid.clone();
                 self.quantize_act(x, self.n_ff);
             }
+            let down_span = tracing::trace_span!("ffn_down").entered();
             self.proj_out = self.matvec(&down, self.proj_out.clone())?;
             self.hidden =
                 backend::add_inplace(self.hidden.clone(), self.proj_out.clone(), self.n_embd);
+            drop(down_span);
+            drop(ffn_span);
         }
 
-        self.output_head()
+        let head_span = tracing::trace_span!("head").entered();
+        self.output_head()?;
+        drop(head_span);
+        Ok(())
     }
 
     fn output_head(&mut self) -> Result<(), String> {
@@ -1986,8 +2007,12 @@ impl Inference {
             let span = tracing::trace_span!("decode_step", step);
             let _guard = span.enter();
             self.ids = backend::set_id(self.ids.clone(), self.ctx, pos, last_tok);
+            let fwd_span = tracing::trace_span!("forward_launch").entered();
             self.forward(pos)?;
+            drop(fwd_span);
+            let pick_span = tracing::trace_span!("pick_token").entered();
             let tok = self.pick_token(&mut sampler, &generated, &history, options)?;
+            drop(pick_span);
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             if !quiet {
                 println!(

@@ -8,7 +8,7 @@
 
 use cubecl::prelude::*;
 
-use crate::cube::word_at;
+use crate::cube::{q8_i32, word_at};
 
 /// Weights in one Elastic block.
 pub const QK_EQ: usize = 256;
@@ -175,7 +175,7 @@ pub fn eq_slice_dot(
     tab: &[u32],
     base: usize,
     si: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     xbase: usize,
     kind: u32,
 ) -> f32 {
@@ -229,7 +229,7 @@ pub fn eq_slice_dot(
                 } else {
                     v
                 };
-                lane_dot += signed * y[vec0 + q].extract(jj);
+                lane_dot += signed * q8_i32(y[vec0 + q], jj);
             }
             q += 1usize;
         }
@@ -252,7 +252,7 @@ pub fn eq_slice_dot(
                 byte >> 4u32
             };
             let qv = 2i32 * i32::cast_from(nib) - 15i32;
-            res_dot += qv * y[vec0 + m / 4usize].extract(m % 4usize);
+            res_dot += qv * q8_i32(y[vec0 + m / 4usize], m % 4usize);
         }
         total += rel * f32::cast_from(res_dot);
     }
@@ -269,7 +269,7 @@ pub fn eq_slice_dot4(
     tab: &[u32],
     base: usize,
     si: usize,
-    y: &[Vector<i32, Const<4>>],
+    y: &[u32],
     ys: &[f32],
     xb0: usize,
     xb1: usize,
@@ -336,10 +336,10 @@ pub fn eq_slice_dot4(
                 } else {
                     v
                 };
-                lane0 += signed * y[vec0 + q].extract(jj);
-                lane1 += signed * y[vec1 + q].extract(jj);
-                lane2 += signed * y[vec2 + q].extract(jj);
-                lane3 += signed * y[vec3 + q].extract(jj);
+                lane0 += signed * q8_i32(y[vec0 + q], jj);
+                lane1 += signed * q8_i32(y[vec1 + q], jj);
+                lane2 += signed * q8_i32(y[vec2 + q], jj);
+                lane3 += signed * q8_i32(y[vec3 + q], jj);
             }
             q += 1usize;
         }
@@ -373,10 +373,10 @@ pub fn eq_slice_dot4(
             let qv = 2i32 * i32::cast_from(nib) - 15i32;
             let qi = m / 4usize;
             let qj = m % 4usize;
-            res0 += qv * y[vec0 + qi].extract(qj);
-            res1 += qv * y[vec1 + qi].extract(qj);
-            res2 += qv * y[vec2 + qi].extract(qj);
-            res3 += qv * y[vec3 + qi].extract(qj);
+            res0 += qv * q8_i32(y[vec0 + qi], qj);
+            res1 += qv * q8_i32(y[vec1 + qi], qj);
+            res2 += qv * q8_i32(y[vec2 + qi], qj);
+            res3 += qv * q8_i32(y[vec3 + qi], qj);
         }
         t0 += rel * f32::cast_from(res0);
         t1 += rel * f32::cast_from(res1);
