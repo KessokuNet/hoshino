@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -251,6 +252,7 @@ fn prepare(
             sample,
             reasoning_budget: budget,
             think_end,
+            cancel: None,
         },
         stops,
         thinking,
@@ -585,13 +587,7 @@ async fn chat(
             prepared.thinking,
             hoshino_chat::parser::prompt_opens_thinking(&prompt),
         );
-        Ok(sse_response(chat_stream(
-            model,
-            rx,
-            cancel,
-            stops,
-            parser,
-        )))
+        Ok(sse_response(chat_stream(model, rx, cancel, stops, parser)))
     } else {
         let parser = hoshino_chat::parser::for_model(
             &model.family,
@@ -660,24 +656,31 @@ async fn completions(
     let prepared = prepare(&req.sampling, max_tokens, &model.tokenizer, false, None)?;
     let (rx, cancel) = state.start(&model, ids, prepared.options)?;
     if req.stream {
+        let created = now_seconds();
+        let id = format!("cmpl-{created}");
         let parser = hoshino_chat::parser::plain(prepared.stops.clone());
-        Ok(sse_response(chat_stream(
+        Ok(sse_response(text_stream(
             model,
             rx,
             cancel,
             prepared.stops,
             parser,
+            id,
+            created,
         )))
     } else {
         let parser = hoshino_chat::parser::plain(prepared.stops.clone());
         let out = collect(&model, rx, &cancel, &prepared.stops, parser, false).await?;
+        let created = now_seconds();
         Ok(Json(json!({
-            "id": "cmpl-hoshino",
+            "id": format!("cmpl-{created}"),
             "object": "text_completion",
+            "created": created,
             "model": model.id,
             "choices": [{
                 "index": 0,
                 "text": out.text,
+                "logprobs": null,
                 "finish_reason": stop_reason_str(out.stop),
             }],
             "usage": usage(out.prompt_tokens, out.gen_tokens),
@@ -706,6 +709,15 @@ fn usage(prompt_tokens: usize, gen_tokens: usize) -> Value {
         "completion_tokens": gen_tokens,
         "total_tokens": prompt_tokens + gen_tokens,
     })
+}
+
+/// Unix seconds, matching the OpenAI `created` field convention llama.cpp /
+/// infr report. Falls back to 0 if the clock is not available.
+fn now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
 }
 
 struct Collected {
@@ -1129,6 +1141,180 @@ fn chat_stream(
     )
 }
 
+fn text_stream(
+    model: Arc<ModelContext>,
+    rx: mpsc::UnboundedReceiver<TokenEvent>,
+    cancel: Arc<AtomicBool>,
+    stops: Vec<String>,
+    mut parser: Box<dyn hoshino_chat::ResponseParser>,
+    id: String,
+    created: u64,
+) -> impl Stream<Item = Result<Event, axum::Error>> + Send + 'static {
+    let pending = std::collections::VecDeque::<Event>::new();
+    futures_util::stream::unfold(
+        (
+            rx,
+            model,
+            cancel,
+            stops,
+            Vec::<u32>::new(),
+            parser,
+            String::new(),
+            false,
+            false,
+            false,
+            pending,
+            id,
+            created,
+        ),
+        |(
+            mut rx,
+            model,
+            cancel,
+            stops,
+            mut ids,
+            mut parser,
+            mut sent_content,
+            mut closed,
+            mut finished,
+            sentinel,
+            mut pending,
+            id,
+            created,
+        )| async move {
+            loop {
+                if let Some(event) = pending.pop_front() {
+                    return Some((
+                        Ok(event),
+                        (
+                            rx,
+                            model,
+                            cancel,
+                            stops,
+                            ids,
+                            parser,
+                            sent_content,
+                            closed,
+                            finished,
+                            sentinel,
+                            pending,
+                            id,
+                            created,
+                        ),
+                    ));
+                }
+                if sentinel {
+                    return None;
+                }
+                if finished {
+                    return Some((
+                        Ok(Event::default().data("[DONE]")),
+                        (
+                            rx,
+                            model,
+                            cancel,
+                            stops,
+                            ids,
+                            parser,
+                            sent_content,
+                            closed,
+                            finished,
+                            true,
+                            pending,
+                            id,
+                            created,
+                        ),
+                    ));
+                }
+                let ev = rx.recv().await?;
+                match ev {
+                    TokenEvent::Token(t) if closed => {
+                        let _ = t;
+                    }
+                    TokenEvent::Token(t) => {
+                        ids.push(t);
+                        let raw = model.tokenizer.decode(&ids);
+                        let stable = raw.trim_end_matches('\u{FFFD}');
+                        let piece = hoshino_chat::decoded_suffix(parser.raw(), stable, false);
+                        if !piece.is_empty() {
+                            parser.push(piece, &mut |_| {});
+                        }
+                        let out = parser.output();
+                        let new_c = out.content.clone();
+                        if stops
+                            .iter()
+                            .any(|s| !s.is_empty() && raw.contains(s.as_str()))
+                        {
+                            closed = true;
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                        let content = suffix_delta(&sent_content, &new_c);
+                        sent_content = new_c;
+                        if !content.is_empty() {
+                            pending.push_back(text_event(&model.id, &id, created, &content, None));
+                        }
+                    }
+                    TokenEvent::Done { stop, .. } => {
+                        let stop = if closed { StopReason::Eos } else { stop };
+                        let raw = model.tokenizer.decode(&ids);
+                        let piece = hoshino_chat::decoded_suffix(parser.raw(), &raw, true);
+                        if !piece.is_empty() {
+                            parser.push(piece, &mut |_| {});
+                        }
+                        parser.finish(&mut |_| {});
+                        pending.push_back(text_event(
+                            &model.id,
+                            &id,
+                            created,
+                            "",
+                            Some(stop_reason_str(stop)),
+                        ));
+                        finished = true;
+                    }
+                    TokenEvent::Failed(e) => {
+                        return Some((
+                            Ok(Event::default().data(json!({"error": {"message": e}}).to_string())),
+                            (
+                                rx,
+                                model,
+                                cancel,
+                                stops,
+                                ids,
+                                parser,
+                                sent_content,
+                                closed,
+                                true,
+                                true,
+                                pending,
+                                id,
+                                created,
+                            ),
+                        ));
+                    }
+                }
+            }
+        },
+    )
+}
+
+fn text_event(model: &str, id: &str, created: u64, text: &str, finish: Option<&str>) -> Event {
+    Event::default().data(
+        json!({
+            "id": id,
+            "object": "text_completion",
+            "created": created,
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "text": text,
+                "logprobs": null,
+                "finish_reason": finish,
+            }],
+        })
+        .to_string(),
+    )
+}
+
 fn chat_event(model: &str, delta: &Value, finish: Option<&str>) -> Event {
     Event::default().data(
         json!({
@@ -1207,6 +1393,7 @@ mod tests {
         let opened = Arc::new(ModelContext {
             id: "test-model".into(),
             path: PathBuf::from("/models/test-model.gguf"),
+            family: "llama".into(),
             tokenizer: Arc::new(PromptTokenizer::from_json(TINY_TOKENIZER).unwrap()),
             template: Arc::new(ChatTemplate::new("{{ messages|length }}".into()).unwrap()),
             eos_token: "</s>".into(),
@@ -1392,5 +1579,61 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), 400);
+    }
+
+    fn sse_frames(body: &str) -> Vec<Value> {
+        body.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter(|line| *line != "[DONE]")
+            .filter_map(|line| serde_json::from_str(line).ok())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn completions_non_stream_returns_text_completion() {
+        let app = router(test_state(true));
+        let resp = call(
+            app,
+            "/v1/completions",
+            "POST",
+            r#"{"model":"test-model","prompt":"ab","stream":false}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["object"], "text_completion");
+        assert!(v["id"].as_str().unwrap().starts_with("cmpl-"));
+        assert!(v["created"].is_number());
+        assert_eq!(v["model"], "test-model");
+        assert_eq!(v["choices"][0]["index"], 0);
+        assert_eq!(v["choices"][0]["text"], "");
+        assert_eq!(v["choices"][0]["logprobs"], Value::Null);
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+        assert_eq!(v["usage"]["prompt_tokens"], 1);
+        assert_eq!(v["usage"]["completion_tokens"], 0);
+        assert_eq!(v["usage"]["total_tokens"], 1);
+    }
+
+    #[tokio::test]
+    async fn completions_stream_returns_text_completion_frames() {
+        let app = router(test_state(true));
+        let resp = call(
+            app,
+            "/v1/completions",
+            "POST",
+            r#"{"model":"test-model","prompt":"ab","stream":true}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        let frames = sse_frames(&body);
+        assert!(!frames.is_empty());
+        let last = frames.last().unwrap();
+        assert_eq!(last["object"], "text_completion");
+        assert_eq!(last["model"], "test-model");
+        assert_eq!(last["choices"][0]["finish_reason"], "stop");
+        assert!(body.contains("data: [DONE]"));
     }
 }
