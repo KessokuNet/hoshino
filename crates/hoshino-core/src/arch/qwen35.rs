@@ -1455,8 +1455,14 @@ impl Inference {
         let host_rows = seq_len - gpu_rows;
         let sp_stage = tracing::trace_span!("qwen_attn_stage").entered();
         let (staged_k, staged_v) = if host_rows > 0 {
-            let hk_gpu = self.host_k.clone().ok_or("host kv staging buffer missing")?;
-            let hv_gpu = self.host_v.clone().ok_or("host kv staging buffer missing")?;
+            let hk_gpu = self
+                .host_k
+                .clone()
+                .ok_or("host kv staging buffer missing")?;
+            let hv_gpu = self
+                .host_v
+                .clone()
+                .ok_or("host kv staging buffer missing")?;
             let (hk, hv) = self
                 .kv_host
                 .get(&il)
@@ -1485,7 +1491,14 @@ impl Inference {
         )?;
         drop(sp_kernel);
         let sp_out = tracing::trace_span!("qwen_attn_out").entered();
-        bz = backend::attn_gate_batch(self.battn.clone(), bqkv.clone(), bz, count, N_HEADS, HEAD_DIM);
+        bz = backend::attn_gate_batch(
+            self.battn.clone(),
+            bqkv.clone(),
+            bz,
+            count,
+            N_HEADS,
+            HEAD_DIM,
+        );
         let out_name = format!("blk.{il}.attn_output.weight");
         if self.wants_fold(&out_name) {
             bz = self.fold_rows(bz.clone(), count, attn_dim)?;
@@ -2048,18 +2061,16 @@ impl Inference {
             }
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             tracing::trace!(chunk = chunk_idx, tokens = count, ms, "prefill chunk done");
-            if !quiet {
-                println!(
-                    "prefill chunk={} tokens={} ms={:.2} tok_s={:.2} kv_ops={} sampler_calls={}",
-                    chunk_idx,
-                    count,
-                    ms,
-                    count as f64 / (ms / 1000.0),
-                    self.kv_ops,
-                    self.sampler_calls
-                );
-            }
             prefilled += count;
+            tracing::debug!(
+                arch = "qwen35",
+                phase = "prefill_progress",
+                prompt_tokens = prompt_len,
+                prefilled_tokens = prefilled,
+                prefix_cached = resume,
+                chunk = chunk_idx,
+                "prefill progress"
+            );
             chunk_idx += 1;
             // The device state is consistent at a chunk end. A grid boundary
             // there is the next request's resume point, including a prompt
@@ -2122,18 +2133,6 @@ impl Inference {
                 break;
             }
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            if !quiet {
-                println!(
-                    "step {} token={} decode_ms={:.2} tok_s={:.2} kv_ops={} sampler_calls={} vram_mb={:.0}",
-                    step + 1,
-                    tok,
-                    ms,
-                    1000.0 / ms,
-                    self.kv_ops,
-                    self.sampler_calls,
-                    vram_used_mb()
-                );
-            }
             tracing::trace!(step = step + 1, token = tok, ms, "decode step done");
             vram_peak_mb = vram_peak_mb.max(vram_used_mb());
             decode_total_ms += ms;

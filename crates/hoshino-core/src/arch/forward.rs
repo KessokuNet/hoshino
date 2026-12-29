@@ -2190,6 +2190,14 @@ impl super::ModelArch for Qwen4expArch {
                     argmax(&logits) as u32
                 };
                 prefilled = pos + 1;
+                tracing::debug!(
+                    arch = "forward",
+                    phase = "prefill_progress",
+                    prompt_tokens = prompt_len,
+                    prefilled_tokens = prefilled,
+                    prefix_cached = resume,
+                    "prefill progress"
+                );
                 if options.is_cancelled() {
                     prefill_cancelled = true;
                     break;
@@ -2206,9 +2214,6 @@ impl super::ModelArch for Qwen4expArch {
         } else {
             0.0
         };
-        if !quiet {
-            println!("prefill tokens={prompt_len} ms={prefill_ms:.2} tok_s={prefill_tok_s:.2}");
-        }
 
         let mut generated = Vec::with_capacity(options.max_tokens);
         let mut history = prompt_ids.to_vec();
@@ -2287,13 +2292,6 @@ impl super::ModelArch for Qwen4expArch {
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             decode_total_ms += ms;
             steps_timed += 1;
-            if !quiet {
-                println!(
-                    "step {} token={tok} decode_ms={ms:.2} tok_s={:.2}",
-                    step + 1,
-                    1000.0 / ms
-                );
-            }
         }
         if stop == super::StopReason::Cancelled {
             hoshino_kernels::backend::sync();
@@ -2319,17 +2317,7 @@ impl super::ModelArch for Qwen4expArch {
                 )
             })
             .unwrap_or((0, 0));
-        if !quiet {
-            let rate = if expert_lookups > 0 {
-                100.0 * expert_hits as f64 / expert_lookups as f64
-            } else {
-                0.0
-            };
-            println!(
-                "experts lookups={expert_lookups} hits={expert_hits} hit_pct={rate:.1} vram_mb={:.0}",
-                vram_used_mb()
-            );
-        }
+
         Ok(super::GenReport {
             prompt_tokens: prompt_len,
             gen_tokens: generated.len(),

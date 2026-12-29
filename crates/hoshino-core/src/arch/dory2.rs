@@ -950,6 +950,14 @@ impl Inference {
             }
             self.forward(pos)?;
             prefilled = pos + 1;
+            tracing::debug!(
+                arch = "dory2",
+                phase = "prefill_progress",
+                prompt_tokens = prompt_len,
+                prefilled_tokens = prefilled,
+                prefix_cached = resume,
+                "prefill progress"
+            );
             if options.is_cancelled() {
                 prefill_cancelled = true;
                 break;
@@ -960,14 +968,6 @@ impl Inference {
         }
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let computed = prefilled.saturating_sub(resume);
-        if !quiet {
-            let tok_s = if prefill_ms > 0.0 && computed > 0 {
-                computed as f64 / (prefill_ms / 1000.0)
-            } else {
-                0.0
-            };
-            println!("prefill tokens={computed} ms={prefill_ms:.2} tok_s={tok_s:.2}");
-        }
         let mut vram_peak_mb = vram_used_mb();
         let mut generated = Vec::with_capacity(max_tokens);
         let mut history = prompt_ids.to_vec();
@@ -1009,16 +1009,6 @@ impl Inference {
                 break;
             }
             let ms = t1.elapsed().as_secs_f64() * 1000.0;
-            if !quiet {
-                println!(
-                    "step {} token={} decode_ms={:.2} tok_s={:.2} vram_mb={:.0}",
-                    step + 1,
-                    tok,
-                    ms,
-                    1000.0 / ms,
-                    vram_used_mb()
-                );
-            }
             vram_peak_mb = vram_peak_mb.max(vram_used_mb());
             decode_ms += ms;
             steps += 1;

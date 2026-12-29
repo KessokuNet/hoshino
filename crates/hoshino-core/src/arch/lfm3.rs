@@ -1441,13 +1441,16 @@ impl Inference {
                 break;
             }
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            if !quiet {
-                println!(
-                    "prefill chunk={chunk_idx} tokens={count} ms={ms:.2} tok_s={:.2}",
-                    count as f64 / (ms / 1000.0)
-                );
-            }
             prefilled += count;
+            tracing::debug!(
+                arch = "lfm3",
+                phase = "prefill_progress",
+                prompt_tokens = prompt_len,
+                prefilled_tokens = prefilled,
+                prefix_cached = resume,
+                chunk = chunk_idx,
+                "prefill progress"
+            );
             if crate::prefix::should_store(prefilled, prompt_len) {
                 self.store_prefix(prompt_ids, prefilled);
             }
@@ -1495,13 +1498,6 @@ impl Inference {
             decode_total_ms += ms;
             steps_timed += 1;
             vram_peak_mb = vram_peak_mb.max(crate::arch::qwen35::vram_used_mb());
-            if !quiet {
-                println!(
-                    "step {} token={last} decode_ms={ms:.2} tok_s={:.2}",
-                    step + 1,
-                    1000.0 / ms
-                );
-            }
             generated.push(last);
             if last == self.eos_id {
                 stop = StopReason::Eos;
@@ -1535,6 +1531,7 @@ impl Inference {
         } else {
             0.0
         };
+
         Ok(GenReport {
             prompt_tokens: prompt_len,
             gen_tokens: generated.len(),

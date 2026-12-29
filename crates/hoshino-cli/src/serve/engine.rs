@@ -109,15 +109,35 @@ impl Engine {
                     };
                     let cancel = job.cancel.clone();
                     let tx = job.token_tx.clone();
-                    let result =
-                        arch.generate_stream(&job.prompt_ids, &job.options, true, &mut |tok| {
-                            if cancel.load(Ordering::Relaxed) {
-                                false
-                            } else {
-                                let _ = tx.send(TokenEvent::Token(tok));
-                                true
-                            }
-                        });
+                    let result = arch.generate_stream(&job.prompt_ids, &job.options, true, &mut |tok| {
+                        if cancel.load(Ordering::Relaxed) {
+                            false
+                        } else {
+                            let _ = tx.send(TokenEvent::Token(tok));
+                            true
+                        }
+                    });
+                    match &result {
+                        Ok(rep) => {
+                            tracing::info!(
+                                arch = job.model.id,
+                                phase = "generation",
+                                prompt_tokens = rep.prompt_tokens,
+                                gen_tokens = rep.gen_tokens,
+                                total_tokens = rep.prompt_tokens + rep.gen_tokens,
+                                prefill_ms = rep.prefill_ms,
+                                prefill_tok_s = rep.prefill_tok_s,
+                                decode_ms_per_tok = rep.decode_ms_per_tok,
+                                decode_tok_s = rep.decode_tok_s,
+                                prefix_cached = rep.prefix_cached,
+                                stop_reason = ?rep.stop_reason,
+                                "request complete"
+                            );
+                        }
+                        Err(e) => {
+                            tracing::warn!(arch = job.model.id, error = %e, "request failed");
+                        }
+                    }
                     let event = match result {
                         Ok(rep) => TokenEvent::Done {
                             stop: rep.stop_reason,
