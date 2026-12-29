@@ -6,8 +6,10 @@
 //! Nothing here touches the GPU.
 
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
@@ -15,7 +17,7 @@ use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router};
-use futures_util::stream::Stream;
+use futures_util::stream::{Stream, pending};
 use hoshino_chat::ChatMessage;
 use hoshino_core::StopReason;
 use hoshino_text::PromptTokenizer;
@@ -487,15 +489,15 @@ async fn generate(
     let prepared = prepare(&req.sampling, max_tokens, &model.tokenizer, false, None)?;
     let (rx, cancel) = state.start(&model, ids, prepared.options)?;
     if req.stream {
-        Ok(sse_response(native_stream(
-            model,
-            rx,
-            cancel,
-            prepared.stops,
-        )))
+        Ok(sse_response(
+            cancel.clone(),
+            native_stream(model, rx, cancel, prepared.stops),
+        ))
     } else {
         let parser = hoshino_chat::parser::plain(prepared.stops.clone());
+        let guard = CancelGuard::new(cancel.clone());
         let out = collect(&model, rx, &cancel, &prepared.stops, parser, false).await?;
+        guard.disarm();
         Ok(Json(json!({
             "text": out.text,
             "tokens": out.ids,
@@ -587,7 +589,10 @@ async fn chat(
             prepared.thinking,
             hoshino_chat::parser::prompt_opens_thinking(&prompt),
         );
-        Ok(sse_response(chat_stream(model, rx, cancel, stops, parser)))
+        Ok(sse_response(
+            cancel.clone(),
+            chat_stream(model, rx, cancel, stops, parser),
+        ))
     } else {
         let parser = hoshino_chat::parser::for_model(
             &model.family,
@@ -595,7 +600,9 @@ async fn chat(
             prepared.thinking,
             hoshino_chat::parser::prompt_opens_thinking(&prompt),
         );
+        let guard = CancelGuard::new(cancel.clone());
         let out = collect(&model, rx, &cancel, &stops, parser, prepared.thinking).await?;
+        guard.disarm();
         let finish = if out.tool_calls.is_empty() {
             stop_reason_str(out.stop)
         } else {
@@ -659,18 +666,15 @@ async fn completions(
         let created = now_seconds();
         let id = format!("cmpl-{created}");
         let parser = hoshino_chat::parser::plain(prepared.stops.clone());
-        Ok(sse_response(text_stream(
-            model,
-            rx,
-            cancel,
-            prepared.stops,
-            parser,
-            id,
-            created,
-        )))
+        Ok(sse_response(
+            cancel.clone(),
+            text_stream(model, rx, cancel, prepared.stops, parser, id, created),
+        ))
     } else {
         let parser = hoshino_chat::parser::plain(prepared.stops.clone());
+        let guard = CancelGuard::new(cancel.clone());
         let out = collect(&model, rx, &cancel, &prepared.stops, parser, false).await?;
+        guard.disarm();
         let created = now_seconds();
         Ok(Json(json!({
             "id": format!("cmpl-{created}"),
@@ -893,10 +897,65 @@ fn suffix_delta(prev: &str, next: &str) -> String {
     }
 }
 
+/// Holds a cancellation flag; sets it to true on drop so an in-flight request
+/// is cancelled when the handler future is abandoned (client disconnect).
+/// Call `disarm()` when the request completes normally so the flag is not set.
+struct CancelGuard {
+    cancel: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl CancelGuard {
+    fn new(cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            cancel,
+            armed: true,
+        }
+    }
+
+    fn disarm(mut self) {
+        self.armed = false;
+        drop(self);
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Wraps a response stream so that when it is dropped (client disconnected or
+/// stream done), the engine's cancellation flag is set, stopping generation.
+/// Setting the flag after a stream has already finished is harmless.
+struct Cancellable<S> {
+    stream: S,
+    cancel: Arc<AtomicBool>,
+}
+
+impl<S: Stream> Stream for Cancellable<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        // Safety: we only poll the inner stream in place; we never move it out.
+        let stream = unsafe { self.map_unchecked_mut(|s| &mut s.stream) };
+        stream.poll_next(cx)
+    }
+}
+
+impl<S> Drop for Cancellable<S> {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
 fn sse_response(
+    cancel: Arc<AtomicBool>,
     stream: impl Stream<Item = Result<Event, axum::Error>> + Send + 'static,
 ) -> Response {
-    Sse::new(stream)
+    Sse::new(Cancellable { stream, cancel })
         .keep_alive(KeepAlive::default())
         .into_response()
 }
@@ -1635,5 +1694,36 @@ mod tests {
         assert_eq!(last["model"], "test-model");
         assert_eq!(last["choices"][0]["finish_reason"], "stop");
         assert!(body.contains("data: [DONE]"));
+    }
+
+    #[test]
+    fn cancel_guard_drops_set_cancel() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let _guard = CancelGuard::new(cancel.clone());
+        }
+        assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn cancel_guard_disarm_prevents_cancel() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let guard = CancelGuard::new(cancel.clone());
+            guard.disarm();
+        }
+        assert!(!cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn cancellable_stream_drop_sets_cancel() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stream = futures_util::stream::pending::<Result<Event, axum::Error>>();
+        let mut cancellable = Cancellable {
+            stream,
+            cancel: cancel.clone(),
+        };
+        drop(cancellable);
+        assert!(cancel.load(Ordering::Relaxed));
     }
 }
