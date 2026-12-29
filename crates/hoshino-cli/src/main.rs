@@ -5,10 +5,12 @@ mod span_time;
 use bytesize::ByteSize;
 use clap::{Args, Parser, Subcommand};
 use hoshino_core::ModelArch;
-use hoshino_gguf::metadata_str;
+use hoshino_gguf::{metadata_str, metadata_u64};
 use hoshino_hub::{ModelSpec, ModelStore};
 use hoshino_kernels::probe_client;
 use hoshino_num::QuantFormat;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 use tracing::info;
@@ -169,6 +171,35 @@ enum Command {
     Serve(ServeArgs),
     /// Run the on-GPU matvec / matmul benchmark against the resolved model's weights
     Bench(BenchArgs),
+    /// Print parsed GGUF metadata and tensors as JSON
+    Inspect(InspectArgs),
+}
+
+#[derive(Args, Debug)]
+struct InspectArgs {
+    /// Path to a GGUF file
+    #[arg(long, conflicts_with = "model_path")]
+    model: Option<PathBuf>,
+
+    /// Path to a GGUF file (positional shorthand for --model)
+    #[arg(value_name = "MODEL", conflicts_with = "model")]
+    model_path: Option<PathBuf>,
+
+    /// Hugging Face repo (`owner/name[:QUANT]`, or use `-hf`)
+    #[arg(long, visible_alias = "hf")]
+    repo: Option<String>,
+
+    /// File name inside the repo
+    #[arg(long)]
+    file: Option<String>,
+
+    /// Resolve models from the local cache only
+    #[arg(long, env = "HOSHINO_OFFLINE")]
+    offline: bool,
+
+    /// Show complete strings and arrays instead of summaries
+    #[arg(long)]
+    full: bool,
 }
 
 #[derive(Args, Debug)]
@@ -328,7 +359,11 @@ fn cli_args() -> Vec<std::ffi::OsString> {
 fn main() {
     let cli = Cli::parse_from(cli_args());
     // The TUI owns the terminal; stderr logs would be painted over the screen.
-    init_tracing(!matches!(&cli.command, Command::Chat(_)));
+    // `inspect` writes structured data to stdout, so keep stderr quiet too.
+    init_tracing(!matches!(
+        &cli.command,
+        Command::Chat(_) | Command::Inspect(_)
+    ));
     match cli.command {
         Command::Generate(args) => run_once(args),
         Command::Chat(args) => run_chat(
@@ -351,6 +386,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        Command::Inspect(args) => {
+            if let Err(e) = run_inspect(args) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
         Command::Serve(args) => {
             let cfg = serve::ServeConfig {
                 bind: args.bind,
@@ -369,6 +410,123 @@ fn main() {
                 std::process::exit(1);
             }
         }
+    }
+}
+
+fn run_inspect(args: InspectArgs) -> Result<(), String> {
+    let (path, _model_id) = resolve_model(
+        args.model.or(args.model_path).as_deref(),
+        args.repo.as_deref(),
+        args.file.as_deref(),
+        args.offline,
+    )?;
+    let gguf = hoshino_gguf::open_gguf(&path)?;
+    let mut formats: BTreeMap<String, usize> = BTreeMap::new();
+    let mut tensor_bytes = 0u64;
+    let mut tensor_elements = 0u64;
+    let tensors: Vec<Value> = gguf
+        .tensors
+        .iter()
+        .map(|t| {
+            let format = QuantFormat::from_kind(t.kind);
+            let kind = format
+                .map(|f| f.name.to_string())
+                .unwrap_or_else(|| format!("kind:{}", t.kind));
+            *formats.entry(kind.clone()).or_default() += 1;
+            tensor_bytes = tensor_bytes.saturating_add(t.size);
+            tensor_elements =
+                tensor_elements.saturating_add(t.shape.iter().copied().product::<u64>());
+            json!({
+                "name": t.name,
+                "kind": t.kind,
+                "type": kind,
+                "shape": t.shape,
+                "offset": t.offset,
+                "size": t.size,
+            })
+        })
+        .collect();
+    let architecture = metadata_str(&gguf.metadata, "general.architecture").unwrap_or("");
+    let context_length = if architecture.is_empty() {
+        None
+    } else {
+        metadata_u64(&gguf.metadata, &format!("{architecture}.context_length"))
+    };
+    let metadata = if args.full {
+        json!(gguf.metadata)
+    } else {
+        json!(summarize_metadata(&gguf.metadata))
+    };
+    let output = json!({
+        "path": path.display().to_string(),
+        "file_size_bytes": std::fs::metadata(&path).map(|m| m.len()).ok(),
+        "summary": {
+            "architecture": architecture,
+            "name": metadata_str(&gguf.metadata, "general.name").unwrap_or(""),
+            "file_type": metadata_u64(&gguf.metadata, "general.file_type"),
+            "context_length": context_length,
+            "metadata_entries": gguf.metadata.len(),
+            "tensor_count": gguf.tensors.len(),
+            "tensor_elements": tensor_elements,
+            "tensor_bytes": tensor_bytes,
+            "formats": formats,
+        },
+        "metadata": metadata,
+        "tensors": tensors,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
+fn summarize_metadata(metadata: &BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+    metadata
+        .iter()
+        .map(|(k, v)| (k.clone(), summarize_value(v)))
+        .collect()
+}
+
+fn summarize_value(value: &Value) -> Value {
+    const MAX_STRING_CHARS: usize = 160;
+    const PREVIEW_ARRAY_ITEMS: usize = 4;
+    const MAX_INLINE_ARRAY: usize = 16;
+
+    match value {
+        Value::String(s) => {
+            let chars = s.chars().count();
+            if chars > MAX_STRING_CHARS {
+                let preview: String = s.chars().take(120).collect();
+                json!({
+                    "string_len": chars,
+                    "preview": format!("{preview}…"),
+                })
+            } else {
+                json!(s)
+            }
+        }
+        Value::Array(items) => {
+            if items.len() > MAX_INLINE_ARRAY {
+                let preview: Vec<Value> = items
+                    .iter()
+                    .take(PREVIEW_ARRAY_ITEMS)
+                    .map(summarize_value)
+                    .collect();
+                json!({
+                    "array_len": items.len(),
+                    "preview": preview,
+                })
+            } else {
+                Value::Array(items.iter().map(summarize_value).collect())
+            }
+        }
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), summarize_value(v)))
+                .collect(),
+        ),
+        _ => value.clone(),
     }
 }
 
