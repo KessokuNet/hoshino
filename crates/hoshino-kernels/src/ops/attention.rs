@@ -15,13 +15,49 @@ fn rope_apply(
     pos: usize,
     freq_base: f32,
 ) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     let pairs = rope_dim / 2usize;
     let total = n_heads * pairs;
     if i < total {
         let h = i / pairs;
         let p = i % pairs;
         let base = h * head_dim;
+        let theta = f32::cast_from(pos)
+            / f32::powf(
+                freq_base,
+                2.0f32 * f32::cast_from(p) / f32::cast_from(rope_dim),
+            );
+        let c = f32::cos(theta);
+        let s = f32::sin(theta);
+        let x0 = x[base + p];
+        let x1 = x[base + p + pairs];
+        x[base + p] = x0 * c - x1 * s;
+        x[base + p + pairs] = x0 * s + x1 * c;
+    }
+}
+
+#[cube(launch)]
+fn rope_apply_batch(
+    x: &mut [f32],
+    n_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    start: usize,
+    count: usize,
+    freq_base: f32,
+) {
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
+    let pairs = rope_dim / 2usize;
+    let per_tok = n_heads * pairs;
+    if i < count * per_tok {
+        let tok = i / per_tok;
+        let rem = i % per_tok;
+        let h = rem / pairs;
+        let p = rem % pairs;
+        let base = (tok * n_heads + h) * head_dim;
+        let pos = start + tok;
         let theta = f32::cast_from(pos)
             / f32::powf(
                 freq_base,
@@ -45,7 +81,8 @@ fn rope_tail_apply(
     pos: usize,
     freq_base: f32,
 ) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     let pairs = rope_dim / 2usize;
     if i < n_heads * pairs {
         let h = i / pairs;
@@ -75,7 +112,8 @@ fn rope_tail_apply_batch(
     count: usize,
     freq_base: f32,
 ) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     let pairs = rope_dim / 2usize;
     let per_tok = n_heads * pairs;
     if i < count * per_tok {
@@ -109,7 +147,8 @@ fn kv_store(
     n_kv: usize,
     head_dim: usize,
 ) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n_kv * head_dim {
         let off = pos * n_kv * head_dim + i;
         kcache[off] = k[i];
@@ -127,7 +166,8 @@ fn kv_store_chunk(
     row: usize,
     count: usize,
 ) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < count * row {
         let off = pos0 * row + i;
         kcache[off] = k[i];
@@ -170,7 +210,8 @@ fn attn_scores(
 
 #[cube(launch)]
 fn attn_softmax(scores: &mut [f32], n_heads: usize, seq_len: usize, ctx: usize, t0: usize) {
-    let h = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let h = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if h < n_heads {
         let base = h * ctx;
         let mut mx = scores[base + t0];
@@ -205,7 +246,8 @@ fn attn_output(
     ctx: usize,
     t0: usize,
 ) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n_heads * head_dim {
         let h = i / head_dim;
         let d = i % head_dim;
@@ -215,6 +257,212 @@ fn attn_output(
             acc += scores[h * ctx + t] * vcache[t * n_kv * head_dim + kh * head_dim + d];
         }
         out[i] = acc;
+    }
+}
+
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+fn flash_prefill(
+    q: &[f32],
+    kcache: &[f32],
+    vcache: &[f32],
+    khost: &[f32],
+    vhost: &[f32],
+    out: &mut [f32],
+    n_heads: usize,
+    n_kv: usize,
+    gpu_rows: usize,
+    seq_len: usize,
+    n_queries: usize,
+    scale: f32,
+) {
+    let qblocks = (n_queries + 7usize) / 8usize;
+    let wg = CUBE_POS_X as usize;
+    let kvh = wg / qblocks;
+    let qb = wg % qblocks;
+    let tid = UNIT_POS_X as usize;
+    let group = tid / 64usize;
+    let lane = tid % 64usize;
+    let start = seq_len - n_queries;
+
+    let mut k_s = Shared::<[f32]>::new_slice(2056usize);
+    let mut v_s = Shared::<[f32]>::new_slice(2056usize);
+    let mut p_s = Shared::<[f32]>::new_slice(256usize);
+    let mut m_s = Shared::<[f32]>::new_slice(32usize);
+    let mut l_s = Shared::<[f32]>::new_slice(32usize);
+    let mut a_s = Shared::<[f32]>::new_slice(32usize);
+
+    if tid < 32usize {
+        m_s[tid] = -1.0e30f32;
+        l_s[tid] = 0.0f32;
+        a_s[tid] = 1.0f32;
+    }
+    let mut qreg = Array::<f32>::new(32usize);
+    #[unroll]
+    for r in 0..8usize {
+        let gidx = qb * 8usize + r;
+        if gidx < n_queries {
+            let qh = kvh * 4usize + group;
+            let base = (gidx * n_heads + qh) * 256usize;
+            #[unroll]
+            for j in 0..4usize {
+                qreg[r * 4usize + j] = q[base + lane + j * 64usize];
+            }
+        } else {
+            #[unroll]
+            for j in 0..4usize {
+                qreg[r * 4usize + j] = 0.0f32;
+            }
+        }
+    }
+
+    let qmax = if qb * 8usize + 7usize >= n_queries {
+        n_queries - qb * 8usize - 1usize
+    } else {
+        7usize
+    };
+    let max_attended = start + qb * 8usize + qmax + 1usize;
+    let mut acc = Array::<f32>::new(32usize);
+    let mut vreg = Array::<f32>::new(4usize);
+    let mut t0 = 0usize;
+    while t0 < max_attended {
+        let remkeys = max_attended - t0;
+        let klen = if remkeys > 8usize { 8usize } else { remkeys };
+        let mut kk = 0usize;
+        while kk < klen {
+            let t = t0 + kk;
+            if t < gpu_rows {
+                let idx = (t * n_kv + kvh) * 256usize + tid;
+                k_s[kk * 257usize + tid] = kcache[idx];
+                v_s[kk * 257usize + tid] = vcache[idx];
+            } else {
+                let idx = ((t - gpu_rows) * n_kv + kvh) * 256usize + tid;
+                k_s[kk * 257usize + tid] = khost[idx];
+                v_s[kk * 257usize + tid] = vhost[idx];
+            }
+            kk += 1usize;
+        }
+        sync_cube();
+
+        let mut kk = 0usize;
+        while kk < klen {
+            let t = t0 + kk;
+            #[unroll]
+            for r in 0..8usize {
+                let row = group * 8usize + r;
+                let gidx = qb * 8usize + r;
+                let attended = start + gidx + 1usize;
+                if gidx < n_queries && t < attended {
+                    let mut dot = 0.0f32;
+                    #[unroll]
+                    for j in 0..4usize {
+                        dot += qreg[r * 4usize + j] * k_s[kk * 257usize + lane + j * 64usize];
+                    }
+                    let s = plane_sum(dot);
+                    if lane == 0usize {
+                        p_s[kk * 32usize + row] = s * scale;
+                    }
+                } else {
+                    if lane == 0usize {
+                        p_s[kk * 32usize + row] = -1.0e30f32;
+                    }
+                }
+            }
+            kk += 1usize;
+        }
+        sync_cube();
+
+        if tid < 32usize {
+            let r = tid;
+            let rqi = r % 8usize;
+            let rgidx = qb * 8usize + rqi;
+            a_s[r] = 1.0f32;
+            if rgidx < n_queries {
+                let attended = start + rgidx + 1usize;
+                if attended > t0 {
+                    let remvk = attended - t0;
+                    let vk = if remvk > klen { klen } else { remvk };
+                    let mut tilem = p_s[r];
+                    let mut k = 1usize;
+                    while k < vk {
+                        let sv = p_s[k * 32usize + r];
+                        if sv > tilem {
+                            tilem += sv - tilem;
+                        }
+                        k += 1usize;
+                    }
+                    let oldm = m_s[r];
+                    let newm = if tilem > oldm { tilem } else { oldm };
+                    let oldl = l_s[r];
+                    let alpha = if oldl > 0.0f32 {
+                        (oldm - newm).exp()
+                    } else {
+                        0.0f32
+                    };
+                    let mut sum = 0.0f32;
+                    let mut kk2 = 0usize;
+                    while kk2 < vk {
+                        let e = (p_s[kk2 * 32usize + r] - newm).exp();
+                        p_s[kk2 * 32usize + r] = e;
+                        sum += e;
+                        kk2 += 1usize;
+                    }
+                    m_s[r] = newm;
+                    l_s[r] = oldl * alpha + sum;
+                    a_s[r] = alpha;
+                }
+            }
+        }
+        sync_cube();
+
+        #[unroll]
+        for r in 0..8usize {
+            let row = group * 8usize + r;
+            let alpha = a_s[row];
+            #[unroll]
+            for j in 0..4usize {
+                acc[r * 4usize + j] *= alpha;
+            }
+        }
+        let mut kk = 0usize;
+        while kk < klen {
+            let t = t0 + kk;
+            #[unroll]
+            for j in 0..4usize {
+                vreg[j] = v_s[kk * 257usize + lane + j * 64usize];
+            }
+            #[unroll]
+            for r in 0..8usize {
+                let gidx = qb * 8usize + r;
+                let attended = start + gidx + 1usize;
+                if gidx < n_queries && t < attended {
+                    let p = p_s[kk * 32usize + group * 8usize + r];
+                    #[unroll]
+                    for j in 0..4usize {
+                        acc[r * 4usize + j] += p * vreg[j];
+                    }
+                }
+            }
+            kk += 1usize;
+        }
+        sync_cube();
+        t0 += 8usize;
+    }
+
+    #[unroll]
+    for r in 0..8usize {
+        let row = group * 8usize + r;
+        let gidx = qb * 8usize + r;
+        if gidx < n_queries {
+            let l = l_s[row];
+            let inv = if l > 0.0f32 { 1.0f32 / l } else { 0.0f32 };
+            let qh = kvh * 4usize + group;
+            let base = (gidx * n_heads + qh) * 256usize;
+            #[unroll]
+            for j in 0..4usize {
+                out[base + lane + j * 64usize] = acc[r * 4usize + j] * inv;
+            }
+        }
     }
 }
 
@@ -268,7 +516,8 @@ fn attn_output_paged(
     t0: usize,
     block_tokens: usize,
 ) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n_heads * head_dim {
         let h = i / head_dim;
         let d = i % head_dim;
@@ -288,7 +537,8 @@ fn attn_output_paged(
 
 #[cube(launch)]
 fn attn_gate(attn: &[f32], qfull: &[f32], out: &mut [f32], n_heads: usize, head_dim: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n_heads * head_dim {
         let h = i / head_dim;
         let d = i % head_dim;
@@ -307,7 +557,8 @@ fn attn_gate_batch(
     n_heads: usize,
     head_dim: usize,
 ) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     let q_rows = n_heads * head_dim;
     if i < count * q_rows {
         let tok = i / q_rows;
@@ -363,6 +614,33 @@ impl super::Ops {
             head_dim,
             rope_dim,
             pos,
+            freq_base,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn rope_apply_batch(
+        client: &Client,
+        x: &Handle,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        start: usize,
+        count: usize,
+        freq_base: f32,
+    ) {
+        let total = count * n_heads * (rope_dim / 2);
+        let (grid_count, block) = grid(total);
+        rope_apply_batch::launch(
+            client,
+            grid_count,
+            block,
+            arg(x, count * n_heads * head_dim),
+            n_heads,
+            head_dim,
+            rope_dim,
+            start,
+            count,
             freq_base,
         );
     }
@@ -800,5 +1078,45 @@ impl super::Ops {
             client, q, kcache, vcache, out, n_heads, n_kv, head_dim, n_queries, seq_len, scale,
             scratch,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_prefill(
+        client: &Client,
+        q: &Handle,
+        kcache: &Handle,
+        vcache: &Handle,
+        khost: &Handle,
+        vhost: &Handle,
+        out: &Handle,
+        n_heads: usize,
+        n_kv: usize,
+        gpu_rows: usize,
+        seq_len: usize,
+        n_queries: usize,
+        scale: f32,
+    ) {
+        let qblocks = n_queries.div_ceil(8);
+        let workgroups = n_kv * qblocks;
+        let count = CubeCount::Static(workgroups as u32, 1, 1);
+        let block = CubeDim::new_1d(256);
+        let host_rows = seq_len.saturating_sub(gpu_rows);
+        flash_prefill::launch(
+            client,
+            count,
+            block,
+            arg(q, n_queries * n_heads * 256),
+            arg(kcache, gpu_rows * n_kv * 256),
+            arg(vcache, gpu_rows * n_kv * 256),
+            arg(khost, host_rows * n_kv * 256),
+            arg(vhost, host_rows * n_kv * 256),
+            arg(out, n_queries * n_heads * 256),
+            n_heads,
+            n_kv,
+            gpu_rows,
+            seq_len,
+            n_queries,
+            scale,
+        );
     }
 }

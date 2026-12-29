@@ -766,7 +766,8 @@ impl Trunk {
         &mut self,
         ids: &[u32],
         state: &mut TrunkState,
-    ) -> Result<backend::Tensor<1>, String> {
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<backend::Tensor<1>>, String> {
         let start = state.tokens.len();
         let n = ids.len().checked_sub(start).ok_or_else(|| {
             format!(
@@ -777,6 +778,9 @@ impl Trunk {
         })?;
         if n == 0 {
             return Err("prefill: no prompt tokens to run".into());
+        }
+        if crate::arch::cancel_requested(cancel) {
+            return Ok(None);
         }
         let hp = self.hp.clone();
         let device = backend::vulkan_device();
@@ -789,21 +793,42 @@ impl Trunk {
         // Residual for the whole batch: hc copies of each token's embedding.
         let mut host = vec![0.0f32; n * hcw];
         for (i, &tok) in ids[start..].iter().enumerate() {
+            if i % 256 == 0 && crate::arch::cancel_requested(cancel) {
+                return Ok(None);
+            }
             let row = self.emb.row(tok as usize)?;
             for s in 0..hc {
                 host[i * hcw + s * ne..i * hcw + (s + 1) * ne].copy_from_slice(&row);
             }
         }
+        if crate::arch::cancel_requested(cancel) {
+            return Ok(None);
+        }
         let mut res = backend::upload_f32(&device, &host);
         drop(host);
 
         for layer in 0..layers {
-            if self.ple[layer].is_some() {
-                res = self.prefill_ple(res, ids, start, n, state, layer)?;
+            if crate::arch::cancel_requested(cancel) {
+                return Ok(None);
             }
-
-            let (moe_in, inject2) = self.prefill_dense(&res, start, n, state, layer)?;
-            let moe_out = moe_ffn_prefill(
+            if self.ple[layer].is_some() {
+                let Some(next) = self.prefill_ple(res, ids, start, n, state, layer, cancel)? else {
+                    return Ok(None);
+                };
+                res = next;
+            }
+            if crate::arch::cancel_requested(cancel) {
+                return Ok(None);
+            }
+            let Some((moe_in, inject2)) =
+                self.prefill_dense(&res, start, n, state, layer, cancel)?
+            else {
+                return Ok(None);
+            };
+            if crate::arch::cancel_requested(cancel) {
+                return Ok(None);
+            }
+            let Some(moe_out) = moe_ffn_prefill(
                 &moe_in,
                 n,
                 &self.moe[layer],
@@ -813,15 +838,25 @@ impl Trunk {
                 &self.experts,
                 &mut self.dense,
                 &mut self.prefill_stage,
-            )?;
+                cancel,
+            )?
+            else {
+                return Ok(None);
+            };
+            if crate::arch::cancel_requested(cancel) {
+                return Ok(None);
+            }
             res = combine_prefill(res, moe_out, inject2, n, hc, ne, inv_hc);
         }
 
+        if crate::arch::cancel_requested(cancel) {
+            return Ok(None);
+        }
         // Head input: the last prompt token's mixed residual.
         let last = res.clone().narrow(0, (n - 1) * hcw, hcw);
         let (mixed, _) = mix_tensor_batch(&last, &self.head_mix, &mut self.dense, 1)?;
         state.tokens = ids.to_vec();
-        Ok(mixed)
+        Ok(Some(mixed))
     }
 
     /// Host PLE pass over the whole prompt before the attn mix.
@@ -834,12 +869,16 @@ impl Trunk {
         n: usize,
         state: &mut TrunkState,
         layer: usize,
-    ) -> Result<backend::Tensor<1>, String> {
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<backend::Tensor<1>>, String> {
         let ple = self.ple[layer].as_ref().expect("PLE layer has weights");
         let hcw = self.hp.hc * self.hp.n_embd;
         let device = backend::vulkan_device();
         let mut host = backend::read_f32(&res, n * hcw)?;
         for (i, &tok) in ids[start..].iter().enumerate() {
+            if crate::arch::cancel_requested(cancel) {
+                return Ok(None);
+            }
             ple.apply(
                 &mut host[i * hcw..(i + 1) * hcw],
                 tok,
@@ -847,8 +886,11 @@ impl Trunk {
                 &mut state.ple[layer],
             )?;
         }
+        if crate::arch::cancel_requested(cancel) {
+            return Ok(None);
+        }
         let res = backend::upload_f32(&device, &host);
-        Ok(res)
+        Ok(Some(res))
     }
 
     /// Dense half of one layer, chunked so per-chunk activations stay bounded.
@@ -860,7 +902,8 @@ impl Trunk {
         n: usize,
         state: &mut TrunkState,
         layer: usize,
-    ) -> Result<(backend::Tensor<1>, backend::Tensor<1>), String> {
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<Option<(backend::Tensor<1>, backend::Tensor<1>)>, String> {
         let device = backend::vulkan_device();
         let ne = self.hp.n_embd;
         let hc = self.hp.hc;
@@ -868,14 +911,20 @@ impl Trunk {
         let mut inject2 = backend::alloc_f32(&device, n * hc);
         let mut off = 0usize;
         while off < n {
+            if crate::arch::cancel_requested(cancel) {
+                return Ok(None);
+            }
             let count = PREFILL_CHUNK.min(n - off);
             let (ffn_dst, ffn_inject) =
                 self.prefill_dense_chunk(res, state, layer, start, off, count)?;
             moe_in = backend::copy_f32(ffn_dst, 0, moe_in, off * ne, count * ne);
             inject2 = backend::copy_f32(ffn_inject, 0, inject2, off * hc, count * hc);
             off += count;
+            if crate::arch::cancel_requested(cancel) {
+                return Ok(None);
+            }
         }
-        Ok((moe_in, inject2))
+        Ok(Some((moe_in, inject2)))
     }
 
     /// Mix -> mixer -> combine -> ffn mix for one chunk of one layer.
@@ -2041,6 +2090,9 @@ impl super::ModelArch for Qwen4expArch {
                 self.ctx
             ));
         }
+        if options.is_cancelled() {
+            return Ok(super::GenReport::cancelled(prompt_ids.len()));
+        }
         let mut state = TrunkState::new(self.trunk.as_ref().ok_or("arch not set up")?);
         let mut sampler = crate::Sampler::new(options.sample.clone());
         let mut sampler_calls = 0u64;
@@ -2076,7 +2128,10 @@ impl super::ModelArch for Qwen4expArch {
         let mut logits = Vec::new();
         let mut greedy_next: u32 = 0;
         let prompt_len = prompt_ids.len();
-        let can_batch = resume == 0
+        let mut prefill_cancelled = options.is_cancelled();
+        let mut prefilled = resume;
+        let can_batch = !prefill_cancelled
+            && resume == 0
             && prompt_len > 0
             && self
                 .trunk
@@ -2084,32 +2139,47 @@ impl super::ModelArch for Qwen4expArch {
                 .is_some_and(|t| t.prefill_supported(prompt_len));
         if can_batch {
             let _ps = tracing::trace_span!("prefill", tokens = prompt_len).entered();
-            let mixed = self
-                .trunk
-                .as_mut()
-                .expect("arch not set up")
-                .prefill(prompt_ids, &mut state)?;
-            let boundary_tok = if greedy {
-                let t = self
-                    .trunk
-                    .as_ref()
-                    .expect("arch not set up")
-                    .head_greedy(&mixed)?;
-                greedy_next = t;
-                t
+            let mixed = self.trunk.as_mut().expect("arch not set up").prefill(
+                prompt_ids,
+                &mut state,
+                options.cancel.as_deref(),
+            )?;
+            if let Some(mixed) = mixed {
+                prefilled = prompt_len;
+                if options.is_cancelled() {
+                    prefill_cancelled = true;
+                } else {
+                    let boundary_tok = if greedy {
+                        let t = self
+                            .trunk
+                            .as_ref()
+                            .expect("arch not set up")
+                            .head_greedy(&mixed)?;
+                        greedy_next = t;
+                        t
+                    } else {
+                        logits = self
+                            .trunk
+                            .as_ref()
+                            .expect("arch not set up")
+                            .head_logits(&mixed)?;
+                        argmax(&logits) as u32
+                    };
+                    if options.is_cancelled() {
+                        prefill_cancelled = true;
+                    } else if crate::prefix::should_store(prompt_len, prompt_len) {
+                        store_boundary(self, &state, prompt_ids, prompt_len, boundary_tok);
+                    }
+                }
             } else {
-                logits = self
-                    .trunk
-                    .as_ref()
-                    .expect("arch not set up")
-                    .head_logits(&mixed)?;
-                argmax(&logits) as u32
-            };
-            if prompt_len.is_multiple_of(crate::prefix::GRID) {
-                store_boundary(self, &state, prompt_ids, prompt_len, boundary_tok);
+                prefill_cancelled = true;
             }
-        } else {
+        } else if !prefill_cancelled {
             for (pos, &token) in prompt_ids.iter().enumerate().skip(resume) {
+                if options.is_cancelled() {
+                    prefill_cancelled = true;
+                    break;
+                }
                 let trunk = self.trunk.as_mut().expect("arch not set up");
                 let boundary_tok = if greedy {
                     let t = trunk.greedy_step(token, pos, &mut state)?;
@@ -2119,14 +2189,18 @@ impl super::ModelArch for Qwen4expArch {
                     logits = trunk.step(token, pos, &mut state)?;
                     argmax(&logits) as u32
                 };
-                let done = pos + 1;
-                if done.is_multiple_of(crate::prefix::GRID) {
-                    store_boundary(self, &state, prompt_ids, done, boundary_tok);
+                prefilled = pos + 1;
+                if options.is_cancelled() {
+                    prefill_cancelled = true;
+                    break;
+                }
+                if crate::prefix::should_store(prefilled, prompt_len) {
+                    store_boundary(self, &state, prompt_ids, prefilled, boundary_tok);
                 }
             }
         }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
-        let computed = prompt_len - resume;
+        let computed = prefilled.saturating_sub(resume);
         let prefill_tok_s = if prefill_ms > 0.0 && computed > 0 {
             computed as f64 / (prefill_ms / 1000.0)
         } else {
@@ -2138,13 +2212,24 @@ impl super::ModelArch for Qwen4expArch {
 
         let mut generated = Vec::with_capacity(options.max_tokens);
         let mut history = prompt_ids.to_vec();
-        let mut stop = super::StopReason::MaxTokens;
+        let mut stop = if prefill_cancelled || options.is_cancelled() {
+            super::StopReason::Cancelled
+        } else {
+            super::StopReason::MaxTokens
+        };
         let mut decode_total_ms = 0.0f64;
         let mut steps_timed = 0usize;
         // Span scope the CLI report sums step/block/moe/head timings under.
         let _decode = tracing::trace_span!("decode").entered();
 
         for step in 0..options.max_tokens {
+            if stop != super::StopReason::MaxTokens {
+                break;
+            }
+            if options.is_cancelled() {
+                stop = super::StopReason::Cancelled;
+                break;
+            }
             let tok = if let Some(forced) = crate::sample::reasoning_force(
                 &generated,
                 options.reasoning_budget,
@@ -2164,7 +2249,7 @@ impl super::ModelArch for Qwen4expArch {
             };
             generated.push(tok);
             history.push(tok);
-            if !on_token(tok) {
+            if options.is_cancelled() || !on_token(tok) {
                 stop = super::StopReason::Cancelled;
                 break;
             }
@@ -2173,6 +2258,10 @@ impl super::ModelArch for Qwen4expArch {
                 break;
             }
             if generated.len() == options.max_tokens {
+                break;
+            }
+            if options.is_cancelled() {
+                stop = super::StopReason::Cancelled;
                 break;
             }
             // The next token's logits. The first sample came from prefill,
@@ -2191,6 +2280,10 @@ impl super::ModelArch for Qwen4expArch {
                     &mut state,
                 )?;
             }
+            if options.is_cancelled() {
+                stop = super::StopReason::Cancelled;
+                break;
+            }
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             decode_total_ms += ms;
             steps_timed += 1;
@@ -2201,6 +2294,9 @@ impl super::ModelArch for Qwen4expArch {
                     1000.0 / ms
                 );
             }
+        }
+        if stop == super::StopReason::Cancelled {
+            hoshino_kernels::backend::sync();
         }
 
         let decode_ms_per_tok = if steps_timed > 0 {

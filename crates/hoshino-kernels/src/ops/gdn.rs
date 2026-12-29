@@ -18,7 +18,8 @@ fn conv1d_silu(
     channels: usize,
     key_dim: usize,
 ) {
-    let c = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let c = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if c < channels {
         let mut sum = 0.0f32;
         for k in 0..4usize {
@@ -52,7 +53,8 @@ fn gdn_gates(
     beta: &mut [f32],
     n_heads: usize,
 ) {
-    let h = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let h = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if h < n_heads {
         let b = beta_in[h];
         beta[h] = 1.0f32 / (1.0f32 + (-b).exp());
@@ -79,7 +81,8 @@ fn gdn_step(
     n_k_heads: usize,
     head_dim: usize,
 ) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n_v_heads * head_dim {
         let hv = i / head_dim;
         let hd = i % head_dim;

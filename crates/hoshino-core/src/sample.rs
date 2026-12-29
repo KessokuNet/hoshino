@@ -8,7 +8,8 @@
 //! that chain.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// One generation. `max_tokens` is the cap. The sampler is greedy unless
 /// [`SampleParams`] says otherwise. `reasoning_budget` forces `think_end`
@@ -19,6 +20,9 @@ pub struct GenerateOptions {
     pub sample: SampleParams,
     pub reasoning_budget: Option<usize>,
     pub think_end: Option<u32>,
+    /// Set to stop prefill and decode early; the backend checks this at
+    /// token, chunk and layer boundaries and drains queued GPU work on abort.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl GenerateOptions {
@@ -28,7 +32,19 @@ impl GenerateOptions {
             sample: SampleParams::greedy(),
             reasoning_budget: None,
             think_end: None,
+            cancel: None,
         }
+    }
+
+    pub fn with_cancel(mut self, cancel: Arc<AtomicBool>) -> Self {
+        self.cancel = Some(cancel);
+        self
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
     }
 }
 

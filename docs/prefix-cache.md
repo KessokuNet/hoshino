@@ -37,16 +37,20 @@ halves are widened. That is two bytes more than PQ2_0, not sixteen. Codes are
 chosen against the stored f16 scales. Recurrent state is never this codec.
 
 Grid is 256 tokens, the same as one prefill chunk, because that is when the
-device state is consistent. A prompt shorter than 256 stores nothing.
+device state is consistent. A prompt shorter than 256 stores nothing. Snapshots
+are written at power-of-two grid boundaries (256, 512, 1024, ...) and at the
+prompt's last grid boundary. Storing every boundary would copy the whole prefix
+at each 256-token chunk and make long prefill quadratic.
 
 ## Tiers
 
 `--prefix-cache` is the directory (env `HOSHINO_PREFIX_CACHE`). Unset means
 the cache is off. The store creates it mode 0700 and each file mode 0600,
 written to a temp name and renamed. RAM is an LRU in front of that directory
-(`--prefix-ram`, default `512MiB`). Disk eviction is LRU by mtime
-(`--prefix-disk`, default `8GiB`). A snapshot larger than a cap is not kept on
-that tier.
+(`--prefix-ram`, default `512MiB`). Disk writes are queued to one worker thread
+so prefill does not wait on fsync; if the queue is full the snapshot is
+dropped. Disk eviction is LRU by mtime (`--prefix-disk`, default `8GiB`). A
+snapshot larger than a cap is not kept on that tier.
 
 `--prefix-kv` (env `HOSHINO_PREFIX_KV`) is `pq2_0m` (default) or `f32`.
 
@@ -56,8 +60,9 @@ Longest grid prefix of the prompt. The runner clears device state, copies the
 snapshot back, and prefills only the suffix. A prompt that ends on the grid
 also restores the stored greedy token, so the first sample is not recomputed.
 
-`qwen35` and `qwen4exp` read the cache. A snapshot that fails to decode is a
-miss, not a partial KV restore.
+All supported architectures (`qwen35`, `qwen4exp`, `lfm3`, `dory2`) read and
+write the cache. A snapshot that fails to decode is a miss, not a partial KV
+restore.
 
 ## What is identical
 

@@ -7,7 +7,7 @@
 //! carries no template falls back to plain ChatML.
 
 use hf_chat_template::{ChatTemplate as HfTemplate, Content, Message as HfMessage, RenderInput};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 
 use hoshino_gguf::GgufFile;
@@ -20,12 +20,37 @@ use hoshino_gguf::GgufFile;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_content")]
     pub content: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_vec")]
     pub tool_calls: Vec<Value>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+fn deserialize_content<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    match Option::<Value>::deserialize(deserializer)? {
+        None | Some(Value::Null) => Ok(String::new()),
+        Some(Value::String(s)) => Ok(s),
+        Some(Value::Array(parts)) => Ok(parts
+            .into_iter()
+            .filter_map(|p| p.get("text").and_then(Value::as_str).map(str::to_owned))
+            .collect::<Vec<_>>()
+            .join("")),
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "message content must be a string or content parts, got {other}"
+        ))),
+    }
+}
+
+fn deserialize_null_vec<'de, D>(deserializer: D) -> Result<Vec<Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Option::<Vec<Value>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
 impl ChatMessage {
@@ -174,6 +199,20 @@ mod tests {
             .unwrap();
         assert!(out.contains("user"));
         assert!(out.contains("hi"));
+    }
+
+    #[test]
+    fn null_content_and_tool_calls_deserialize() {
+        let msgs: Vec<ChatMessage> = serde_json::from_str(
+            r#"[
+                {"role":"assistant","content":null,"tool_calls":[{"id":"a"}]},
+                {"role":"user","content":[{"type":"text","text":"hi"},{"type":"text","text":" there"}]}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(msgs[0].content, "");
+        assert_eq!(msgs[0].tool_calls.len(), 1);
+        assert_eq!(msgs[1].content, "hi there");
     }
 
     #[test]

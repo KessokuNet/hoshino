@@ -274,6 +274,33 @@ pub fn embed_q2bits(
     }
 }
 
+/// `count` Q2_0 / PQ2_0 embedding rows into `out` starting at `out[0]`.
+#[cube(launch)]
+pub fn embed_q2bits_batch(
+    ids: &[u32],
+    start: usize,
+    w: &[u32],
+    out: &mut [f32],
+    dim: usize,
+    elems: usize,
+    block_bytes: usize,
+    count: usize,
+) {
+    let slice = CUBE_POS_X as usize * 64usize + UNIT_POS_X as usize;
+    let nslice = dim / 32usize;
+    if slice < nslice * count {
+        let t = slice / nslice;
+        let s = slice % nslice;
+        let row = ids[start + t] as usize;
+        let per = elems / 32usize;
+        let b = s / per;
+        let si = s % per;
+        let nb = dim / elems;
+        let base = row * nb * block_bytes + b * block_bytes;
+        store_pq2_slice(load_pq2_slice(w, base, si), out, t * dim + b * elems);
+    }
+}
+
 #[cube(launch)]
 pub fn matvec_f32(w: &[f32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim: usize) {
     let tid = UNIT_POS_X as usize;
@@ -296,8 +323,45 @@ pub fn matvec_f32(w: &[f32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim:
 }
 
 #[cube(launch)]
+pub fn embed_q6k_batch(
+    ids: &[u32],
+    start: usize,
+    w: &[u32],
+    out: &mut [f32],
+    dim: usize,
+    count: usize,
+) {
+    let e = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
+    if e < dim * count {
+        let t = e / dim;
+        let jj = e % dim;
+        let row = ids[start + t] as usize;
+        let nb = dim / 256usize;
+        let b = jj / 256usize;
+        let j = jj % 256usize;
+        let block_byte = row * nb * Q6_K_BLOCK_BYTES + b * Q6_K_BLOCK_BYTES;
+        let half = j / 128usize;
+        let r = j % 128usize;
+        let seg = r / 32usize;
+        let l = r % 32usize;
+        let ql_off = block_byte + Q6K_QL_OFF + half * 64usize + l + (seg % 2usize) * 32usize;
+        let ql_byte = word_at(w, ql_off) & 0xFFu32;
+        let qlo = if seg >= 2usize { ql_byte >> 4u32 } else { ql_byte & 0x0Fu32 };
+        let qh_byte = word_at(w, block_byte + Q6K_QH_OFF + half * 32usize + l) & 0xFFu32;
+        let qh2 = (qh_byte >> u32::cast_from(seg * 2usize)) & 0x03u32;
+        let q = i32::cast_from(qlo | (qh2 << 4u32)) - 32;
+        let sc_idx = half * 8usize + seg * 2usize + l / 16usize;
+        let sc = i8_from_bits(word_at(w, block_byte + Q6K_SCALE_OFF + sc_idx));
+        let d = f16_word_at(w, block_byte + Q6K_D_OFF);
+        out[e] = d * sc * f32::cast_from(q);
+    }
+}
+
+#[cube(launch)]
 pub fn embed_q6k(ids: &[u32], idx: usize, w: &[u32], out: &mut [f32], dim: usize) {
-    let e = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let e = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if e < dim {
         let row = ids[idx] as usize;
         let nb = dim / 256usize;
@@ -2642,6 +2706,64 @@ impl super::Ops {
             dim,
             fmt.block_elems,
             fmt.block_bytes,
+        );
+    }
+
+    pub fn embed_q2_batch(
+        client: &Client,
+        fmt: QuantFormat,
+        ids: &Handle,
+        ids_len: usize,
+        start: usize,
+        w: &Handle,
+        w_words: usize,
+        out: &Handle,
+        dim: usize,
+        n_tokens: usize,
+    ) {
+        let total_slices = (dim / 32) * n_tokens;
+        let groups = total_slices.div_ceil(64).max(1);
+        let gx = groups.min(65535);
+        let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, 1);
+
+        embed_q2bits_batch::launch(
+            client,
+            count,
+            CubeDim::new_1d(64),
+            arg(ids, ids_len),
+            start,
+            arg(w, w_words),
+            arg(out, dim * n_tokens),
+            dim,
+            fmt.block_elems,
+            fmt.block_bytes,
+            n_tokens,
+        );
+    }
+
+    pub fn embed_q6k_batch(
+        client: &Client,
+        ids: &Handle,
+        ids_len: usize,
+        start: usize,
+        w: &Handle,
+        w_words: usize,
+        out: &Handle,
+        dim: usize,
+        n_tokens: usize,
+    ) {
+        let (count, dim_block) = grid(dim * n_tokens);
+
+        embed_q6k_batch::launch(
+            client,
+            count,
+            dim_block,
+            arg(ids, ids_len),
+            start,
+            arg(w, w_words),
+            arg(out, dim * n_tokens),
+            dim,
+            n_tokens,
         );
     }
 

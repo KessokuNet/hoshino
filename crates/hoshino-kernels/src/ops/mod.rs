@@ -26,8 +26,11 @@ pub(crate) use linear::eq_tab;
 pub struct Ops;
 
 pub(crate) fn grid(n: usize) -> (CubeCount, CubeDim) {
+    // Dispatch dimensions cap at 65535 workgroups, so spill blocks onto y.
+    let blocks = n.div_ceil(256).max(1);
+    let gx = blocks.min(65535);
     (
-        CubeCount::Static(n.div_ceil(256) as u32, 1, 1),
+        CubeCount::Static(gx as u32, blocks.div_ceil(gx) as u32, 1),
         CubeDim::new_1d(256),
     )
 }

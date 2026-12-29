@@ -24,6 +24,8 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::thread::JoinHandle;
 use std::time::SystemTime;
 
 use hoshino_gguf::loader::GgufFile;
@@ -429,6 +431,16 @@ fn key_bytes(stamp: &[u8], kv: KvDtype, ids: &[u32]) -> blake3::Hash {
     h.finalize()
 }
 
+/// Grid boundaries worth snapshotting: powers of two for shared prefixes,
+/// plus the prompt's own last boundary for the next turn's full hit.
+/// Storing every grid boundary would make long prefill quadratic in copies.
+pub fn should_store(n: usize, prompt_len: usize) -> bool {
+    if n == 0 || n > prompt_len || !n.is_multiple_of(GRID) {
+        return false;
+    }
+    n == prompt_len / GRID * GRID || (n / GRID).is_power_of_two()
+}
+
 fn key_hex(stamp: &[u8], kv: KvDtype, ids: &[u32]) -> String {
     key_bytes(stamp, kv, ids).to_hex().to_string()
 }
@@ -479,6 +491,21 @@ pub struct Store {
     dir: PathBuf,
     ram: Ram,
     disk_cap: u64,
+    writer: DiskWriter,
+}
+
+struct DiskWriter {
+    tx: Option<SyncSender<(String, Vec<u8>)>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for DiskWriter {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
 }
 
 impl Store {
@@ -490,6 +517,23 @@ impl Store {
             .map_err(|e| format!("prefix cache dir {}: {e}", dir.display()))?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("prefix cache dir mode: {e}"))?;
+        let (tx, rx) = mpsc::sync_channel::<(String, Vec<u8>)>(4);
+        let worker_dir = dir.clone();
+        let handle = std::thread::Builder::new()
+            .name("hoshino-prefix-disk".into())
+            .spawn(move || {
+                while let Ok((key, bytes)) = rx.recv() {
+                    let final_path = worker_dir.join(format!("{key}.bin"));
+                    let tmp = worker_dir.join(format!("{key}.{}.tmp", std::process::id()));
+                    if let Err(e) = write_atomic(&tmp, &final_path, &bytes) {
+                        tracing::warn!(error = %e, "prefix cache write failed");
+                        let _ = fs::remove_file(&tmp);
+                        continue;
+                    }
+                    evict_disk(&worker_dir, disk_cap);
+                }
+            })
+            .map_err(|e| format!("prefix disk writer: {e}"))?;
         Ok(Self {
             dir,
             ram: Ram {
@@ -499,6 +543,10 @@ impl Store {
                 map: HashMap::new(),
             },
             disk_cap,
+            writer: DiskWriter {
+                tx: Some(tx),
+                handle: Some(handle),
+            },
         })
     }
 
@@ -513,43 +561,21 @@ impl Store {
     }
 
     pub fn put(&mut self, key: &str, bytes: Vec<u8>) {
-        self.ram.put(key.to_string(), bytes.clone());
+        if bytes.len() <= self.ram.cap {
+            self.ram.put(key.to_string(), bytes.clone());
+        }
         if bytes.len() as u64 > self.disk_cap {
             return;
         }
-        let final_path = self.dir.join(format!("{key}.bin"));
-        let tmp = self.dir.join(format!("{key}.{}.tmp", std::process::id()));
-        if let Err(e) = write_atomic(&tmp, &final_path, &bytes) {
-            tracing::warn!(error = %e, "prefix cache write failed");
-            let _ = fs::remove_file(&tmp);
-            return;
-        }
-        self.evict_disk();
-    }
-
-    fn evict_disk(&self) {
-        let mut files = Vec::new();
-        let Ok(rd) = fs::read_dir(&self.dir) else {
+        let Some(tx) = self.writer.tx.as_ref() else {
             return;
         };
-        for ent in rd.flatten() {
-            let path = ent.path();
-            if path.extension().and_then(|s| s.to_str()) != Some("bin") {
-                continue;
+        match tx.try_send((key.to_string(), bytes)) {
+            Ok(()) => {}
+            Err(TrySendError::Full((key, _))) => {
+                tracing::debug!(key = %key, "prefix disk queue full; dropped");
             }
-            let Ok(meta) = ent.metadata() else { continue };
-            let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-            files.push((modified, meta.len(), path));
-        }
-        files.sort_by_key(|(t, _, _)| *t);
-        let mut total: u64 = files.iter().map(|(_, n, _)| *n).sum();
-        for (_, n, path) in files {
-            if total <= self.disk_cap {
-                break;
-            }
-            if fs::remove_file(&path).is_ok() {
-                total = total.saturating_sub(n);
-            }
+            Err(TrySendError::Disconnected(_)) => {}
         }
     }
 }
@@ -571,6 +597,32 @@ fn write_atomic(tmp: &Path, final_path: &Path, bytes: &[u8]) -> Result<(), Strin
     fs::set_permissions(tmp, fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("mode {}: {e}", tmp.display()))?;
     fs::rename(tmp, final_path).map_err(|e| format!("rename {}: {e}", final_path.display()))
+}
+
+fn evict_disk(dir: &Path, cap: u64) {
+    let mut files = Vec::new();
+    let Ok(rd) = fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let path = ent.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("bin") {
+            continue;
+        }
+        let Ok(meta) = ent.metadata() else { continue };
+        let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        files.push((modified, meta.len(), path));
+    }
+    files.sort_by_key(|(t, _, _)| *t);
+    let mut total: u64 = files.iter().map(|(_, n, _)| *n).sum();
+    for (_, n, path) in files {
+        if total <= cap {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total = total.saturating_sub(n);
+        }
+    }
 }
 
 /// qwen35's view of the cache. `None` from [`Cache::open`] means prefill
@@ -771,6 +823,9 @@ mod tests {
         assert_eq!(mode, 0o700);
         let snap = encode(&sample(KvDtype::F32));
         store.put("abc", snap.clone());
+        assert!(store.get("missing").is_none());
+        // RAM cap 64 bytes: the snapshot is larger, so it lives on disk only.
+        drop(store);
         let path = dir.join("abc.bin");
         let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(file_mode, 0o600);
@@ -779,13 +834,23 @@ mod tests {
                 .unwrap()
                 .all(|e| { !e.unwrap().path().extension().is_some_and(|x| x == "tmp") })
         );
-        assert_eq!(store.get("abc").unwrap(), snap);
-        assert!(store.get("missing").is_none());
-        // RAM cap 64 bytes: the snapshot is larger, so it lives on disk only.
-        drop(store);
         let mut store = Store::open(dir.clone(), 64, 10_000).unwrap();
         assert_eq!(store.get("abc").unwrap(), snap);
+        assert!(store.get("missing").is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_boundaries_are_powers_of_two_and_the_last() {
+        assert!(!should_store(0, 1000));
+        assert!(!should_store(255, 1000));
+        assert!(should_store(256, 1000));
+        assert!(should_store(512, 1000));
+        assert!(should_store(768, 1000));
+        assert!(!should_store(1024, 1000));
+        assert!(!should_store(768, 1300));
+        assert!(should_store(1024, 1300));
+        assert!(should_store(1280, 1300));
     }
 
     #[test]

@@ -12,8 +12,11 @@ use cubecl_runtime::server::Handle;
 use crate::ops::arg;
 
 fn grid(n: usize) -> (CubeCount, CubeDim) {
+    // Dispatch dimensions cap at 65535 workgroups, so spill blocks onto y.
+    let blocks = n.div_ceil(256).max(1);
+    let gx = blocks.min(65535);
     (
-        CubeCount::Static(n.div_ceil(256) as u32, 1, 1),
+        CubeCount::Static(gx as u32, blocks.div_ceil(gx) as u32, 1),
         CubeDim::new_1d(256),
     )
 }
@@ -99,7 +102,8 @@ pub fn gdp_step(
     sv: usize,
     m: usize,
 ) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     let total = n_v * sv;
     if i < total {
         let hv = i / sv;
@@ -152,7 +156,8 @@ pub fn conv_silu(
     channels: usize,
     klen: usize,
 ) {
-    let c = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let c = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if c < channels {
         let mut sum = 0.0f32;
         for k in 0..klen {
@@ -175,7 +180,8 @@ pub fn conv_silu(
 /// `concat(v, k, q)` in the order the conv sections assume.
 #[cube(launch)]
 pub fn pack_gdp(v: &[f32], k: &[f32], q: &[f32], out: &mut [f32], vd: usize, kd: usize, m: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     let nv = m * vd;
     let nk = m * kd;
     let n = nv + nk + kd;
@@ -232,7 +238,8 @@ pub fn gdp_out(
 
 #[cube(launch)]
 pub fn add_bias(out: &mut [f32], bias: &[f32], n: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n {
         out[i] += bias[i];
     }
@@ -240,7 +247,8 @@ pub fn add_bias(out: &mut [f32], bias: &[f32], n: usize) {
 
 #[cube(launch)]
 pub fn silu(x: &[f32], out: &mut [f32], n: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n {
         let v = x[i];
         out[i] = v / (1.0f32 + (-v).exp());
@@ -249,7 +257,8 @@ pub fn silu(x: &[f32], out: &mut [f32], n: usize) {
 
 #[cube(launch)]
 pub fn relu2(x: &[f32], out: &mut [f32], n: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n {
         let v = f32::max(x[i], 0.0f32);
         out[i] = v * v;
@@ -259,7 +268,8 @@ pub fn relu2(x: &[f32], out: &mut [f32], n: usize) {
 /// `out = x * (scale + 1) + shift`. The `+ 1` is `ggml_scale_bias(..., 1, 1)`.
 #[cube(launch)]
 pub fn film(x: &[f32], scale: &[f32], shift: &[f32], out: &mut [f32], n: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n {
         out[i] = x[i] * (scale[i] + 1.0f32) + shift[i];
     }
@@ -269,7 +279,8 @@ pub fn film(x: &[f32], scale: &[f32], shift: &[f32], out: &mut [f32], n: usize) 
 /// every layer gate, and 0 on later exit gates.
 #[cube(launch)]
 pub fn mul_shift(x: &[f32], gate: &[f32], out: &mut [f32], n: usize, add: f32) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n {
         out[i] = x[i] * (gate[i] + add);
     }
@@ -277,7 +288,8 @@ pub fn mul_shift(x: &[f32], gate: &[f32], out: &mut [f32], n: usize, add: f32) {
 
 #[cube(launch)]
 pub fn mul(a: &[f32], b: &[f32], out: &mut [f32], n: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n {
         out[i] = a[i] * b[i];
     }
@@ -286,7 +298,8 @@ pub fn mul(a: &[f32], b: &[f32], out: &mut [f32], n: usize) {
 /// `state += (cur - state) * beta * (gate + add)`.
 #[cube(launch)]
 pub fn state_mix(state: &mut [f32], cur: &[f32], beta: &[f32], gate: &[f32], n: usize, add: f32) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n {
         let s = state[i];
         state[i] = s + (cur[i] - s) * beta[i] * (gate[i] + add);
@@ -295,7 +308,8 @@ pub fn state_mix(state: &mut [f32], cur: &[f32], beta: &[f32], gate: &[f32], n: 
 
 #[cube(launch)]
 pub fn sigmoid_mul(x: &[f32], alpha: &[f32], out: &mut [f32], n: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n {
         let v = x[i];
         out[i] = (1.0f32 / (1.0f32 + (-v).exp())) * alpha[i];
@@ -304,7 +318,8 @@ pub fn sigmoid_mul(x: &[f32], alpha: &[f32], out: &mut [f32], n: usize) {
 
 #[cube(launch)]
 pub fn softplus_k(x: &[f32], out: &mut [f32], n: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n {
         let v = x[i];
         out[i] = if v > 0.0f32 {

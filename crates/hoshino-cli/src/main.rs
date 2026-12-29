@@ -133,6 +133,10 @@ struct RunArgs {
     /// Prompt to encode
     prompt: Option<String>,
 
+    /// Read the prompt from a file
+    #[arg(long, conflicts_with = "prompt")]
+    prompt_file: Option<PathBuf>,
+
     #[command(flatten)]
     runtime: RuntimeArgs,
 
@@ -360,7 +364,7 @@ fn main() {
     let cli = Cli::parse_from(cli_args());
     // The TUI owns the terminal; stderr logs would be painted over the screen.
     // `inspect` writes structured data to stdout, so keep stderr quiet too.
-    init_tracing(!matches!(
+    init_tracing(matches!(
         &cli.command,
         Command::Chat(_) | Command::Inspect(_)
     ));
@@ -369,6 +373,7 @@ fn main() {
         Command::Chat(args) => run_chat(
             RunArgs {
                 prompt: None,
+                prompt_file: None,
                 runtime: args.runtime,
                 model: args.model,
                 repo: args.repo,
@@ -664,9 +669,19 @@ fn load_runner(
 }
 
 fn run_once(args: RunArgs) {
-    let Some(prompt) = args.prompt.as_deref() else {
-        eprintln!("a prompt is required (or use `hoshino chat`)");
-        std::process::exit(2);
+    let prompt = match (args.prompt.as_deref(), args.prompt_file.as_deref()) {
+        (Some(p), None) => p.to_string(),
+        (None, Some(path)) => match std::fs::read_to_string(path) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("{}: {e}", path.display());
+                std::process::exit(1);
+            }
+        },
+        _ => {
+            eprintln!("a prompt is required (or use --prompt-file or `hoshino chat`)");
+            std::process::exit(2);
+        }
     };
     let times = span_time::times();
     let (tok, mut model, prompt_ids, load_ms) = {
@@ -678,7 +693,7 @@ fn run_once(args: RunArgs) {
                 std::process::exit(1);
             }
         };
-        let prompt_ids = match tok.encode(prompt) {
+        let prompt_ids = match tok.encode(&prompt) {
             Ok(ids) => ids,
             Err(e) => {
                 eprintln!("{e}");

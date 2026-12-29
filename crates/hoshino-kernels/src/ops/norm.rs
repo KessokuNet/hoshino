@@ -223,7 +223,8 @@ fn hc_rms_norm_q8_batch(
 
 #[cube(launch)]
 fn hc_lo_act(buf: &mut [f32], scale: f32, n: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n {
         let v = buf[i] * scale;
         buf[i] = v / (1.0f32 + f32::exp(-v));
@@ -232,7 +233,8 @@ fn hc_lo_act(buf: &mut [f32], scale: f32, n: usize) {
 
 #[cube(launch)]
 fn hc_gate_sum(xn: &[f32], gate: &[f32], out: &mut [f32], hc: usize, ne: usize, scale: f32) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < ne {
         let mut acc = 0.0f32;
         for s in 0..hc {
@@ -254,7 +256,8 @@ fn hc_gate_sum_batch(
     ne: usize,
     scale: f32,
 ) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < count * ne {
         let tok = i / ne;
         let j = i % ne;
@@ -271,7 +274,8 @@ fn hc_gate_sum_batch(
 
 #[cube(launch)]
 fn hc_combine(res: &mut [f32], sub: &[f32], inject: &[f32], hc: usize, ne: usize, inv_hc: f32) {
-    let idx = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let idx = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if idx < hc * ne {
         let s = idx / ne;
         let i = idx % ne;
@@ -290,7 +294,8 @@ fn hc_combine_batch(
     ne: usize,
     inv_hc: f32,
 ) {
-    let idx = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let idx = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if idx < count * hc * ne {
         let tok = idx / (hc * ne);
         let rem = idx % (hc * ne);

@@ -8,7 +8,8 @@ use super::{arg, grid};
 
 #[cube(launch)]
 fn add_inplace(buf: &mut [f32], delta: &[f32], n: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n {
         buf[i] += delta[i];
     }
@@ -16,7 +17,8 @@ fn add_inplace(buf: &mut [f32], delta: &[f32], n: usize) {
 
 #[cube(launch)]
 fn axpy(acc: &mut [f32], src: &[f32], weight: f32, n: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n {
         acc[i] += weight * src[i];
     }
@@ -24,7 +26,8 @@ fn axpy(acc: &mut [f32], src: &[f32], weight: f32, n: usize) {
 
 #[cube(launch)]
 fn axpy_rows(acc: &mut [f32], src: &[f32], weights: &[f32], n_exp: usize, rows: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < rows {
         let mut sum = 0.0f32;
         for e in 0..n_exp {
@@ -36,7 +39,8 @@ fn axpy_rows(acc: &mut [f32], src: &[f32], weights: &[f32], n_exp: usize, rows: 
 
 #[cube(launch)]
 fn gated_add(routed: &mut [f32], shared: &[f32], glyph: &[f32], n: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n {
         let s = 1.0f32 / (1.0f32 + (-glyph[0]).exp());
         routed[i] += s * shared[i];
@@ -45,7 +49,8 @@ fn gated_add(routed: &mut [f32], shared: &[f32], glyph: &[f32], n: usize) {
 
 #[cube(launch)]
 fn gated_add_batch(routed: &mut [f32], shared: &[f32], glyph: &[f32], count: usize, ne: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < count * ne {
         let tok = i / ne;
         let s = 1.0f32 / (1.0f32 + (-glyph[tok]).exp());
@@ -55,7 +60,8 @@ fn gated_add_batch(routed: &mut [f32], shared: &[f32], glyph: &[f32], count: usi
 
 #[cube(launch)]
 fn swiglu(gate: &[f32], up: &[f32], out: &mut [f32], n: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n {
         let g = gate[i];
         out[i] = g / (1.0f32 + (-g).exp()) * up[i];
@@ -71,7 +77,8 @@ fn routed_combine(
     ne: usize,
     n_used: usize,
 ) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < count * ne {
         let tok = i / ne;
         let j = i % ne;
@@ -89,7 +96,8 @@ fn routed_combine(
 #[cube(launch)]
 #[allow(clippy::erasing_op)]
 fn routed_topk(logits: &[f32], sel: &mut [f32], wt: &mut [f32], n: usize, k: usize) {
-    let lane = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let lane = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if lane == 0usize {
         let mut p0: i32 = lane as i32 * 0 - 1;
         let mut p1: i32 = lane as i32 * 0 - 1;
@@ -186,7 +194,8 @@ fn head_gather_scale(
     lo_rows: usize,
     n_vocab: usize,
 ) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n_vocab {
         let src = perm[i] as usize;
         let v = if src < lo_rows {
@@ -200,7 +209,8 @@ fn head_gather_scale(
 
 #[cube(launch)]
 fn argmax1(logits: &[f32], vals: &mut [f32], idxs: &mut [u32], n: usize, chunks: usize) {
-    let c = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let c = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if c < chunks {
         let mut best = logits[c];
         let mut bi = u32::cast_from(c);
@@ -220,7 +230,8 @@ fn argmax1(logits: &[f32], vals: &mut [f32], idxs: &mut [u32], n: usize, chunks:
 
 #[cube(launch)]
 fn argmax2(vals: &[f32], idxs: &[u32], tok_out: &mut [u32], chunks: usize) {
-    let c = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let c = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if c == 0usize {
         let mut best = vals[0];
         let mut bi = idxs[0];
@@ -244,7 +255,8 @@ fn set_id(ids: &mut [u32], pos: usize, val: u32) {
 
 #[cube(launch)]
 fn copy_f32(src: &[f32], dst: &mut [f32], src_off: usize, dst_off: usize, n: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n {
         dst[dst_off + i] = src[src_off + i];
     }
@@ -252,7 +264,8 @@ fn copy_f32(src: &[f32], dst: &mut [f32], src_off: usize, dst_off: usize, n: usi
 
 #[cube(launch)]
 fn zero_fill(buf: &mut [f32], n: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n {
         buf[i] = 0.0f32;
     }

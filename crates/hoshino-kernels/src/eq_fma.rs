@@ -70,10 +70,11 @@ pub fn launch(
     );
     if splits > 1 {
         let n = m * out_dim;
-        let groups = n.div_ceil(256) as u32;
+        let blocks = n.div_ceil(256).max(1);
+        let gx = blocks.min(65535);
         splitk_reduce::launch(
             client,
-            CubeCount::Static(groups, 1, 1),
+            CubeCount::Static(gx as u32, blocks.div_ceil(gx) as u32, 1),
             CubeDim::new_1d(256),
             arg(&dst, splits * n),
             arg(out, n),
@@ -606,7 +607,8 @@ fn eq_fma(
 /// Sum split-K planes in slice order. One thread per output element.
 #[cube(launch)]
 fn splitk_reduce(part: &[f32], out: &mut [f32], n: usize, splits: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n {
         let mut acc = 0.0f32;
         for s in 0..splits {

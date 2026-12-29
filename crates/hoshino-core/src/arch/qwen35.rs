@@ -179,6 +179,7 @@ pub struct Inference {
     bz: Buf,
     bk: Buf,
     bv: Buf,
+    bkn: Buf,
     bbeta: Buf,
     balpha: Buf,
     bo: Buf,
@@ -217,6 +218,8 @@ pub struct Inference {
     /// lands in `kv_host` instead, and the attention for that query merges a
     /// device partial over `[0, kv_gpu)` with a host partial over the rest.
     kv_gpu: usize,
+    host_k: Option<Buf>,
+    host_v: Option<Buf>,
     /// K and V from position `kv_gpu` on, row-major `[ctx - kv_gpu, N_KV,
     /// HEAD_DIM]`. Empty when the split is off.
     kv_host: HashMap<usize, (Vec<f32>, Vec<f32>)>,
@@ -431,6 +434,7 @@ impl Inference {
             "qwen35 embd={n_embd} ff={n_ff} vocab={n_vocab} layers={N_LAYER} heads={N_HEADS} kv={N_KV} hd={HEAD_DIM} kh={N_K_HEADS} vh={N_V_HEADS} gdn={GDN_DIM} conv={CONV_CHANNELS} full={FULL_ATTN_INTERVAL} hadamard={hadamard_v}"
         );
         let prefix = crate::prefix::Cache::open(path, gguf, &arch, &cfg.prefix);
+        let host_elems = (ctx - kv_gpu) * N_KV * HEAD_DIM;
         let inf = Self {
             device: device.clone(),
             ctx,
@@ -465,6 +469,7 @@ impl Inference {
             bz: alloc_f32(&device, PREFILL_CHUNK * VALUE_DIM),
             bk: alloc_f32(&device, PREFILL_CHUNK * N_KV * HEAD_DIM),
             bv: alloc_f32(&device, PREFILL_CHUNK * N_KV * HEAD_DIM),
+            bkn: alloc_f32(&device, PREFILL_CHUNK * N_KV * HEAD_DIM),
             bbeta: alloc_f32(&device, PREFILL_CHUNK * N_V_HEADS),
             balpha: alloc_f32(&device, PREFILL_CHUNK * N_V_HEADS),
             bo: alloc_f32(&device, PREFILL_CHUNK * n_ff),
@@ -491,6 +496,8 @@ impl Inference {
             argmax_idxs: alloc_f32(&device, ARGMAX_CHUNKS),
             kv_cache,
             kv_gpu,
+            host_k: (kv_gpu < ctx).then(|| alloc_f32(&device, host_elems)),
+            host_v: (kv_gpu < ctx).then(|| alloc_f32(&device, host_elems)),
             kv_host,
             gdn_state: state,
             conv_ring: ring,
@@ -1019,23 +1026,33 @@ impl Inference {
     /// are one matmul per tensor; the recurrent and attention state still
     /// advances one token at a time. Logits are written for the last token
     /// only — earlier positions are not sampled.
-    fn forward_chunk(&mut self, start: usize, count: usize) -> Result<(), String> {
+    fn forward_chunk(
+        &mut self,
+        start: usize,
+        count: usize,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<bool, String> {
         if count == 0 || count > PREFILL_CHUNK {
             return Err(format!("prefill chunk {count} outside 1..={PREFILL_CHUNK}"));
+        }
+        if crate::arch::cancel_requested(cancel) {
+            return Ok(false);
         }
         let mut bh = self.bh.clone();
         let mut bn = self.bn.clone();
         let mut bq = self.bq.clone();
         let mut bqs = self.bqs.clone();
         let mut bproj = self.bproj.clone();
-        for t in 0..count {
-            self.embed_at(start + t)?;
-            bh = backend::copy_f32(self.hidden.clone(), 0, bh, t * self.n_embd, self.n_embd);
-        }
+        let sp_embed = tracing::trace_span!("qwen_embed").entered();
+        bh = self.embed_batch_into(start, count, bh)?;
         // One butterfly for the chunk. A launch per token was dispatch, not math.
         bh = self.unfold_rows(bh, count, self.n_embd)?;
+        drop(sp_embed);
 
         for il in 0..N_LAYER {
+            if crate::arch::cancel_requested(cancel) {
+                return Ok(false);
+            }
             let recurrent = (il + 1) % FULL_ATTN_INTERVAL != 0;
             let attn_norm = self
                 .weight(&format!("blk.{il}.attn_norm.weight"))?
@@ -1055,6 +1072,7 @@ impl Inference {
             self.bq = bq.clone();
             self.bqs = bqs.clone();
             self.bproj = bproj.clone();
+            let sp_mix = tracing::trace_span!("qwen_mixer").entered();
             if recurrent {
                 self.prefill_delta(il, start, count)?;
             } else {
@@ -1069,6 +1087,7 @@ impl Inference {
             bqs = self.bqs.clone();
             bproj = self.bproj.clone();
             bh = backend::add_inplace(bh, bproj.clone(), count * self.n_embd);
+            drop(sp_mix);
 
             let post = self
                 .weight(&format!("blk.{il}.post_attention_norm.weight"))?
@@ -1079,6 +1098,7 @@ impl Inference {
             if self.wants_fold(&format!("blk.{il}.ffn_gate.weight")) {
                 bn = self.fold_rows(bn.clone(), count, self.n_embd)?;
             }
+            let sp_ffn = tracing::trace_span!("qwen_ffn").entered();
             let mut bo = self.bo.clone();
             let mut bo2 = self.bo2.clone();
             let mut bmid = self.bmid.clone();
@@ -1129,6 +1149,10 @@ impl Inference {
             self.bo = bo;
             self.bo2 = bo2;
             self.bmid = bmid;
+            drop(sp_ffn);
+        }
+        if crate::arch::cancel_requested(cancel) {
+            return Ok(false);
         }
         self.hidden = backend::copy_f32(
             bh,
@@ -1137,7 +1161,10 @@ impl Inference {
             0,
             self.n_embd,
         );
-        self.output_head()
+        let sp_head = tracing::trace_span!("qwen_head").entered();
+        self.output_head()?;
+        drop(sp_head);
+        Ok(true)
     }
 
     fn prefill_delta(&mut self, il: usize, start: usize, count: usize) -> Result<(), String> {
@@ -1295,6 +1322,7 @@ impl Inference {
         let q_dim = N_HEADS * HEAD_DIM * 2;
         let kv_dim = N_KV * HEAD_DIM;
         let attn_dim = N_HEADS * HEAD_DIM;
+        let sp_qkv = tracing::trace_span!("qwen_attn_qkv").entered();
         {
             let (q_out, qs_out, o_out) = self.project(
                 &format!("blk.{il}.attn_q.weight"),
@@ -1334,6 +1362,8 @@ impl Inference {
             bqs = qs_out;
             bv = o_out;
         }
+        drop(sp_qkv);
+        let sp_prep = tracing::trace_span!("qwen_attn_prep").entered();
         let qn = self
             .weight(&format!("blk.{il}.attn_q_norm.weight"))?
             .handle
@@ -1348,105 +1378,114 @@ impl Inference {
             .cloned()
             .ok_or_else(|| format!("missing kv cache for layer {il}"))?;
         let scale = 1.0f32 / (HEAD_DIM as f32).sqrt();
-        for t in 0..count {
-            let pos = start + t;
-            self.qfull = backend::copy_f32(bqkv.clone(), t * q_dim, self.qfull.clone(), 0, q_dim);
-            self.kraw = backend::copy_f32(bk.clone(), t * kv_dim, self.kraw.clone(), 0, kv_dim);
-            self.vattn = backend::copy_f32(bv.clone(), t * kv_dim, self.vattn.clone(), 0, kv_dim);
-            self.qnorm = backend::rms_norm_heads(
-                self.qfull.clone(),
-                qn.clone(),
-                self.qnorm.clone(),
-                N_HEADS,
-                HEAD_DIM,
-                HEAD_DIM * 2,
-                EPS,
-            );
-            self.knorm = backend::rms_norm_heads(
-                self.kraw.clone(),
-                kn.clone(),
-                self.knorm.clone(),
-                N_KV,
-                HEAD_DIM,
-                HEAD_DIM,
-                EPS,
-            );
-            self.qnorm = backend::rope_apply(
-                self.qnorm.clone(),
-                N_HEADS,
-                HEAD_DIM,
-                ROPE_DIM,
-                pos,
-                ROPE_BASE,
-            );
-            self.knorm =
-                backend::rope_apply(self.knorm.clone(), N_KV, HEAD_DIM, ROPE_DIM, pos, ROPE_BASE);
-            (kcache, vcache) = self.store_kv(il, kcache, vcache, pos)?;
-            self.kv_ops += 1;
-            self.bqnorm = backend::copy_f32(
-                self.qnorm.clone(),
-                0,
-                self.bqnorm.clone(),
-                t * attn_dim,
-                attn_dim,
-            );
-        }
-        self.kv_cache.insert(il, (kcache.clone(), vcache.clone()));
-        // One tiled launch for the chunk. Query t is cache position start+t,
-        // so it attends 0..=start+t, the same window the per-token kernels used.
-        // Decode picks the same launch once the cache is long enough to pay
-        // for it (`CUBEK_DECODE_MIN`). A chunk that reaches the host tier falls
-        // back to one token at a time: the tiled launch cannot see those rows.
-        if start + count <= self.kv_gpu {
-            self.battn = backend::attn_cubek_prefill(
-                self.bqnorm.clone(),
+        self.bqnorm = backend::rms_norm_heads_batch(
+            bqkv.clone(),
+            qn,
+            self.bqnorm.clone(),
+            count,
+            N_HEADS,
+            HEAD_DIM,
+            HEAD_DIM * 2,
+            q_dim,
+            EPS,
+        );
+        self.bqnorm = backend::rope_apply_batch(
+            self.bqnorm.clone(),
+            N_HEADS,
+            HEAD_DIM,
+            ROPE_DIM,
+            start,
+            count,
+            ROPE_BASE,
+        );
+        self.bkn = backend::rms_norm_heads_batch(
+            bk.clone(),
+            kn,
+            self.bkn.clone(),
+            count,
+            N_KV,
+            HEAD_DIM,
+            HEAD_DIM,
+            kv_dim,
+            EPS,
+        );
+        self.bkn = backend::rope_apply_batch(
+            self.bkn.clone(),
+            N_KV,
+            HEAD_DIM,
+            ROPE_DIM,
+            start,
+            count,
+            ROPE_BASE,
+        );
+        let row = kv_dim;
+        if start < self.kv_gpu {
+            let gcount = count.min(self.kv_gpu - start);
+            (kcache, vcache) = backend::kv_store_chunk(
+                self.bkn.clone(),
+                bv.clone(),
                 kcache,
                 vcache,
-                self.battn.clone(),
-                N_HEADS,
-                N_KV,
-                HEAD_DIM,
-                count,
-                start + count,
-                scale,
-            )?;
+                start,
+                row,
+                gcount,
+                self.kv_gpu,
+            );
+        }
+        if start + count > self.kv_gpu {
+            let hstart = self.kv_gpu.saturating_sub(start);
+            let hcount = count - hstart;
+            let k_data = backend::read_f32(&self.bkn, count * row)?;
+            let v_data = backend::read_f32(&bv, count * row)?;
+            let (hk, hv) = self
+                .kv_host
+                .get_mut(&il)
+                .ok_or_else(|| format!("missing host kv for layer {il}"))?;
+            let at = (start + hstart - self.kv_gpu) * row;
+            hk[at..at + hcount * row]
+                .copy_from_slice(&k_data[hstart * row..hstart * row + hcount * row]);
+            hv[at..at + hcount * row]
+                .copy_from_slice(&v_data[hstart * row..hstart * row + hcount * row]);
+        }
+        self.kv_ops += count as u64;
+        self.kv_cache.insert(il, (kcache.clone(), vcache.clone()));
+        drop(sp_prep);
+        let seq_len = start + count;
+        let gpu_rows = seq_len.min(self.kv_gpu);
+        let host_rows = seq_len - gpu_rows;
+        let sp_stage = tracing::trace_span!("qwen_attn_stage").entered();
+        let (staged_k, staged_v) = if host_rows > 0 {
+            let hk_gpu = self.host_k.clone().ok_or("host kv staging buffer missing")?;
+            let hv_gpu = self.host_v.clone().ok_or("host kv staging buffer missing")?;
+            let (hk, hv) = self
+                .kv_host
+                .get(&il)
+                .ok_or_else(|| format!("missing host kv for layer {il}"))?;
+            let hk_gpu = backend::write_f32_at(hk_gpu, 0, &hk[..host_rows * row]);
+            let hv_gpu = backend::write_f32_at(hv_gpu, 0, &hv[..host_rows * row]);
+            (hk_gpu, hv_gpu)
         } else {
-            for t in 0..count {
-                self.qnorm = backend::copy_f32(
-                    self.bqnorm.clone(),
-                    t * attn_dim,
-                    self.qnorm.clone(),
-                    0,
-                    attn_dim,
-                );
-                self.attn_raw = self.attend(il, kcache.clone(), vcache.clone(), start + t)?;
-                self.battn = backend::copy_f32(
-                    self.attn_raw.clone(),
-                    0,
-                    self.battn.clone(),
-                    t * attn_dim,
-                    attn_dim,
-                );
-            }
-        }
-        for t in 0..count {
-            self.qfull = backend::copy_f32(bqkv.clone(), t * q_dim, self.qfull.clone(), 0, q_dim);
-            self.attn_raw = backend::copy_f32(
-                self.battn.clone(),
-                t * attn_dim,
-                self.attn_raw.clone(),
-                0,
-                attn_dim,
-            );
-            self.attn_gated = backend::attn_gate(
-                self.attn_raw.clone(),
-                self.qfull.clone(),
-                self.attn_gated.clone(),
-                N_HEADS,
-                HEAD_DIM,
-            );
-            bz = backend::copy_f32(self.attn_gated.clone(), 0, bz, t * attn_dim, attn_dim);
-        }
+            (kcache.clone(), vcache.clone())
+        };
+        drop(sp_stage);
+        let sp_kernel = tracing::trace_span!("qwen_attn_kernel").entered();
+        self.battn = backend::attn_flash_prefill(
+            self.bqnorm.clone(),
+            kcache,
+            vcache,
+            staged_k,
+            staged_v,
+            self.battn.clone(),
+            N_HEADS,
+            N_KV,
+            gpu_rows,
+            seq_len,
+            count,
+            scale,
+        )?;
+        drop(sp_kernel);
+        let sp_out = tracing::trace_span!("qwen_attn_out").entered();
+        bz = backend::attn_gate_batch(self.battn.clone(), bqkv.clone(), bz, count, N_HEADS, HEAD_DIM);
         let out_name = format!("blk.{il}.attn_output.weight");
         if self.wants_fold(&out_name) {
             bz = self.fold_rows(bz.clone(), count, attn_dim)?;
@@ -1465,6 +1504,7 @@ impl Inference {
         self.bv = bv;
         self.bz = bz;
         self.bproj = bproj;
+        drop(sp_out);
         Ok(())
     }
 
@@ -1707,6 +1747,45 @@ impl Inference {
         Ok(())
     }
 
+    fn embed_batch_into(
+        &self,
+        start: usize,
+        count: usize,
+        out: backend::Tensor<1>,
+    ) -> Result<backend::Tensor<1>, String> {
+        let (format, handle, words) = {
+            let emb = self.weight("token_embd.weight")?;
+            (emb.format, emb.handle.clone(), emb.bytes.div_ceil(4))
+        };
+        match format {
+            QuantFormat::Q6_K => Ok(backend::embed_q6k_batch(
+                self.ids.clone(),
+                self.ctx,
+                start,
+                handle,
+                words,
+                out,
+                self.n_embd,
+                count,
+            )),
+            QuantFormat::Q2_0 | QuantFormat::PQ2_0 => Ok(backend::embed_q2_batch(
+                format.kind,
+                self.ids.clone(),
+                self.ctx,
+                start,
+                handle,
+                words,
+                out,
+                self.n_embd,
+                count,
+            )),
+            other => Err(format!(
+                "token_embd.weight: no embedding kernel for {}",
+                other.name
+            )),
+        }
+    }
+
     fn delta_net_layer(&mut self, il: usize, pos: usize, _n: usize) -> Result<(), String> {
         let qkv = format!("blk.{il}.attn_qkv.weight");
         if self.wants_fold(&qkv) {
@@ -1928,6 +2007,9 @@ impl Inference {
                 self.ctx
             ));
         }
+        if options.is_cancelled() {
+            return Ok(GenReport::cancelled(prompt_ids.len()));
+        }
         self.reset_state();
         self.set_ids(prompt_ids);
         let mut sampler = crate::Sampler::new(options.sample.clone());
@@ -1949,12 +2031,21 @@ impl Inference {
         let mut prefilled = resume;
         let chunk = PREFILL_CHUNK;
         let mut chunk_idx = 0usize;
+        let mut prefill_cancelled = false;
         while prefilled < prompt_len {
+            if options.is_cancelled() {
+                prefill_cancelled = true;
+                break;
+            }
             let count = chunk.min(prompt_len - prefilled);
             let t0 = Instant::now();
             let span = tracing::trace_span!("prefill_chunk", chunk = chunk_idx, tokens = count);
             let _guard = span.enter();
-            self.forward_chunk(prefilled, count)?;
+            let completed = self.forward_chunk(prefilled, count, options.cancel.as_deref())?;
+            if !completed {
+                prefill_cancelled = true;
+                break;
+            }
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             tracing::trace!(chunk = chunk_idx, tokens = count, ms, "prefill chunk done");
             if !quiet {
@@ -1973,7 +2064,7 @@ impl Inference {
             // The device state is consistent at a chunk end. A grid boundary
             // there is the next request's resume point, including a prompt
             // that ends on the grid.
-            if prefilled.is_multiple_of(crate::prefix::GRID) {
+            if crate::prefix::should_store(prefilled, prompt_len) {
                 self.store_prefix(prompt_ids, prefilled);
             }
         }
@@ -1983,14 +2074,19 @@ impl Inference {
         // decode: the first generated token belongs at position prompt_len
         let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
         let mut history = prompt_ids.to_vec();
-        let mut last_tok = self.pick_token(&mut sampler, &generated, &history, options)?;
-        generated.push(last_tok);
-        history.push(last_tok);
+        let mut last_tok = 0u32;
         let mut stop = crate::StopReason::MaxTokens;
-        if !on_token(last_tok) {
+        if prefill_cancelled || options.is_cancelled() {
             stop = crate::StopReason::Cancelled;
-        } else if last_tok == self.eos_id {
-            stop = crate::StopReason::Eos;
+        } else {
+            last_tok = self.pick_token(&mut sampler, &generated, &history, options)?;
+            generated.push(last_tok);
+            history.push(last_tok);
+            if !on_token(last_tok) || options.is_cancelled() {
+                stop = crate::StopReason::Cancelled;
+            } else if last_tok == self.eos_id {
+                stop = crate::StopReason::Eos;
+            }
         }
         if max_tokens > 1 && stop == crate::StopReason::MaxTokens {
             self.ids = backend::set_id(self.ids.clone(), self.ctx, prompt_len, last_tok);
@@ -2002,6 +2098,10 @@ impl Inference {
             if stop != crate::StopReason::MaxTokens {
                 break;
             }
+            if options.is_cancelled() {
+                stop = crate::StopReason::Cancelled;
+                break;
+            }
             let pos = prompt_len + step;
             let t0 = Instant::now();
             let span = tracing::trace_span!("decode_step", step);
@@ -2010,9 +2110,17 @@ impl Inference {
             let fwd_span = tracing::trace_span!("forward_launch").entered();
             self.forward(pos)?;
             drop(fwd_span);
+            if options.is_cancelled() {
+                stop = crate::StopReason::Cancelled;
+                break;
+            }
             let pick_span = tracing::trace_span!("pick_token").entered();
             let tok = self.pick_token(&mut sampler, &generated, &history, options)?;
             drop(pick_span);
+            if options.is_cancelled() {
+                stop = crate::StopReason::Cancelled;
+                break;
+            }
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             if !quiet {
                 println!(
@@ -2043,6 +2151,9 @@ impl Inference {
             }
         }
         let _ = last_tok;
+        if stop == crate::StopReason::Cancelled {
+            backend::sync();
+        }
         vram_peak_mb = vram_peak_mb.max(vram_used_mb());
         let decode_ms_per_tok = if steps_timed > 0 {
             decode_total_ms / steps_timed as f64
@@ -2054,8 +2165,13 @@ impl Inference {
         } else {
             0.0
         };
-        let prefill_tok_s = if prefill_ms > 0.0 {
-            prompt_len as f64 / (prefill_ms / 1000.0)
+        let computed = if prefill_cancelled {
+            prefilled.saturating_sub(resume)
+        } else {
+            prompt_len.saturating_sub(resume)
+        };
+        let prefill_tok_s = if prefill_ms > 0.0 && computed > 0 {
+            computed as f64 / (prefill_ms / 1000.0)
         } else {
             0.0
         };

@@ -15,8 +15,11 @@ use cubecl_runtime::server::Handle;
 use crate::ops::arg;
 
 fn grid(n: usize) -> (CubeCount, CubeDim) {
+    // Dispatch dimensions cap at 65535 workgroups, so spill blocks onto y.
+    let blocks = n.div_ceil(256).max(1);
+    let gx = blocks.min(65535);
     (
-        CubeCount::Static(n.div_ceil(256) as u32, 1, 1),
+        CubeCount::Static(gx as u32, blocks.div_ceil(gx) as u32, 1),
         CubeDim::new_1d(256),
     )
 }
@@ -32,7 +35,8 @@ pub fn short_conv(
     channels: usize,
     kk: usize,
 ) {
-    let c = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let c = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if c < channels {
         let bx = bcx[c] * bcx[2usize * channels + c];
         let km1 = kk - 1usize;
@@ -68,7 +72,8 @@ pub fn rope_norm(
     theta: f32,
 ) {
     let pairs = rope_dim / 2usize;
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n_heads * pairs {
         let h = i / pairs;
         let p = i % pairs;
@@ -88,7 +93,8 @@ pub fn rope_norm(
 /// across the head.
 #[cube(launch)]
 pub fn head_gate(attn: &[f32], logit: &[f32], out: &mut [f32], n_heads: usize, head_dim: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     let total = n_heads * head_dim;
     if i < total {
         let h = i / head_dim;
@@ -181,7 +187,8 @@ pub fn short_conv_chunk(
     kk: usize,
     count: usize,
 ) {
-    let c = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let c = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if c < channels {
         let km1 = kk - 1usize;
         let mut t = 0usize;
@@ -277,7 +284,8 @@ pub fn kv_store_batch(
     start: usize,
 ) {
     let row = n_kv * head_dim;
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     let total = count * row;
     if i < total {
         let t = i / row;
@@ -298,7 +306,8 @@ pub fn head_gate_batch(
     n_heads: usize,
     head_dim: usize,
 ) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     let row = n_heads * head_dim;
     let total = count * row;
     if i < total {

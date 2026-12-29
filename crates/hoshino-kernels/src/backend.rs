@@ -1887,6 +1887,14 @@ pub fn vulkan_device() -> burn::tensor::Device {
     burn::tensor::Device::vulkan(burn::tensor::DeviceKind::DefaultDevice)
 }
 
+/// Blocks until queued Vulkan work finishes. Callers aborting a generation use
+/// this so cancelled compute does not keep occupying the GPU.
+pub fn sync() {
+    if let Err(e) = vulkan_device().sync() {
+        tracing::warn!(error = %e, "device sync failed after cancellation");
+    }
+}
+
 /// `n` uninitialized f32 elements. Callers that read them zero first.
 pub fn alloc_f32(device: &burn::tensor::Device, n: usize) -> Tensor<1> {
     Tensor::<1>::empty(
@@ -2081,11 +2089,15 @@ pub fn read_u32(buf: &Tensor<1>, n: usize) -> Result<Vec<u32>, String> {
 }
 
 pub fn write_f32(buf: Tensor<1>, vals: &[f32]) -> Tensor<1> {
+    write_f32_at(buf, 0, vals)
+}
+
+pub fn write_f32_at(buf: Tensor<1>, off: usize, vals: &[f32]) -> Tensor<1> {
     if vals.is_empty() {
         return buf;
     }
     let src = upload_f32(&buf.device(), vals);
-    buf.slice_assign(0..vals.len(), src)
+    copy_f32(src, 0, buf, off, vals.len())
 }
 
 pub fn write_u32(buf: Tensor<1>, vals: &[u32]) -> Tensor<1> {
@@ -2907,6 +2919,23 @@ pub fn rope_tail_apply_batch(
     x
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn rope_apply_batch(
+    x: Tensor<1>,
+    n_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    start: usize,
+    count: usize,
+    freq_base: f32,
+) -> Tensor<1> {
+    let xc = cube_of(&x, "rope_apply_batch x");
+    Ops::rope_apply_batch(
+        &xc.client, &xc.handle, n_heads, head_dim, rope_dim, start, count, freq_base,
+    );
+    x
+}
+
 pub fn attn_gate_batch(
     attn: Tensor<1>,
     qfull: Tensor<1>,
@@ -3252,6 +3281,45 @@ pub fn attn_cubek_prefill_cached(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn attn_flash_prefill(
+    q: Tensor<1>,
+    kcache: Tensor<1>,
+    vcache: Tensor<1>,
+    khost: Tensor<1>,
+    vhost: Tensor<1>,
+    out: Tensor<1>,
+    n_heads: usize,
+    n_kv: usize,
+    gpu_rows: usize,
+    seq_len: usize,
+    n_queries: usize,
+    scale: f32,
+) -> Result<Tensor<1>, String> {
+    if n_queries == 0 || n_queries > seq_len {
+        return Err(format!(
+            "prefill attention wants 1..=seq_len queries, got {n_queries} of {seq_len}"
+        ));
+    }
+    if gpu_rows > seq_len {
+        return Err(format!("flash prefill gpu rows {gpu_rows} exceed seq {seq_len}"));
+    }
+    if n_heads != n_kv * 4 {
+        return Err(format!("flash prefill wants 4 query heads per kv head, got {n_heads}/{n_kv}"));
+    }
+    let qc = cube_of(&q, "flash prefill q");
+    let kc = cube_of(&kcache, "flash prefill kcache");
+    let vc = cube_of(&vcache, "flash prefill vcache");
+    let khc = cube_of(&khost, "flash prefill khost");
+    let vhc = cube_of(&vhost, "flash prefill vhost");
+    let oc = cube_of(&out, "flash prefill out");
+    Ops::flash_prefill(
+        &oc.client, &qc.handle, &kc.handle, &vc.handle, &khc.handle, &vhc.handle, &oc.handle,
+        n_heads, n_kv, gpu_rows, seq_len, n_queries, scale,
+    );
+    Ok(out)
+}
+
 pub fn attn_gate(
     attn: Tensor<1>,
     qfull: Tensor<1>,
@@ -3464,6 +3532,64 @@ pub fn embed_q6k(
         out.into_dispatch(),
         dim,
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn embed_q6k_batch(
+    ids: Tensor<1>,
+    ids_len: usize,
+    start: usize,
+    w: Tensor<1>,
+    w_words: usize,
+    out: Tensor<1>,
+    dim: usize,
+    n_tokens: usize,
+) -> Tensor<1> {
+    let ic = cube_of(&ids, "embed_q6k_batch ids");
+    let wc = cube_of(&w, "embed_q6k_batch weight");
+    let oc = cube_of(&out, "embed_q6k_batch out");
+    Ops::embed_q6k_batch(
+        &oc.client,
+        &ic.handle,
+        ids_len,
+        start,
+        &wc.handle,
+        w_words,
+        &oc.handle,
+        dim,
+        n_tokens,
+    );
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn embed_q2_batch(
+    kind: u32,
+    ids: Tensor<1>,
+    ids_len: usize,
+    start: usize,
+    w: Tensor<1>,
+    w_words: usize,
+    out: Tensor<1>,
+    dim: usize,
+    n_tokens: usize,
+) -> Tensor<1> {
+    let ic = cube_of(&ids, "embed_q2_batch ids");
+    let wc = cube_of(&w, "embed_q2_batch weight");
+    let oc = cube_of(&out, "embed_q2_batch out");
+    Ops::embed_q2_batch(
+        &oc.client,
+        format(kind),
+        &ic.handle,
+        ids_len,
+        start,
+        &wc.handle,
+        w_words,
+        &oc.handle,
+        dim,
+        n_tokens,
+    );
+    out
 }
 
 pub fn embed_q2(

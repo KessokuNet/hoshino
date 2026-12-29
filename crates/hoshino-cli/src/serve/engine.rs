@@ -73,7 +73,16 @@ impl Engine {
             .name("hoshino-engine".into())
             .spawn(move || {
                 let mut active: Option<(String, Box<dyn ModelArch>)> = None;
-                while let Some(job) = rx.blocking_recv() {
+                while let Some(mut job) = rx.blocking_recv() {
+                    if job.cancel.load(Ordering::Relaxed) {
+                        let _ = job.token_tx.send(TokenEvent::Done {
+                            stop: StopReason::Cancelled,
+                            prompt_tokens: job.prompt_ids.len(),
+                            gen_tokens: 0,
+                        });
+                        continue;
+                    }
+                    job.options = job.options.with_cancel(job.cancel.clone());
                     let resident = active.as_ref().map(|(id, _)| id.as_str());
                     if resident != Some(job.model.id.as_str()) {
                         // Drop the previous model before opening the next one:
@@ -86,6 +95,14 @@ impl Engine {
                                 continue;
                             }
                         }
+                    }
+                    if job.cancel.load(Ordering::Relaxed) {
+                        let _ = job.token_tx.send(TokenEvent::Done {
+                            stop: StopReason::Cancelled,
+                            prompt_tokens: job.prompt_ids.len(),
+                            gen_tokens: 0,
+                        });
+                        continue;
                     }
                     let Some((_, arch)) = active.as_mut() else {
                         continue;
@@ -153,5 +170,39 @@ impl GenerationHandle for Engine {
             .try_send(job)
             .map_err(|_| "engine queue is full".to_string())?;
         Ok(token_rx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_job_does_not_load_the_model() {
+        let engine = Engine::spawn(1, 16, hoshino_core::TrunkConfig::default());
+        let cancel = Arc::new(AtomicBool::new(true));
+        let mut rx = engine
+            .submit(
+                ModelTarget {
+                    id: "missing".into(),
+                    path: PathBuf::from("/nonexistent/model.gguf"),
+                },
+                vec![1, 2],
+                GenerateOptions::greedy(4),
+                cancel,
+            )
+            .unwrap();
+        match rx.recv().await {
+            Some(TokenEvent::Done {
+                stop,
+                prompt_tokens,
+                gen_tokens,
+            }) => {
+                assert_eq!(stop, StopReason::Cancelled);
+                assert_eq!(prompt_tokens, 2);
+                assert_eq!(gen_tokens, 0);
+            }
+            other => panic!("expected cancelled Done, got {other:?}"),
+        }
     }
 }

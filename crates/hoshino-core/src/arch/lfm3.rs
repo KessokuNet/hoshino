@@ -73,8 +73,19 @@ impl Lfm3Arch {
         })
     }
 
-    pub fn setup(&mut self, gguf: &GgufFile, ctx: usize) -> Result<(), String> {
-        self.inf = Some(Inference::load(gguf, ctx, self.eos_id, self.cfg.clone())?);
+    pub fn setup(
+        &mut self,
+        gguf: &GgufFile,
+        ctx: usize,
+        cfg: &crate::TrunkConfig,
+    ) -> Result<(), String> {
+        self.inf = Some(Inference::load(
+            gguf,
+            ctx,
+            self.eos_id,
+            self.cfg.clone(),
+            cfg,
+        )?);
         Ok(())
     }
 }
@@ -172,6 +183,7 @@ struct Inference {
     tok_out: Handle,
     argmax_vals: Handle,
     argmax_idxs: Handle,
+    prefix: Option<crate::prefix::Cache>,
     kv: std::collections::HashMap<usize, (Handle, Handle)>,
     conv: std::collections::HashMap<usize, Handle>,
     rope_full: Option<Handle>,
@@ -241,7 +253,13 @@ fn dequant_matrix(
 }
 
 impl Inference {
-    fn load(gguf: &GgufFile, ctx: usize, eos_id: u32, cfg: LfmConfig) -> Result<Self, String> {
+    fn load(
+        gguf: &GgufFile,
+        ctx: usize,
+        eos_id: u32,
+        cfg: LfmConfig,
+        trunk_cfg: &crate::TrunkConfig,
+    ) -> Result<Self, String> {
         if ctx == 0 {
             return Err("context length must be at least 1".into());
         }
@@ -341,6 +359,20 @@ impl Inference {
         }
         let sandwich = f32w.contains_key("blk.0.post_attention_norm.weight");
         require_tensors(&cfg, &weights, &f32w, sandwich)?;
+        let arch = format!(
+            "lfm3 hidden={} ffn={} layers={} heads={} kv={} hd={} rope={} window={} lcache={} mixers={:?}",
+            cfg.hidden,
+            cfg.ffn,
+            cfg.n_layer,
+            cfg.n_heads,
+            cfg.n_kv,
+            cfg.head_dim,
+            cfg.rope_dim,
+            cfg.window,
+            cfg.l_cache,
+            cfg.layers,
+        );
+        let prefix = crate::prefix::Cache::open(&gguf.path, gguf, &arch, &trunk_cfg.prefix);
 
         let pairs = cfg.rope_dim / 2;
         let rope_full = if cfg.layers.contains(&Mixer::Full) {
@@ -464,6 +496,7 @@ impl Inference {
             tok_out: client.create_from_slice(&[0u8; 4]),
             argmax_vals: alloc_f32(c, chunks),
             argmax_idxs: alloc_f32(c, chunks),
+            prefix,
             kv,
             conv,
             rope_full,
@@ -614,12 +647,160 @@ impl Inference {
         self.ids = self.client.create_from_slice(&bytes);
     }
 
+    fn read_f32(&self, handle: &Handle, n: usize) -> Result<Vec<f32>, String> {
+        let bytes: Vec<u8> = self
+            .client
+            .read_one(handle.clone())
+            .map(|b| b.to_vec())
+            .unwrap_or_default();
+        if bytes.len() < n * 4 {
+            return Err(format!(
+                "device buffer has {} bytes, need {}",
+                bytes.len(),
+                n * 4
+            ));
+        }
+        Ok(bytes[..n * 4]
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+
+    fn write_f32_prefix(
+        &self,
+        handle: &Handle,
+        total_elems: usize,
+        vals: &[f32],
+    ) -> Result<(), String> {
+        if vals.len() > total_elems {
+            return Err(format!(
+                "prefix write {} exceeds buffer {total_elems}",
+                vals.len()
+            ));
+        }
+        let sub = handle
+            .clone()
+            .offset_start(0)
+            .offset_end(((total_elems - vals.len()) * 4) as u64);
+        self.client
+            .write(&sub, cubecl::bytes::Bytes::from_bytes_vec(f32_bytes(vals)));
+        Ok(())
+    }
+
+    fn restore_prefix(&mut self, ids: &[u32]) -> Option<usize> {
+        let found = {
+            let cache = self.prefix.as_mut()?;
+            cache.longest(ids)
+        };
+        let (n, snap) = found?;
+        if let Err(e) = self.write_snapshot(&snap, ids) {
+            tracing::warn!(error = %e, "prefix restore failed");
+            self.reset_state();
+            return None;
+        }
+        tracing::debug!(tokens = n, "prefix cache hit");
+        Some(n)
+    }
+
+    fn write_snapshot(
+        &mut self,
+        snap: &crate::prefix::Snapshot,
+        ids: &[u32],
+    ) -> Result<(), String> {
+        let n = snap.n_tokens as usize;
+        if n > ids.len() {
+            return Err(format!("prefix is {n} tokens, prompt is {}", ids.len()));
+        }
+        let row = self.cfg.n_kv * self.cfg.head_dim;
+        let kv_total = self.ctx * row;
+        let mut kv_layers: Vec<usize> = self.kv.keys().copied().collect();
+        kv_layers.sort();
+        for il in kv_layers {
+            let k = snap.kv_k(il)?;
+            let v = snap.kv_v(il)?;
+            if k.len() != n * row || v.len() != n * row {
+                return Err(format!("kv layer {il} has the wrong prefix length"));
+            }
+            let (kh, vh) = &self.kv[&il];
+            self.write_f32_prefix(kh, kv_total, &k)?;
+            self.write_f32_prefix(vh, kv_total, &v)?;
+        }
+        let conv_len = (self.cfg.l_cache - 1) * self.cfg.hidden;
+        let mut conv_layers: Vec<usize> = self.conv.keys().copied().collect();
+        conv_layers.sort();
+        for il in conv_layers {
+            let ring = snap.conv(il)?;
+            if ring.len() != conv_len {
+                return Err(format!("conv layer {il} has the wrong length"));
+            }
+            self.write_f32_prefix(&self.conv[&il], conv_len, &ring)?;
+        }
+        let tok = snap.token()?;
+        self.tok_out = self.client.create_from_slice(&tok.to_le_bytes());
+        Ok(())
+    }
+
+    fn capture_prefix(&self, n_tokens: usize) -> Result<crate::prefix::Capture, String> {
+        let row = self.cfg.n_kv * self.cfg.head_dim;
+        let mut kv_layers: Vec<usize> = self.kv.keys().copied().collect();
+        kv_layers.sort();
+        let mut kv_k = Vec::with_capacity(kv_layers.len());
+        let mut kv_v = Vec::with_capacity(kv_layers.len());
+        for il in kv_layers {
+            let (k, v) = &self.kv[&il];
+            kv_k.push((il, self.read_f32(k, n_tokens * row)?));
+            kv_v.push((il, self.read_f32(v, n_tokens * row)?));
+        }
+        let conv_len = (self.cfg.l_cache - 1) * self.cfg.hidden;
+        let mut conv_layers: Vec<usize> = self.conv.keys().copied().collect();
+        conv_layers.sort();
+        let mut conv = Vec::with_capacity(conv_layers.len());
+        for il in conv_layers {
+            conv.push((il, self.read_f32(&self.conv[&il], conv_len)?));
+        }
+        Ok(crate::prefix::Capture {
+            n_tokens,
+            kv_k,
+            kv_v,
+            gdn: Vec::new(),
+            conv,
+            idx_k: Vec::new(),
+            idx_pos: Vec::new(),
+            ple: Vec::new(),
+            token: self.read_tok(),
+        })
+    }
+
+    fn store_prefix(&mut self, ids: &[u32], n_tokens: usize) {
+        if self.prefix.is_none() {
+            return;
+        }
+        let capture = match self.capture_prefix(n_tokens) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "prefix capture failed");
+                return;
+            }
+        };
+        if let Some(cache) = self.prefix.as_mut() {
+            cache.store_capture(ids, &capture);
+        }
+    }
+
     /// Layer-major prefill. Projections are one matmul per tensor. The short
     /// convolution and the attention cache still advance one token at a time,
     /// because each step reads the state the previous step wrote.
-    fn forward_chunk(&mut self, start: usize, count: usize) -> Result<(), String> {
+    fn forward_chunk(
+        &mut self,
+        start: usize,
+        count: usize,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<bool, String> {
         if count == 0 || count > PREFILL_CHUNK {
             return Err(format!("prefill chunk {count} outside 1..={PREFILL_CHUNK}"));
+        }
+        if crate::arch::cancel_requested(cancel) {
+            return Ok(false);
         }
         let c = self.client.clone();
         let h = self.cfg.hidden;
@@ -661,6 +842,9 @@ impl Inference {
 
         let n_layer = self.cfg.n_layer;
         for il in 0..n_layer {
+            if crate::arch::cancel_requested(cancel) {
+                return Ok(false);
+            }
             let kind = self.cfg.layers[il];
             self.rms_rows(&bh, &format!("blk.{il}.attn_norm.weight"), &bn, count, h)?;
             match kind {
@@ -699,6 +883,9 @@ impl Inference {
             }
             Ops::add_inplace(&c, &bh, &bproj, count * h);
         }
+        if crate::arch::cancel_requested(cancel) {
+            return Ok(false);
+        }
         Ops::copy_f32(&c, &bh, (count - 1) * h, &self.hidden, 0, h);
         self.rms(&self.hidden, "output_norm.weight", &self.norm, h)?;
         let head = self.head.clone();
@@ -712,7 +899,7 @@ impl Inference {
             self.vocab,
             self.chunks,
         );
-        Ok(())
+        Ok(true)
     }
 
     fn prefill_conv(&mut self, il: usize, count: usize) -> Result<(), String> {
@@ -1221,17 +1408,38 @@ impl Inference {
                 self.ctx
             ));
         }
+        if options.is_cancelled() {
+            return Ok(GenReport::cancelled(prompt_ids.len()));
+        }
         self.reset_state();
         self.tokens = prompt_ids.to_vec();
         self.set_ids(prompt_ids);
         let prompt_len = prompt_ids.len();
+        let mut sampler = crate::Sampler::new(options.sample.clone());
+        let first_forced =
+            crate::sample::reasoning_force(&[], options.reasoning_budget, options.think_end)
+                .is_some();
+        let mut resume = self.restore_prefix(prompt_ids).unwrap_or(0);
+        if !sampler.is_greedy() && !first_forced && resume == prompt_len {
+            self.reset_state();
+            resume = 0;
+        }
         let prefill_start = Instant::now();
-        let mut prefilled = 0usize;
+        let mut prefilled = resume;
         let mut chunk_idx = 0usize;
+        let mut prefill_cancelled = false;
         while prefilled < prompt_len {
+            if options.is_cancelled() {
+                prefill_cancelled = true;
+                break;
+            }
             let count = PREFILL_CHUNK.min(prompt_len - prefilled);
             let t0 = Instant::now();
-            self.forward_chunk(prefilled, count)?;
+            let completed = self.forward_chunk(prefilled, count, options.cancel.as_deref())?;
+            if !completed {
+                prefill_cancelled = true;
+                break;
+            }
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             if !quiet {
                 println!(
@@ -1240,19 +1448,26 @@ impl Inference {
                 );
             }
             prefilled += count;
+            if crate::prefix::should_store(prefilled, prompt_len) {
+                self.store_prefix(prompt_ids, prefilled);
+            }
             chunk_idx += 1;
         }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
         let mut vram_peak_mb = crate::arch::qwen35::vram_used_mb();
-        let mut sampler = crate::Sampler::new(options.sample.clone());
         let mut generated = Vec::with_capacity(max_tokens);
-        let mut last = self.pick_token(&mut sampler, &generated, options)?;
-        generated.push(last);
+        let mut last = 0u32;
         let mut stop = StopReason::MaxTokens;
-        if !on_token(last) {
+        if prefill_cancelled || options.is_cancelled() {
             stop = StopReason::Cancelled;
-        } else if last == self.eos_id {
-            stop = StopReason::Eos;
+        } else {
+            last = self.pick_token(&mut sampler, &generated, options)?;
+            generated.push(last);
+            if options.is_cancelled() || !on_token(last) {
+                stop = StopReason::Cancelled;
+            } else if last == self.eos_id {
+                stop = StopReason::Eos;
+            }
         }
         let mut decode_total_ms = 0.0f64;
         let mut steps_timed = 0usize;
@@ -1260,10 +1475,22 @@ impl Inference {
             if stop == StopReason::Eos || stop == StopReason::Cancelled {
                 break;
             }
+            if options.is_cancelled() {
+                stop = StopReason::Cancelled;
+                break;
+            }
             let t0 = Instant::now();
             self.tokens.push(last);
             self.forward(self.tokens.len() - 1)?;
+            if options.is_cancelled() {
+                stop = StopReason::Cancelled;
+                break;
+            }
             last = self.pick_token(&mut sampler, &generated, options)?;
+            if options.is_cancelled() {
+                stop = StopReason::Cancelled;
+                break;
+            }
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             decode_total_ms += ms;
             steps_timed += 1;
@@ -1285,6 +1512,9 @@ impl Inference {
                 break;
             }
         }
+        if stop == StopReason::Cancelled {
+            hoshino_kernels::backend::sync();
+        }
         let decode_ms_per_tok = if steps_timed > 0 {
             decode_total_ms / steps_timed as f64
         } else {
@@ -1295,8 +1525,13 @@ impl Inference {
         } else {
             0.0
         };
-        let prefill_tok_s = if prefill_ms > 0.0 {
-            prompt_len as f64 / (prefill_ms / 1000.0)
+        let computed = if prefill_cancelled {
+            prefilled.saturating_sub(resume)
+        } else {
+            prompt_len.saturating_sub(resume)
+        };
+        let prefill_tok_s = if prefill_ms > 0.0 && computed > 0 {
+            computed as f64 / (prefill_ms / 1000.0)
         } else {
             0.0
         };
@@ -1312,7 +1547,7 @@ impl Inference {
             expert_lookups: 0,
             expert_hits: 0,
             sampler_calls: 0,
-            prefix_cached: 0,
+            prefix_cached: resume,
             vram_peak_mb,
             stop_reason: stop,
         })

@@ -263,6 +263,7 @@ struct Inference {
     kv: HashMap<usize, (Handle, Handle)>,
     gdp: HashMap<usize, Handle>,
     ring: HashMap<usize, Handle>,
+    prefix: Option<crate::prefix::Cache>,
     kv_ops: u64,
     sampler_calls: u64,
     /// Token index the conv and the attention cache write this step.
@@ -342,6 +343,28 @@ impl Inference {
             .map(|w| w.out_dim)
             .unwrap_or(emb.n_vocab);
         check_conv(&weights, &cfg)?;
+        let arch = format!(
+            "dory2 embd={} ff={} layers={} loops={} max_loops={} input={} recurrent={} output={} heads={} kv={} hd={} v={} sk={} sv={} conv={} dim={} last_loop={} pattern={}",
+            cfg.n_embd,
+            cfg.n_ff,
+            layers.len(),
+            cfg.n_loops,
+            cfg.max_loops,
+            cfg.n_input,
+            cfg.n_recurrent,
+            cfg.n_output,
+            cfg.n_heads,
+            cfg.n_kv,
+            cfg.head_dim,
+            cfg.n_v,
+            cfg.sk,
+            cfg.sv,
+            cfg.conv_k,
+            cfg.conv_dim,
+            cfg.last_loop,
+            cfg.pattern,
+        );
+        let prefix = crate::prefix::Cache::open(&gguf.path, gguf, &arch, &trunk_cfg.prefix);
 
         let mut kv = HashMap::new();
         let mut gdp = HashMap::new();
@@ -420,6 +443,7 @@ impl Inference {
             kv,
             gdp,
             ring,
+            prefix,
             kv_ops: 0,
             sampler_calls: 0,
             token_pos: 0,
@@ -572,9 +596,9 @@ impl Inference {
     }
 
     fn forward(&mut self, pos: usize) -> Result<(), String> {
-        if self.cfg.n_heads * (pos + 1) > 65535 {
+        if pos + 1 > 65535 {
             return Err(format!(
-                "dory2 attention launches one group per head-position; context {} exceeds that",
+                "dory2 attention grid x is capped at 65535; context {} exceeds that",
                 self.ctx
             ));
         }
@@ -901,33 +925,65 @@ impl Inference {
                 self.ctx
             ));
         }
+        if options.is_cancelled() {
+            return Ok(crate::GenReport::cancelled(prompt_ids.len()));
+        }
         self.reset_state();
         self.set_ids(prompt_ids);
+        let prompt_len = prompt_ids.len();
         let mut sampler = crate::Sampler::new(options.sample.clone());
+        let first_forced =
+            crate::sample::reasoning_force(&[], options.reasoning_budget, options.think_end)
+                .is_some();
+        let mut resume = self.restore_prefix(prompt_ids).unwrap_or(0);
+        if !sampler.is_greedy() && !first_forced && resume == prompt_len {
+            self.reset_state();
+            resume = 0;
+        }
         let t0 = Instant::now();
-        for pos in 0..prompt_ids.len() {
+        let mut prefilled = resume;
+        let mut prefill_cancelled = false;
+        for pos in resume..prompt_len {
+            if options.is_cancelled() {
+                prefill_cancelled = true;
+                break;
+            }
             self.forward(pos)?;
+            prefilled = pos + 1;
+            if options.is_cancelled() {
+                prefill_cancelled = true;
+                break;
+            }
+            if crate::prefix::should_store(prefilled, prompt_len) {
+                self.store_prefix(prompt_ids, prefilled);
+            }
         }
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let computed = prefilled.saturating_sub(resume);
         if !quiet {
-            println!(
-                "prefill tokens={} ms={:.2} tok_s={:.2}",
-                prompt_ids.len(),
-                prefill_ms,
-                prompt_ids.len() as f64 / (prefill_ms / 1000.0)
-            );
+            let tok_s = if prefill_ms > 0.0 && computed > 0 {
+                computed as f64 / (prefill_ms / 1000.0)
+            } else {
+                0.0
+            };
+            println!("prefill tokens={computed} ms={prefill_ms:.2} tok_s={tok_s:.2}");
         }
         let mut vram_peak_mb = vram_used_mb();
         let mut generated = Vec::with_capacity(max_tokens);
         let mut history = prompt_ids.to_vec();
-        let mut last = self.pick(&mut sampler, &generated, &history, options)?;
-        generated.push(last);
-        history.push(last);
+        let mut last = 0u32;
         let mut stop = crate::StopReason::MaxTokens;
-        if !on_token(last) {
+        if prefill_cancelled || options.is_cancelled() {
             stop = crate::StopReason::Cancelled;
-        } else if last == self.eos_id && !options.sample.ignore_eos {
-            stop = crate::StopReason::Eos;
+        } else {
+            last = self.pick(&mut sampler, &generated, &history, options)?;
+            generated.push(last);
+            history.push(last);
+            if options.is_cancelled() || !on_token(last) {
+                stop = crate::StopReason::Cancelled;
+            } else if last == self.eos_id && !options.sample.ignore_eos {
+                stop = crate::StopReason::Eos;
+            }
         }
         let mut decode_ms = 0.0;
         let mut steps = 0usize;
@@ -935,11 +991,23 @@ impl Inference {
             if stop != crate::StopReason::MaxTokens {
                 break;
             }
+            if options.is_cancelled() {
+                stop = crate::StopReason::Cancelled;
+                break;
+            }
             let pos = prompt_ids.len() + step;
             let t1 = Instant::now();
             Ops::set_id(&self.client, &self.ids, self.ctx, pos, last);
             self.forward(pos)?;
+            if options.is_cancelled() {
+                stop = crate::StopReason::Cancelled;
+                break;
+            }
             let tok = self.pick(&mut sampler, &generated, &history, options)?;
+            if options.is_cancelled() {
+                stop = crate::StopReason::Cancelled;
+                break;
+            }
             let ms = t1.elapsed().as_secs_f64() * 1000.0;
             if !quiet {
                 println!(
@@ -966,9 +1034,17 @@ impl Inference {
                 break;
             }
         }
+        if stop == crate::StopReason::Cancelled {
+            hoshino_kernels::backend::sync();
+        }
         vram_peak_mb = vram_peak_mb.max(vram_used_mb());
         let decode_ms_per_tok = if steps > 0 {
             decode_ms / steps as f64
+        } else {
+            0.0
+        };
+        let prefill_tok_s = if prefill_ms > 0.0 && computed > 0 {
+            computed as f64 / (prefill_ms / 1000.0)
         } else {
             0.0
         };
@@ -977,7 +1053,7 @@ impl Inference {
             gen_tokens: generated.len(),
             generated,
             prefill_ms,
-            prefill_tok_s: prompt_ids.len() as f64 / (prefill_ms / 1000.0),
+            prefill_tok_s,
             decode_ms_per_tok,
             decode_tok_s: if decode_ms_per_tok > 0.0 {
                 1000.0 / decode_ms_per_tok
@@ -988,7 +1064,7 @@ impl Inference {
             expert_lookups: 0,
             expert_hits: 0,
             sampler_calls: self.sampler_calls,
-            prefix_cached: 0,
+            prefix_cached: resume,
             vram_peak_mb,
             stop_reason: stop,
         })
@@ -1077,6 +1153,147 @@ impl Inference {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         self.client.write(handle, Bytes::from_elems(bytes));
+    }
+
+    fn write_f32_prefix(
+        &self,
+        handle: &Handle,
+        total_elems: usize,
+        vals: &[f32],
+    ) -> Result<(), String> {
+        if vals.len() > total_elems {
+            return Err(format!(
+                "prefix write {} exceeds buffer {total_elems}",
+                vals.len()
+            ));
+        }
+        let mut bytes = Vec::with_capacity(vals.len() * 4);
+        for v in vals {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let sub = handle
+            .clone()
+            .offset_start(0)
+            .offset_end(((total_elems - vals.len()) * 4) as u64);
+        self.client.write(&sub, Bytes::from_elems(bytes));
+        Ok(())
+    }
+
+    fn restore_prefix(&mut self, ids: &[u32]) -> Option<usize> {
+        let found = {
+            let cache = self.prefix.as_mut()?;
+            cache.longest(ids)
+        };
+        let (n, snap) = found?;
+        if let Err(e) = self.write_snapshot(&snap, ids) {
+            tracing::warn!(error = %e, "prefix restore failed");
+            self.reset_state();
+            return None;
+        }
+        tracing::debug!(tokens = n, "prefix cache hit");
+        Some(n)
+    }
+
+    fn write_snapshot(
+        &mut self,
+        snap: &crate::prefix::Snapshot,
+        ids: &[u32],
+    ) -> Result<(), String> {
+        let n = snap.n_tokens as usize;
+        if n > ids.len() {
+            return Err(format!("prefix is {n} tokens, prompt is {}", ids.len()));
+        }
+        let row = self.cfg.n_kv * self.cfg.head_dim;
+        let kv_total = self.ctx * row;
+        let mut kv_layers: Vec<usize> = self.kv.keys().copied().collect();
+        kv_layers.sort();
+        for il in kv_layers {
+            let k = snap.kv_k(il)?;
+            let v = snap.kv_v(il)?;
+            if k.len() != n * row || v.len() != n * row {
+                return Err(format!("kv layer {il} has the wrong prefix length"));
+            }
+            let (kh, vh) = &self.kv[&il];
+            self.write_f32_prefix(kh, kv_total, &k)?;
+            self.write_f32_prefix(vh, kv_total, &v)?;
+        }
+        let gdp_len = self.cfg.n_v * self.cfg.sk * self.cfg.sv;
+        let mut gdp_layers: Vec<usize> = self.gdp.keys().copied().collect();
+        gdp_layers.sort();
+        for il in gdp_layers {
+            let state = snap.gdn(il)?;
+            if state.len() != gdp_len {
+                return Err(format!("gdp layer {il} has the wrong length"));
+            }
+            self.write_f32_prefix(&self.gdp[&il], gdp_len, &state)?;
+        }
+        let ring_len = self.cfg.conv_k * self.cfg.conv_dim;
+        let mut ring_layers: Vec<usize> = self.ring.keys().copied().collect();
+        ring_layers.sort();
+        for il in ring_layers {
+            let ring = snap.conv(il)?;
+            if ring.len() != ring_len {
+                return Err(format!("ring layer {il} has the wrong length"));
+            }
+            self.write_f32_prefix(&self.ring[&il], ring_len, &ring)?;
+        }
+        let tok = snap.token()?;
+        self.tok_out = self.client.create_from_slice(&tok.to_le_bytes());
+        Ok(())
+    }
+
+    fn capture_prefix(&self, n_tokens: usize) -> Result<crate::prefix::Capture, String> {
+        let row = self.cfg.n_kv * self.cfg.head_dim;
+        let mut kv_layers: Vec<usize> = self.kv.keys().copied().collect();
+        kv_layers.sort();
+        let mut kv_k = Vec::with_capacity(kv_layers.len());
+        let mut kv_v = Vec::with_capacity(kv_layers.len());
+        for il in kv_layers {
+            let (k, v) = &self.kv[&il];
+            kv_k.push((il, self.read_f32(k, n_tokens * row)?));
+            kv_v.push((il, self.read_f32(v, n_tokens * row)?));
+        }
+        let gdp_len = self.cfg.n_v * self.cfg.sk * self.cfg.sv;
+        let mut gdp_layers: Vec<usize> = self.gdp.keys().copied().collect();
+        gdp_layers.sort();
+        let mut gdn = Vec::with_capacity(gdp_layers.len());
+        for il in gdp_layers {
+            gdn.push((il, self.read_f32(&self.gdp[&il], gdp_len)?));
+        }
+        let ring_len = self.cfg.conv_k * self.cfg.conv_dim;
+        let mut ring_layers: Vec<usize> = self.ring.keys().copied().collect();
+        ring_layers.sort();
+        let mut conv = Vec::with_capacity(ring_layers.len());
+        for il in ring_layers {
+            conv.push((il, self.read_f32(&self.ring[&il], ring_len)?));
+        }
+        Ok(crate::prefix::Capture {
+            n_tokens,
+            kv_k,
+            kv_v,
+            gdn,
+            conv,
+            idx_k: Vec::new(),
+            idx_pos: Vec::new(),
+            ple: Vec::new(),
+            token: self.read_tok(),
+        })
+    }
+
+    fn store_prefix(&mut self, ids: &[u32], n_tokens: usize) {
+        if self.prefix.is_none() {
+            return;
+        }
+        let capture = match self.capture_prefix(n_tokens) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "prefix capture failed");
+                return;
+            }
+        };
+        if let Some(cache) = self.prefix.as_mut() {
+            cache.store_capture(ids, &capture);
+        }
     }
 
     fn set_ids(&mut self, ids: &[u32]) {

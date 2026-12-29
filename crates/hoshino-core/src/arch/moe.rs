@@ -1214,13 +1214,17 @@ pub fn moe_ffn_prefill(
     arena: &ExpertArena,
     dense: &mut DenseCache,
     stage: &mut Option<backend::Tensor<1>>,
-) -> Result<backend::Tensor<1>, String> {
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Option<backend::Tensor<1>>, String> {
     let ne = w.n_embd;
     if n == 0 || x_t.dims()[0] != n * ne {
         return Err(format!(
             "FFN prefill reads {n} x {ne}, input has {}",
             x_t.dims()[0]
         ));
+    }
+    if crate::arch::cancel_requested(cancel) {
+        return Ok(None);
     }
     let device = backend::vulkan_device();
     let m_pairs = n * n_used;
@@ -1248,12 +1252,18 @@ pub fn moe_ffn_prefill(
 
     // Route every token and build the pair CSR: pairs sorted by expert so one
     // grouped launch per expert takes its whole token list.
-    let (pairs_t, weights_t, starts, sorted) =
-        tracing::trace_span!("moe_prefill_route").in_scope(|| -> Result<_, String> {
+    if crate::arch::cancel_requested(cancel) {
+        return Ok(None);
+    }
+    let Some((pairs_t, weights_t, starts, sorted)) = tracing::trace_span!("moe_prefill_route")
+        .in_scope(|| -> Result<Option<_>, String> {
             let mut expert_of = vec![0u32; m_pairs];
             let mut weights = vec![0.0f32; m_pairs];
             let mut starts = vec![0usize; w.n_expert + 1];
             for t in 0..n {
+                if t % 256 == 0 && crate::arch::cancel_requested(cancel) {
+                    return Ok(None);
+                }
                 let r = route(&logits_host[t * w.n_expert..(t + 1) * w.n_expert], n_used)?;
                 for e in 0..n_used {
                     let p = t * n_used + e;
@@ -1275,10 +1285,16 @@ pub fn moe_ffn_prefill(
             }
             let pairs_t = backend::upload_u32(&device, &sorted);
             let weights_t = backend::upload_f32(&device, &weights);
-            Ok((pairs_t, weights_t, starts, sorted))
-        })?;
+            Ok(Some((pairs_t, weights_t, starts, sorted)))
+        })?
+    else {
+        return Ok(None);
+    };
 
     // Shared expert: Q8_0 projections through the prefill matmul.
+    if crate::arch::cancel_requested(cancel) {
+        return Ok(None);
+    }
     let (shared, glyph) =
         tracing::trace_span!("moe_prefill_shared").in_scope(|| -> Result<_, String> {
             if w.n_ff_shexp > 0 {
@@ -1299,6 +1315,9 @@ pub fn moe_ffn_prefill(
                 Ok((shared, glyph))
             }
         })?;
+    if crate::arch::cancel_requested(cancel) {
+        return Ok(None);
+    }
 
     // The three expert tensors are contiguous in expert order (no split-codec
     // map): stage all of them once in the reusable device buffer.
@@ -1366,6 +1385,9 @@ pub fn moe_ffn_prefill(
             .as_ref()
             .is_none_or(|(_, len)| *len == w.n_expert * ne);
     if eq1_fast {
+        if crate::arch::cancel_requested(cancel) {
+            return Ok(None);
+        }
         let start_u32: Vec<u32> = starts.iter().map(|&v| v as u32).collect();
         let starts_t = backend::upload_u32(&device, &start_u32);
         let resident = arena.resident_layer_slab(layer, w.n_expert);
@@ -1474,10 +1496,13 @@ pub fn moe_ffn_prefill(
             );
         });
         let _ = fallback;
+        if crate::arch::cancel_requested(cancel) {
+            return Ok(None);
+        }
         let routed = backend::alloc_f32(&device, n * ne);
         let routed = backend::routed_combine(routed, down_out, weights_t, n, ne, n_used);
         let out = backend::gated_add_batch(routed, shared, glyph, n, ne);
-        return Ok(out);
+        return Ok(Some(out));
     }
     const EXPERT_BATCH: usize = 32;
     let batch_active = |e0: usize, e1: usize| -> Vec<usize> {
@@ -1485,141 +1510,161 @@ pub fn moe_ffn_prefill(
     };
     // Gate and up for each expert batch: both projections are staged together
     // (each used expert's gate and up slices are contiguous in their own tensors).
-    tracing::trace_span!("moe_prefill_gate_up").in_scope(|| -> Result<(), String> {
-        for e0 in (0..w.n_expert).step_by(EXPERT_BATCH) {
-            let e1 = (e0 + EXPERT_BATCH).min(w.n_expert);
-            let active = batch_active(e0, e1);
-            if active.is_empty() {
-                continue;
+    let gate_up_complete =
+        tracing::trace_span!("moe_prefill_gate_up").in_scope(|| -> Result<bool, String> {
+            for e0 in (0..w.n_expert).step_by(EXPERT_BATCH) {
+                if crate::arch::cancel_requested(cancel) {
+                    return Ok(false);
+                }
+                let e1 = (e0 + EXPERT_BATCH).min(w.n_expert);
+                let active = batch_active(e0, e1);
+                if active.is_empty() {
+                    continue;
+                }
+                let groups: Vec<(usize, usize)> = active
+                    .iter()
+                    .map(|&e| (starts[e], starts[e + 1] - starts[e]))
+                    .collect();
+                let gate_bases: Vec<usize> = if gate_scale_tbl.is_some() {
+                    active
+                        .iter()
+                        .map(|&e| banks.gate.lo.scale_offset(e).expect("scaled expert") + 1)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let up_bases: Vec<usize> = if up_scale_tbl.is_some() {
+                    active
+                        .iter()
+                        .map(|&e| banks.up.lo.scale_offset(e).expect("scaled expert") + 1)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let gc = select_slab(gate_slab, gate_slice.bytes, e0, e1, &active);
+                let uc = select_slab(up_slab, up_slice.bytes, e0, e1, &active);
+                let up_base = align16(gc.len());
+                let total = up_base + align16(uc.len());
+                let words = total / 4 + 1;
+                let stage_t = ensure_stage(stage, &device, words);
+                stage_slab(&stage_t, 0, &gc);
+                stage_slab(&stage_t, up_base, &uc);
+                prefill_expert_projection(
+                    gate_slice.kind,
+                    &stage_t,
+                    words,
+                    0,
+                    gate_slice.bytes,
+                    gate_scale_tbl.as_ref(),
+                    &gate_bases,
+                    &groups,
+                    &q8x.0,
+                    &q8x.1,
+                    &pairs_t,
+                    sorted.len(),
+                    &gate_out,
+                    w.n_ff,
+                    ne,
+                    m_pairs,
+                    0,
+                    n_used,
+                )?;
+                prefill_expert_projection(
+                    up_slice.kind,
+                    &stage_t,
+                    words,
+                    up_base,
+                    up_slice.bytes,
+                    up_scale_tbl.as_ref(),
+                    &up_bases,
+                    &groups,
+                    &q8x.0,
+                    &q8x.1,
+                    &pairs_t,
+                    sorted.len(),
+                    &up_out,
+                    w.n_ff,
+                    ne,
+                    m_pairs,
+                    0,
+                    n_used,
+                )?;
             }
-            let groups: Vec<(usize, usize)> = active
-                .iter()
-                .map(|&e| (starts[e], starts[e + 1] - starts[e]))
-                .collect();
-            let gate_bases: Vec<usize> = if gate_scale_tbl.is_some() {
-                active
-                    .iter()
-                    .map(|&e| banks.gate.lo.scale_offset(e).expect("scaled expert") + 1)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let up_bases: Vec<usize> = if up_scale_tbl.is_some() {
-                active
-                    .iter()
-                    .map(|&e| banks.up.lo.scale_offset(e).expect("scaled expert") + 1)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let gc = select_slab(gate_slab, gate_slice.bytes, e0, e1, &active);
-            let uc = select_slab(up_slab, up_slice.bytes, e0, e1, &active);
-            let up_base = align16(gc.len());
-            let total = up_base + align16(uc.len());
-            let words = total / 4 + 1;
-            let stage_t = ensure_stage(stage, &device, words);
-            stage_slab(&stage_t, 0, &gc);
-            stage_slab(&stage_t, up_base, &uc);
-            prefill_expert_projection(
-                gate_slice.kind,
-                &stage_t,
-                words,
-                0,
-                gate_slice.bytes,
-                gate_scale_tbl.as_ref(),
-                &gate_bases,
-                &groups,
-                &q8x.0,
-                &q8x.1,
-                &pairs_t,
-                sorted.len(),
-                &gate_out,
-                w.n_ff,
-                ne,
-                m_pairs,
-                0,
-                n_used,
-            )?;
-            prefill_expert_projection(
-                up_slice.kind,
-                &stage_t,
-                words,
-                up_base,
-                up_slice.bytes,
-                up_scale_tbl.as_ref(),
-                &up_bases,
-                &groups,
-                &q8x.0,
-                &q8x.1,
-                &pairs_t,
-                sorted.len(),
-                &up_out,
-                w.n_ff,
-                ne,
-                m_pairs,
-                0,
-                n_used,
-            )?;
-        }
-        Ok(())
-    })?;
+            Ok(true)
+        })?;
+    if !gate_up_complete {
+        return Ok(None);
+    }
+    if crate::arch::cancel_requested(cancel) {
+        return Ok(None);
+    }
     let (act, qa, qas) = tracing::trace_span!("moe_prefill_act_q8").in_scope(|| {
         let act = backend::swiglu_into(gate_out, up_out, act, m_pairs * w.n_ff);
         let (qa, qas) = crate::arch::dense::q8_activation_batch(&device, &act, m_pairs * w.n_ff);
         (act, qa, qas)
     });
     let _ = &act;
-    tracing::trace_span!("moe_prefill_down").in_scope(|| -> Result<(), String> {
-        for e0 in (0..w.n_expert).step_by(EXPERT_BATCH) {
-            let e1 = (e0 + EXPERT_BATCH).min(w.n_expert);
-            let active = batch_active(e0, e1);
-            if active.is_empty() {
-                continue;
-            }
-            let groups: Vec<(usize, usize)> = active
-                .iter()
-                .map(|&e| (starts[e], starts[e + 1] - starts[e]))
-                .collect();
-            let down_bases: Vec<usize> = if down_scale_tbl.is_some() {
-                active
+    let down_complete =
+        tracing::trace_span!("moe_prefill_down").in_scope(|| -> Result<bool, String> {
+            for e0 in (0..w.n_expert).step_by(EXPERT_BATCH) {
+                if crate::arch::cancel_requested(cancel) {
+                    return Ok(false);
+                }
+                let e1 = (e0 + EXPERT_BATCH).min(w.n_expert);
+                let active = batch_active(e0, e1);
+                if active.is_empty() {
+                    continue;
+                }
+                let groups: Vec<(usize, usize)> = active
                     .iter()
-                    .map(|&e| banks.down.lo.scale_offset(e).expect("scaled expert") + 1)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            let dc = select_slab(down_slab, down_slice.bytes, e0, e1, &active);
-            let total = align16(dc.len());
-            let words = total / 4 + 1;
-            let stage_t = ensure_stage(stage, &device, words);
-            stage_slab(&stage_t, 0, &dc);
-            prefill_expert_projection(
-                down_slice.kind,
-                &stage_t,
-                words,
-                0,
-                down_slice.bytes,
-                down_scale_tbl.as_ref(),
-                &down_bases,
-                &groups,
-                &qa,
-                &qas,
-                &pairs_t,
-                sorted.len(),
-                &down_out,
-                ne,
-                w.n_ff,
-                m_pairs,
-                1,
-                n_used,
-            )?;
-        }
-        Ok(())
-    })?;
+                    .map(|&e| (starts[e], starts[e + 1] - starts[e]))
+                    .collect();
+                let down_bases: Vec<usize> = if down_scale_tbl.is_some() {
+                    active
+                        .iter()
+                        .map(|&e| banks.down.lo.scale_offset(e).expect("scaled expert") + 1)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let dc = select_slab(down_slab, down_slice.bytes, e0, e1, &active);
+                let total = align16(dc.len());
+                let words = total / 4 + 1;
+                let stage_t = ensure_stage(stage, &device, words);
+                stage_slab(&stage_t, 0, &dc);
+                prefill_expert_projection(
+                    down_slice.kind,
+                    &stage_t,
+                    words,
+                    0,
+                    down_slice.bytes,
+                    down_scale_tbl.as_ref(),
+                    &down_bases,
+                    &groups,
+                    &qa,
+                    &qas,
+                    &pairs_t,
+                    sorted.len(),
+                    &down_out,
+                    ne,
+                    w.n_ff,
+                    m_pairs,
+                    1,
+                    n_used,
+                )?;
+            }
+            Ok(true)
+        })?;
+    if !down_complete {
+        return Ok(None);
+    }
+    if crate::arch::cancel_requested(cancel) {
+        return Ok(None);
+    }
     let routed = backend::alloc_f32(&device, n * ne);
     let routed = backend::routed_combine(routed, down_out, weights_t, n, ne, n_used);
     let out = backend::gated_add_batch(routed, shared, glyph, n, ne);
-    Ok(out)
+    Ok(Some(out))
 }
 
 /// Queues the shared expert and its router head on the device. The two

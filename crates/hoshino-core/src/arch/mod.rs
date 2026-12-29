@@ -27,6 +27,11 @@ pub use lfm3::Lfm3Arch;
 pub use plan::{PLANNED, Planned, planned};
 pub use qwen35::Qwen35Arch;
 
+/// Shared early-exit probe for prefill and decode loops.
+pub(crate) fn cancel_requested(cancel: Option<&std::sync::atomic::AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+}
+
 /// Construct a [`ModelArch`] from a parsed GGUF. Shared by the CLI and benches.
 pub fn load_arch(
     gguf: &hoshino_gguf::GgufFile,
@@ -47,7 +52,7 @@ pub fn load_arch(
                 .eos_id()
                 .ok_or("GGUF is missing tokenizer.ggml.eos_token_id")?;
             let mut arch = Lfm3Arch::new(gguf, eos_id)?;
-            arch.setup(gguf, ctx)?;
+            arch.setup(gguf, ctx, cfg)?;
             Ok(Box::new(arch))
         }
         "dory2" => {
@@ -107,6 +112,28 @@ pub struct GenReport {
     pub prefix_cached: usize,
     pub vram_peak_mb: f64,
     pub stop_reason: StopReason,
+}
+
+impl GenReport {
+    /// Empty report for a generation cancelled before it produced a token.
+    pub fn cancelled(prompt_tokens: usize) -> Self {
+        Self {
+            prompt_tokens,
+            gen_tokens: 0,
+            generated: Vec::new(),
+            prefill_ms: 0.0,
+            prefill_tok_s: 0.0,
+            decode_ms_per_tok: 0.0,
+            decode_tok_s: 0.0,
+            kv_ops: 0,
+            sampler_calls: 0,
+            expert_lookups: 0,
+            expert_hits: 0,
+            prefix_cached: 0,
+            vram_peak_mb: 0.0,
+            stop_reason: StopReason::Cancelled,
+        }
+    }
 }
 
 /// The only thing the front-end may know about a backend.

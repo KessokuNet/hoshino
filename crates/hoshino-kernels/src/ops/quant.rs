@@ -24,7 +24,8 @@ const QK_K: usize = 256;
 /// f32 scale per 32-element block.
 #[cube(launch)]
 fn quantize_q8_kernel(x: &[f32], y: &mut [u32], ys: &mut [f32], n: usize) {
-    let b = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let b = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if b < n / 32usize {
         let base = b * 32usize;
         let mut amax = 0.0f32;
@@ -57,7 +58,8 @@ fn quantize_q8_kernel(x: &[f32], y: &mut [u32], ys: &mut [f32], n: usize) {
 /// Inverse of [`quantize_q8`] for the rounded values.
 #[cube(launch)]
 fn dequant_q8_kernel(y: &[u32], ys: &[f32], out: &mut [f32], n: usize) {
-    let i = CUBE_POS_X as usize * 256usize + UNIT_POS_X as usize;
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
     if i < n {
         let word = y[i / 4usize];
         let sh = u32::cast_from((i % 4usize) * 8usize);
