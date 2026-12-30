@@ -1257,6 +1257,12 @@ fn moe_prefill_router_queue(
 ) -> Result<backend::Tensor<1>, String> {
     let router_w =
         tracing::trace_span!("router_weights").in_scope(|| dense.get(device, &w.router[..]));
+    // Fence before the launch so the span below times only the router GEMM and
+    // not the previous layer's queued work draining with it.
+    let sync = std::env::var("HOSHINO_SYNC_STAGES").is_ok();
+    if sync {
+        tracing::trace_span!("pre_router_sync").in_scope(backend::sync);
+    }
     let logits = tracing::trace_span!("router_matmul").in_scope(|| {
         backend::matmul_f32(
             router_w,
@@ -1267,7 +1273,7 @@ fn moe_prefill_router_queue(
             n,
         )
     });
-    if std::env::var("HOSHINO_SYNC_STAGES").is_ok() {
+    if sync {
         tracing::trace_span!("router_gemm_sync").in_scope(backend::sync);
     }
     Ok(logits)
