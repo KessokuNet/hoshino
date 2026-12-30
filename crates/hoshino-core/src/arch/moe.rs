@@ -1054,14 +1054,9 @@ fn prefill_expert_projection(
         ));
     }
     for (j, &(pair_start, n_tokens)) in groups.iter().enumerate() {
-        let w_base_bytes = slab_base + j * slice_bytes;
-        // The IQ kernel addresses weights as u32 words; Q4_K addresses them
-        // as 4-word vectors (the backend divides by 16). EQ uses bytes.
-        let w_base = if kind == 12 || is_eq {
-            w_base_bytes
-        } else {
-            w_base_bytes / 4
-        };
+        let w_base = slab_base + j * slice_bytes;
+        // Every kernel addresses weights by byte offset (`word_at` divides
+        // internally); only the Q4_K launch rescales to 16-byte vectors.
         if kind == 12 {
             let _ = backend::matmul_q4k_grouped(
                 stage.clone(),
@@ -1405,6 +1400,194 @@ pub fn moe_ffn_prefill_host(
     moe_prefill_impl(x_t, n, w, banks, n_used, None, dense, stage, cancel)
 }
 
+/// CPU-batched MoE prefill: expert projections run on the CPU straight from the
+/// mmap'd weights, so no expert bytes cross PCIe. Only viable once the decode is
+/// vectorized; with the scalar IQ decode it measured 4x slower than the device
+/// path (23.5 s vs 5.5 s per 241-token Qwen4 prefill).
+#[allow(clippy::too_many_arguments)]
+#[tracing::instrument(skip_all, level = "trace", fields(tokens = n), err)]
+pub fn moe_ffn_prefill_cpu(
+    x_t: &backend::Tensor<1>,
+    n: usize,
+    w: &MoeWeights,
+    banks: &MoeBanks,
+    n_used: usize,
+    dense: &mut DenseCache,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Option<backend::Tensor<1>>, String> {
+    let device = backend::vulkan_device();
+    let ne = w.n_embd;
+    if n == 0 || x_t.dims()[0] != n * ne {
+        return Err(format!(
+            "FFN prefill reads {n} x {ne}, input has {}",
+            x_t.dims()[0]
+        ));
+    }
+    if crate::arch::cancel_requested(cancel) {
+        return Ok(None);
+    }
+
+    // Read input activations from device to host.
+    let x_host =
+        tracing::trace_span!("cpu_moe_read_input").in_scope(|| backend::read_f32(x_t, n * ne))?;
+
+    // Router matmul on device (small, fast).
+    let logits = moe_prefill_router_queue(&device, dense, x_t, w, n)?;
+
+    // Shared expert on device (small, fast).
+    let (qy, qys) = crate::arch::dense::q8_activation_batch(&device, x_t, n * ne);
+    let q8x = (qy, qys);
+    let (shared_t, glyph_t) = moe_prefill_shared_expert(&device, dense, x_t, w, &q8x, n)?;
+
+    // Read logits back and route on host.
+    let (expert_ids, weights) =
+        tracing::trace_span!("cpu_moe_route").in_scope(|| -> Result<_, String> {
+            let host = backend::read_f32(&logits, n * w.n_expert)?;
+            let mut ids = Vec::with_capacity(n * n_used);
+            let mut weights = Vec::with_capacity(n * n_used);
+            for t in 0..n {
+                let r = route(&host[t * w.n_expert..(t + 1) * w.n_expert], n_used)?;
+                ids.extend(r.experts.iter().map(|&e| e as u32));
+                weights.extend(r.weights);
+            }
+            Ok((ids, weights))
+        })?;
+
+    if crate::arch::cancel_requested(cancel) {
+        return Ok(None);
+    }
+
+    // Build CSR: for each expert, which pairs (token, slot) selected it.
+    let m_pairs = n * n_used;
+    let mut starts = vec![0usize; w.n_expert + 1];
+    for &e in &expert_ids {
+        starts[e as usize + 1] += 1;
+    }
+    for e in 0..w.n_expert {
+        starts[e + 1] += starts[e];
+    }
+    let mut cursor = starts.clone();
+    let mut sorted = vec![0u32; m_pairs];
+    for (p, &e) in expert_ids.iter().enumerate() {
+        let e = e as usize;
+        sorted[cursor[e]] = p as u32;
+        cursor[e] += 1;
+    }
+
+    // Run expert projections on CPU. Decode each expert's weights to f32 once,
+    // then use SIMD-optimized matvec_f32 for each token. This avoids the
+    // repeated block decoding that dequant_matvec does per token.
+    let routed_host =
+        tracing::trace_span!("cpu_moe_experts").in_scope(|| -> Result<Vec<f32>, String> {
+            use rayon::prelude::*;
+            let n_ff = w.n_ff;
+
+            // Decode expert weights to f32 in parallel, then process tokens.
+            let contributions: Result<Vec<Vec<(usize, Vec<f32>)>>, String> = (0..w.n_expert)
+                .into_par_iter()
+                .map(|e| -> Result<Vec<(usize, Vec<f32>)>, String> {
+                    let pair_start = starts[e];
+                    let pair_end = starts[e + 1];
+                    if pair_start == pair_end {
+                        return Ok(Vec::new());
+                    }
+
+                    let (_, gate_slice) = banks.gate.locate(e)?;
+                    let (_, up_slice) = banks.up.locate(e)?;
+                    let (_, down_slice) = banks.down.locate(e)?;
+                    let gate_bytes = banks.gate.bytes(e)?;
+                    let up_bytes = banks.up.bytes(e)?;
+                    let down_bytes = banks.down.bytes(e)?;
+
+                    // Decode full expert matrices to f32 (once per expert).
+                    let gate_mat = hoshino_num::dequant_row(
+                        gate_slice.kind,
+                        gate_bytes,
+                        gate_slice.rows * gate_slice.cols,
+                    )
+                    .map_err(|e| format!("gate decode: {e}"))?;
+                    let up_mat = hoshino_num::dequant_row(
+                        up_slice.kind,
+                        up_bytes,
+                        up_slice.rows * up_slice.cols,
+                    )
+                    .map_err(|e| format!("up decode: {e}"))?;
+                    let down_mat = hoshino_num::dequant_row(
+                        down_slice.kind,
+                        down_bytes,
+                        down_slice.rows * down_slice.cols,
+                    )
+                    .map_err(|e| format!("down decode: {e}"))?;
+
+                    let mut gate = vec![0.0f32; n_ff];
+                    let mut up = vec![0.0f32; n_ff];
+                    let mut act = vec![0.0f32; n_ff];
+                    let mut down = vec![0.0f32; ne];
+                    let mut out = Vec::with_capacity(pair_end - pair_start);
+
+                    for p in pair_start..pair_end {
+                        let pair_idx = sorted[p] as usize;
+                        let token = pair_idx / n_used;
+                        let weight = weights[pair_idx];
+                        let x = &x_host[token * ne..(token + 1) * ne];
+
+                        // Use fast SIMD f32 matvec on decoded weights.
+                        matvec_f32(&gate_mat, x, &mut gate, gate_slice.rows, gate_slice.cols);
+                        matvec_f32(&up_mat, x, &mut up, up_slice.rows, up_slice.cols);
+                        for i in 0..n_ff {
+                            let g = gate[i];
+                            act[i] = g / (1.0 + (-g).exp()) * up[i];
+                        }
+                        matvec_f32(&down_mat, &act, &mut down, down_slice.rows, down_slice.cols);
+
+                        let weighted: Vec<f32> = down.iter().map(|&v| weight * v).collect();
+                        out.push((token, weighted));
+                    }
+                    Ok(out)
+                })
+                .collect();
+
+            let contributions = contributions?;
+            let mut routed = vec![0.0f32; n * ne];
+            for expert_out in &contributions {
+                for &(token, ref weighted) in expert_out {
+                    for i in 0..ne {
+                        routed[token * ne + i] += weighted[i];
+                    }
+                }
+            }
+            Ok(routed)
+        })?;
+
+    if crate::arch::cancel_requested(cancel) {
+        return Ok(None);
+    }
+
+    // Read shared expert output from device.
+    let shared_host = tracing::trace_span!("cpu_moe_read_shared")
+        .in_scope(|| backend::read_f32(&shared_t, n * ne))?;
+    let glyph_host =
+        tracing::trace_span!("cpu_moe_read_glyph").in_scope(|| backend::read_f32(&glyph_t, n))?;
+
+    // Combine: routed + shared * sigmoid(glyph).
+    let out_host = tracing::trace_span!("cpu_moe_combine").in_scope(|| {
+        let mut out = vec![0.0f32; n * ne];
+        for t in 0..n {
+            let g = glyph_host[t];
+            let s = 1.0 / (1.0 + (-g).exp());
+            for i in 0..ne {
+                let idx = t * ne + i;
+                out[idx] = routed_host[idx] + shared_host[idx] * s;
+            }
+        }
+        out
+    });
+
+    // Upload result to device.
+    let out_t = backend::upload_f32(&device, &out_host);
+    Ok(Some(out_t))
+}
+
 /// Batched prefill FFN: every token's route over the whole chunk, the experts
 /// grouped by expert so each expert's weights are read once for all tokens
 /// that picked it. The layer's expert tensors are streamed through a reusable
@@ -1641,140 +1824,6 @@ fn moe_prefill_impl(
             );
         });
         let _ = fallback;
-        if crate::arch::cancel_requested(cancel) {
-            return Ok(None);
-        }
-        let routed = backend::alloc_f32(&device, n * ne);
-        let routed = backend::routed_combine(routed, down_out, weights_t, n, ne, n_used);
-        let out = backend::gated_add_batch(routed, shared, glyph, n, ne);
-        return Ok(Some(out));
-    }
-    // IQ1_S MMQ fast path for gate/up (the bulk of expert GEMMs).
-    // Down may be a different quant and falls back to per-expert.
-    // The generalized f32 MMQ was slower than per-expert dp4a on gfx803;
-    // matching llama.cpp requires int8 shared-memory dequant + dp4a.
-    let iq_fast = gate_slice.kind == 19
-        && up_slice.kind == 19
-        && backend::iq1s_mmq_covers(w.n_ff, ne);
-    if iq_fast {
-        if crate::arch::cancel_requested(cancel) {
-            return Ok(None);
-        }
-        let start_u32: Vec<u32> = starts.iter().map(|&v| v as u32).collect();
-        let starts_t = backend::upload_u32(&device, &start_u32);
-        // Stage gate/up experts at once into the reusable device buffer.
-        let g_len = gate_slab.len();
-        let u_len = up_slab.len();
-        let up_off = g_len.next_multiple_of(16);
-        let total = up_off + u_len;
-        let words = total / 4 + 1usize;
-        let stage_t = ensure_stage(stage, &device, words);
-        stage_slabs(&stage_t, &[(0, gate_slab), (up_off, up_slab)]);
-        // Gate projection: x_t (n*ne) -> gate_out (m_pairs*n_ff), by_pair=0.
-        let _ = backend::matmul_iq1s_mmq_grouped(
-            stage_t.clone(),
-            words,
-            x_t.clone(),
-            n * ne,
-            pairs_t.clone(),
-            m_pairs,
-            starts_t.clone(),
-            w.n_expert + 1,
-            gate_out.clone(),
-            w.n_ff,
-            ne,
-            w.n_expert,
-            gate_slice.bytes,
-            0,
-            m_pairs,
-            0,
-            n_used,
-        );
-        // Up projection: x_t (n*ne) -> up_out (m_pairs*n_ff), by_pair=0.
-        let _ = backend::matmul_iq1s_mmq_grouped(
-            stage_t.clone(),
-            words,
-            x_t.clone(),
-            n * ne,
-            pairs_t.clone(),
-            m_pairs,
-            starts_t.clone(),
-            w.n_expert + 1,
-            up_out.clone(),
-            w.n_ff,
-            ne,
-            w.n_expert,
-            up_slice.bytes,
-            up_off,
-            m_pairs,
-            0,
-            n_used,
-        );
-        // SwiGLU activation + quantize for down.
-        let (act, qa, qas) =
-            tracing::trace_span!("moe_prefill_act_q8").in_scope(|| {
-                let act = backend::swiglu_into(gate_out, up_out, act, m_pairs * w.n_ff);
-                let (qa, qas) =
-                    crate::arch::dense::q8_activation_batch(&device, &act, m_pairs * w.n_ff);
-                (act, qa, qas)
-            });
-        // Down projection: per-expert path (down may be IQ2_XXS or other quant).
-        let expert_batch: usize = std::env::var("HOSHINO_EXPERT_BATCH")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .filter(|&v: &usize| v > 0)
-            .unwrap_or(16);
-        let down_complete =
-            tracing::trace_span!("moe_prefill_down").in_scope(|| -> Result<bool, String> {
-                for e0 in (0..w.n_expert).step_by(expert_batch) {
-                    if crate::arch::cancel_requested(cancel) {
-                        return Ok(false);
-                    }
-                    let e1 = (e0 + expert_batch).min(w.n_expert);
-                    let active = batch_active(&starts, e0, e1);
-                    if active.is_empty() {
-                        continue;
-                    }
-                    let groups = batch_groups(&active, &starts);
-                    let down_bases =
-                        batch_scale_bases(&active, &banks.down, down_scale_tbl.is_some());
-                    let (stage_t, bases, words) =
-                        tracing::trace_span!("moe_down_stage").in_scope(|| {
-                            stage_expert_batch(
-                                stage,
-                                &device,
-                                &[(down_slab, down_slice.bytes)],
-                                e0,
-                                e1,
-                                &active,
-                            )
-                        });
-                    prefill_expert_projection(
-                        down_slice.kind,
-                        &stage_t,
-                        words,
-                        bases[0],
-                        down_slice.bytes,
-                        down_scale_tbl.as_ref(),
-                        &down_bases,
-                        &groups,
-                        &qa,
-                        &qas,
-                        &pairs_t,
-                        sorted.len(),
-                        &down_out,
-                        ne,
-                        w.n_ff,
-                        m_pairs,
-                        1,
-                        n_used,
-                    )?;
-                }
-                Ok(true)
-            })?;
-        if !down_complete {
-            return Ok(None);
-        }
         if crate::arch::cancel_requested(cancel) {
             return Ok(None);
         }

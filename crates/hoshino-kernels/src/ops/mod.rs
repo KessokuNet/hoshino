@@ -6,8 +6,6 @@
 
 mod attention;
 mod gdn;
-mod iq1s_mmq;
-mod iq_mmq;
 mod linear;
 mod linear_legacy;
 mod misc;
