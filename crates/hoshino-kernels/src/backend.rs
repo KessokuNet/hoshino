@@ -2766,6 +2766,113 @@ pub fn matmul_eq_grouped(
     out
 }
 
+/// IQ1_S all-experts prefill GEMM: dequantize to shared memory once per BK tile,
+/// reuse across BM=16 tokens. Shape gate is `iq1s_mmq_covers`.
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_iq1s_mmq_grouped(
+    w: Tensor<1>,
+    w_words: usize,
+    x: Tensor<1>,
+    x_len: usize,
+    pairs: Tensor<1>,
+    pairs_len: usize,
+    starts: Tensor<1>,
+    starts_len: usize,
+    out: Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+    n_expert: usize,
+    slice_bytes: usize,
+    w_base0: usize,
+    m_pairs: usize,
+    by_pair: u32,
+    n_used: usize,
+) -> Tensor<1> {
+    let wc = cube_of(&w, "iq1s_mmq weight");
+    let xc = cube_of(&x, "iq1s_mmq input");
+    let pc = cube_of(&pairs, "iq1s_mmq pairs");
+    let stc = cube_of(&starts, "iq1s_mmq starts");
+    let oc = cube_of(&out, "iq1s_mmq output");
+    Ops::matmul_iq1s_mmq_grouped(
+        &oc.client,
+        &wc.handle,
+        w_words,
+        &xc.handle,
+        x_len,
+        &pc.handle,
+        pairs_len,
+        &stc.handle,
+        starts_len,
+        &oc.handle,
+        out_dim,
+        in_dim,
+        n_expert,
+        slice_bytes,
+        w_base0,
+        m_pairs,
+        by_pair,
+        n_used,
+    );
+    out
+}
+
+/// Whether the IQ MMQ prefill GEMM covers this shape for the given kind.
+pub fn iq_mmq_covers(kind: u32, out_dim: usize, in_dim: usize) -> bool {
+    Ops::iq_mmq_covers(kind, out_dim, in_dim)
+}
+
+/// Generalized IQ MMQ prefill GEMM: dequantize to shared memory once per BK tile,
+/// reuse across BM=16 tokens. Supports kinds 16/17/19/22/29.
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_iq_mmq_grouped(
+    w: Tensor<1>,
+    w_words: usize,
+    x: Tensor<1>,
+    x_len: usize,
+    pairs: Tensor<1>,
+    pairs_len: usize,
+    starts: Tensor<1>,
+    starts_len: usize,
+    out: Tensor<1>,
+    kind: u32,
+    out_dim: usize,
+    in_dim: usize,
+    n_expert: usize,
+    slice_bytes: usize,
+    w_base0: usize,
+    m_pairs: usize,
+    by_pair: u32,
+    n_used: usize,
+) -> Tensor<1> {
+    let wc = cube_of(&w, "iq_mmq weight");
+    let xc = cube_of(&x, "iq_mmq input");
+    let pc = cube_of(&pairs, "iq_mmq pairs");
+    let stc = cube_of(&starts, "iq_mmq starts");
+    let oc = cube_of(&out, "iq_mmq output");
+    Ops::matmul_iq_mmq_grouped(
+        &oc.client,
+        kind,
+        &wc.handle,
+        w_words,
+        &xc.handle,
+        x_len,
+        &pc.handle,
+        pairs_len,
+        &stc.handle,
+        starts_len,
+        &oc.handle,
+        out_dim,
+        in_dim,
+        n_expert,
+        slice_bytes,
+        w_base0,
+        m_pairs,
+        by_pair,
+        n_used,
+    );
+    out
+}
+
 /// One routed expert's batched Q4_K matmul over its pair list.
 #[allow(clippy::too_many_arguments)]
 pub fn matmul_q4k_grouped(

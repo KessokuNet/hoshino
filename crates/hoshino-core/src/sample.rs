@@ -556,4 +556,134 @@ mod tests {
         assert_eq!(reasoning_force(&[9], Some(0), Some(9)), None);
         assert_eq!(reasoning_force(&[1], None, Some(9)), None);
     }
+
+    // ---- Parity tests vs llama.cpp sampler behavior ----
+    //
+    // llama.cpp applies filters in this order: top_k → typical → top_p → min_p
+    // → temperature, exactly matching hoshino's chain. These tests pin down the
+    // mask each filter produces so a future change can't silently diverge.
+
+    fn survivors(logits: &[f32]) -> Vec<usize> {
+        logits
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_finite())
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    #[test]
+    fn typical_p_parity_keeps_low_surprise_tokens() {
+        // logits [0, 1, 2] → probs ~[0.090, 0.245, 0.665].
+        // entropy ≈ 0.833; surprises: tok0=1.575, tok1=0.575, tok2=0.425.
+        // Sorted by surprise: tok2, tok1, tok0.
+        // typical_p=0.5 → cum reaches 0.665 at tok2 → cut=1 → keep only tok2.
+        let mut logits = [0.0f32, 1.0, 2.0];
+        apply_typical(&mut logits, 0.5);
+        assert_eq!(survivors(&logits), vec![2]);
+
+        // typical_p=0.9 → cum reaches 0.910 at tok1 → cut=2 → keep tok2, tok1.
+        let mut logits = [0.0f32, 1.0, 2.0];
+        apply_typical(&mut logits, 0.9);
+        let mut s = survivors(&logits);
+        s.sort_unstable();
+        assert_eq!(s, vec![1, 2]);
+
+        // typical_p=1.0 disables the filter: nothing is dropped.
+        let mut logits = [0.0f32, 1.0, 2.0];
+        apply_typical(&mut logits, 1.0);
+        assert_eq!(survivors(&logits), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn top_p_parity_keeps_nucleus() {
+        // logits [0, 1, 2] → probs ~[0.090, 0.245, 0.665].
+        // Sorted by logit desc: tok2, tok1, tok0.
+        // top_p=0.5 → cum reaches 0.665 at tok2 → cut=1 → keep only tok2.
+        let mut logits = [0.0f32, 1.0, 2.0];
+        apply_top_p(&mut logits, 0.5);
+        assert_eq!(survivors(&logits), vec![2]);
+
+        // top_p=0.95 → cum reaches 1.0 at tok0 → cut=3 → keep all.
+        let mut logits = [0.0f32, 1.0, 2.0];
+        apply_top_p(&mut logits, 0.95);
+        let mut s = survivors(&logits);
+        s.sort_unstable();
+        assert_eq!(s, vec![0, 1, 2]);
+
+        // top_p=1.0 keeps everything.
+        let mut logits = [0.0f32, 1.0, 2.0];
+        apply_top_p(&mut logits, 1.0);
+        assert_eq!(survivors(&logits), vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn min_p_parity_uses_top_probability_threshold() {
+        // logits [2, 0, 0] → probs ~[0.665, 0.167, 0.167], max_p=0.665.
+        // min_p=0.5 → thresh=0.333 → tok0 kept, tok1/tok2 dropped.
+        let mut logits = [2.0f32, 0.0, 0.0];
+        apply_min_p(&mut logits, 0.5);
+        assert_eq!(survivors(&logits), vec![0]);
+
+        // min_p=0.1 → thresh=0.067 → all kept.
+        let mut logits = [2.0f32, 0.0, 0.0];
+        apply_min_p(&mut logits, 0.1);
+        assert_eq!(survivors(&logits), vec![0, 1, 2]);
+
+        // min_p=0.0 disables the filter: nothing is dropped.
+        let mut logits = [2.0f32, 0.0, 0.0];
+        apply_min_p(&mut logits, 0.0);
+        assert_eq!(survivors(&logits), vec![0, 1, 2]);
+
+        // min_p > 1 drops everything below max_p*min_p; the fallback keeps argmax.
+        let mut logits = [1.0f32, 1.0, 1.0];
+        apply_min_p(&mut logits, 2.0);
+        assert_eq!(survivors(&logits), vec![0]);
+    }
+
+    #[test]
+    fn chain_order_is_typical_then_top_p_then_min_p_then_temperature() {
+        // Verify the sample() chain applies filters in llama.cpp order:
+        // typical → top_p → min_p → temperature.
+        // With all three active, each subsequent filter sees the output of the
+        // previous one, so tokens dropped by typical can't be rescued by top_p.
+        let mut p = params();
+        p.temperature = 1.0;
+        p.typical_p = 0.5;   // drops tok0, keeps tok2, tok1
+        p.top_p = 0.95;      // would keep all on raw logits
+        p.min_p = 0.1;       // would keep all on raw logits
+        let mut sampler = Sampler::new(p);
+        let mut logits = [0.0f32, 1.0, 2.0];
+        // tok0 is dropped by typical_p; even though top_p/min_p would keep it,
+        // the chain order means it's already NEG_INFINITY. Only tok2/tok1 can win.
+        let choice = sampler.sample(&mut logits, &[], 0);
+        assert!(choice == 1 || choice == 2, "unexpected choice {choice}");
+
+        // Reverse: typical_p=1.0 (no-op), top_p=0.5 (drops tok0/tok1), min_p=0.1.
+        // top_p runs after typical, so it sees the raw logits and drops tok0/tok1.
+        let mut p = params();
+        p.temperature = 1.0;
+        p.typical_p = 1.0;
+        p.top_p = 0.5;
+        p.min_p = 0.1;
+        let mut sampler = Sampler::new(p);
+        let mut logits = [0.0f32, 1.0, 2.0];
+        let choice = sampler.sample(&mut logits, &[], 0);
+        assert_eq!(choice, 2, "top_p nucleus should force tok2");
+    }
+
+    #[test]
+    fn temperature_applied_after_filters_matches_llama_cpp() {
+        // In llama.cpp, temperature divides logits after filtering. With
+        // top_p=0.5 on logits [0, 1, 2], only tok2 survives (probs ~[0.09, 0.245, 0.665],
+        // nucleus cum reaches 0.665 at tok2). Temperature then scales the
+        // surviving logit; argmax still picks tok2 since it's the only survivor.
+        let mut p = params();
+        p.temperature = 0.5;
+        p.top_p = 0.5;
+        let mut sampler = Sampler::new(p);
+        let mut logits = [0.0f32, 1.0, 2.0];
+        let choice = sampler.sample(&mut logits, &[], 0);
+        assert_eq!(choice, 2);
+    }
 }

@@ -10,14 +10,14 @@ use std::path::{Path, PathBuf};
 struct TracingProfiler;
 
 impl Profiler for TracingProfiler {
-    fn start_profiling(&mut self, _benchmark_id: &str, _benchmark_dir: &Path) {
-        hoshino_core::init_tracing();
-    }
+    fn start_profiling(&mut self, _benchmark_id: &str, _benchmark_dir: &Path) {}
 
     fn stop_profiling(&mut self, _benchmark_id: &str, _benchmark_dir: &Path) {}
 }
 
 fn prefill_e2e(c: &mut Criterion) {
+    // Held for the whole run so `HOSHINO_PROFILE=1` prints one table at exit.
+    let _profile = hoshino_core::init_tracing();
     let path = PathBuf::from(std::env::var("MODEL_PATH").expect("MODEL_PATH env var required"));
     let gguf = open_gguf(&path).expect("open gguf");
     let family = hoshino_gguf::loader::metadata_str(&gguf.metadata, "general.architecture")
@@ -25,10 +25,22 @@ fn prefill_e2e(c: &mut Criterion) {
         .to_string();
     let tok = PromptTokenizer::from_gguf(&gguf).expect("tokenizer");
     let cfg = TrunkConfig::default();
-    let prompt = "The quick brown fox jumps over the lazy dog while the morning sun rises over the quiet valley and the river carries the cold water toward the distant sea. ".repeat(8);
+    // Prompt length scales by repetition so a bench run can quote a speed at
+    // the length another engine quotes (`PREFILL_REPEAT=32` ≈ 960 tokens).
+    let repeat: usize = std::env::var("PREFILL_REPEAT")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(8);
+    let prompt = "The quick brown fox jumps over the lazy dog while the morning sun rises over the quiet valley and the river carries the cold water toward the distant sea. ".repeat(repeat);
     let ids = tok.encode(&prompt).expect("encode");
-    let mut model = load_arch(&gguf, &family, 512, &cfg).expect("load arch");
-    let mut group = c.benchmark_group("prefill_240tok");
+    // Context must cover the prompt or `generate` short-circuits; keep the old
+    // 512 default but grow it to fit a longer `PREFILL_REPEAT`.
+    let ctx: usize = std::env::var("PREFILL_CTX")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| 512.max(ids.len() + 64));
+    let mut model = load_arch(&gguf, &family, ctx, &cfg).expect("load arch");
+    let mut group = c.benchmark_group(format!("prefill_{}tok", ids.len()));
     group.sample_size(10);
     group.measurement_time(std::time::Duration::from_secs(15));
     group.bench_function("prefill", |b| {

@@ -23,7 +23,7 @@ use crate::arch::dense::{Dense, DenseCache};
 use crate::arch::hc::{HcMix, combine_tensor, mix_tensor, mix_tensor_batch};
 use crate::arch::head::{DeviceHead, Head};
 use crate::arch::moe::{
-    ExpertArena, MoeBanks, MoeWeights, cached_weight, moe_ffn, moe_ffn_device, moe_ffn_prefill,
+    ExpertArena, MoeBanks, MoeWeights, cached_weight, moe_ffn, moe_ffn_device, moe_ffn_prefill, moe_ffn_prefill_host,
 };
 use crate::arch::ple::Ple;
 use crate::arch::qwen4exp::Hparams;
@@ -807,46 +807,75 @@ impl Trunk {
         let mut res = backend::upload_f32(&device, &host);
         drop(host);
 
+        // One queue means a span around a launch times only the enqueue: the
+        // kernels surface wherever the queue next drains. Fencing after each
+        // phase puts that phase's GPU time inside its own span.
+
         for layer in 0..layers {
+            let _layer = tracing::trace_span!("layer").entered();
             if crate::arch::cancel_requested(cancel) {
                 return Ok(None);
             }
             if self.ple[layer].is_some() {
-                let Some(next) = self.prefill_ple(res, ids, start, n, state, layer, cancel)? else {
-                    return Ok(None);
-                };
+                let _phase = tracing::trace_span!("phase_ple").entered();
+                let ple = self.prefill_ple(res, ids, start, n, state, layer, cancel)?;
+                crate::span_time::step_fence();
+                let Some(next) = ple else { return Ok(None) };
                 res = next;
             }
             if crate::arch::cancel_requested(cancel) {
                 return Ok(None);
             }
-            let Some((moe_in, inject2)) =
-                self.prefill_dense(&res, start, n, state, layer, cancel)?
-            else {
-                return Ok(None);
+            let (moe_in, inject2) = {
+                let _phase = tracing::trace_span!("phase_dense").entered();
+                let dense = self.prefill_dense(&res, start, n, state, layer, cancel)?;
+                crate::span_time::step_fence();
+                let Some(v) = dense else { return Ok(None) };
+                v
             };
             if crate::arch::cancel_requested(cancel) {
                 return Ok(None);
             }
-            let Some(moe_out) = moe_ffn_prefill(
-                &moe_in,
-                n,
-                &self.moe[layer],
-                &self.banks[layer],
-                hp.n_expert_used,
-                layer,
-                &self.experts,
-                &mut self.dense,
-                &mut self.prefill_stage,
-                cancel,
-            )?
-            else {
-                return Ok(None);
+            let moe_out = {
+                let _phase = tracing::trace_span!("phase_moe").entered();
+                let moe = if layer < self.cpu_expert_layers {
+                    moe_ffn_prefill_host(
+                        &moe_in,
+                        n,
+                        &self.moe[layer],
+                        &self.banks[layer],
+                        hp.n_expert_used,
+                        &mut self.dense,
+                        &mut self.prefill_stage,
+                        cancel,
+                    )
+                } else {
+                    moe_ffn_prefill(
+                        &moe_in,
+                        n,
+                        &self.moe[layer],
+                        &self.banks[layer],
+                        hp.n_expert_used,
+                        layer,
+                        &self.experts,
+                        &mut self.dense,
+                        &mut self.prefill_stage,
+                        cancel,
+                    )
+                };
+                crate::span_time::step_fence();
+                let Some(v) = moe? else { return Ok(None) };
+                v
             };
             if crate::arch::cancel_requested(cancel) {
                 return Ok(None);
             }
-            res = combine_prefill(res, moe_out, inject2, n, hc, ne, inv_hc);
+            res = {
+                let _phase = tracing::trace_span!("phase_combine").entered();
+                let r = combine_prefill(res, moe_out, inject2, n, hc, ne, inv_hc);
+                crate::span_time::step_fence();
+                r
+            };
         }
 
         if crate::arch::cancel_requested(cancel) {
@@ -859,10 +888,14 @@ impl Trunk {
         Ok(Some(mixed))
     }
 
-    /// Host PLE pass over the whole prompt before the attn mix.
+    /// PLE pass over the whole prompt before the attn mix.
+    ///
+    /// The key/value projections over every prompt token run as one GPU GEMM
+    /// (the per-token GEMVs are the bulk of PLE's cost); the gate, RMS, conv
+    /// and residual add stay on host with the projected inputs.
     #[tracing::instrument(skip_all, level = "trace", fields(layer, tokens = n), err)]
     fn prefill_ple(
-        &self,
+        &mut self,
         res: backend::Tensor<1>,
         ids: &[u32],
         start: usize,
@@ -871,25 +904,70 @@ impl Trunk {
         layer: usize,
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<Option<backend::Tensor<1>>, String> {
-        let ple = self.ple[layer].as_ref().expect("PLE layer has weights");
-        let hcw = self.hp.hc * self.hp.n_embd;
+        let ne = self.hp.n_embd;
+        let hcw = self.hp.hc * ne;
         let device = backend::vulkan_device();
-        let mut host = backend::read_f32(&res, n * hcw)?;
-        for (i, &tok) in ids[start..].iter().enumerate() {
-            if crate::arch::cancel_requested(cancel) {
-                return Ok(None);
+        let ple = self.ple[layer].as_ref().expect("PLE layer has weights");
+        let mut host = tracing::trace_span!("ple_read")
+            .in_scope(|| backend::read_f32(&res, n * hcw))?;
+
+        // Gather every token's PLE embedding and project key/value in one
+        // batched GPU GEMM, then bring both back once.
+        let (key_host, value_host) = tracing::trace_span!("ple_proj_gpu").in_scope(
+            || -> Result<(Vec<f32>, Vec<f32>), String> {
+                let mut embs = Vec::with_capacity(n * ne);
+                for (i, &tok) in ids[start..].iter().enumerate() {
+                    if crate::arch::cancel_requested(cancel) {
+                        break;
+                    }
+                    embs.extend(ple.gather_token(tok, &ids[..start + i])?);
+                }
+                let emb_t = backend::upload_f32(&device, &embs);
+                let key_w = self.dense.get(&device, ple.key_weight());
+                let val_w = self.dense.get(&device, ple.value_weight());
+                let key_t = backend::matmul_f32(
+                    key_w,
+                    emb_t.clone(),
+                    backend::alloc_f32(&device, n * hcw),
+                    hcw,
+                    ne,
+                    n,
+                );
+                let val_t = backend::matmul_f32(
+                    val_w,
+                    emb_t,
+                    backend::alloc_f32(&device, n * ne),
+                    ne,
+                    ne,
+                    n,
+                );
+                Ok((
+                    backend::read_f32(&key_t, n * hcw)?,
+                    backend::read_f32(&val_t, n * ne)?,
+                ))
+            },
+        )?;
+
+        tracing::trace_span!("ple_cpu").in_scope(|| -> Result<(), String> {
+            for (i, &tok) in ids[start..].iter().enumerate() {
+                let _ = tok;
+                if crate::arch::cancel_requested(cancel) {
+                    return Ok(());
+                }
+                ple.apply_proj(
+                    &mut host[i * hcw..(i + 1) * hcw],
+                    &key_host[i * hcw..(i + 1) * hcw],
+                    &value_host[i * ne..(i + 1) * ne],
+                    &mut state.ple[layer],
+                )?;
             }
-            ple.apply(
-                &mut host[i * hcw..(i + 1) * hcw],
-                tok,
-                &ids[..start + i],
-                &mut state.ple[layer],
-            )?;
-        }
+            Ok(())
+        })?;
         if crate::arch::cancel_requested(cancel) {
             return Ok(None);
         }
-        let res = backend::upload_f32(&device, &host);
+        let res = tracing::trace_span!("ple_upload")
+            .in_scope(|| backend::upload_f32(&device, &host));
         Ok(Some(res))
     }
 
@@ -942,22 +1020,32 @@ impl Trunk {
         let hp = self.hp.clone();
         let hcw = hp.hc * hp.n_embd;
         let res_chunk = res.clone().narrow(0, off * hcw, count * hcw);
-        let (attn_dst, attn_inject) =
-            mix_tensor_batch(&res_chunk, &self.hc_attn[layer], &mut self.dense, count)?;
+        let (attn_dst, attn_inject) = tracing::trace_span!("dense_mix_attn").in_scope(|| {
+            let out = mix_tensor_batch(&res_chunk, &self.hc_attn[layer], &mut self.dense, count);
+            crate::span_time::step_fence();
+            out
+        })?;
         let attn_inject = attn_inject.expect("a block mixer has inject rows");
         let sub = self.prefill_mixer(&attn_dst, state, layer, start + off, count)?;
-        let _ = combine_prefill(
-            res_chunk,
-            sub,
-            attn_inject,
-            count,
-            hp.hc,
-            hp.n_embd,
-            1.0 / hp.hc as f32,
-        );
+        let _ = tracing::trace_span!("dense_combine_attn").in_scope(|| {
+            let r = combine_prefill(
+                res_chunk,
+                sub,
+                attn_inject,
+                count,
+                hp.hc,
+                hp.n_embd,
+                1.0 / hp.hc as f32,
+            );
+            crate::span_time::step_fence();
+            r
+        });
         let res_chunk = res.clone().narrow(0, off * hcw, count * hcw);
-        let (ffn_dst, ffn_inject) =
-            mix_tensor_batch(&res_chunk, &self.hc_ffn[layer], &mut self.dense, count)?;
+        let (ffn_dst, ffn_inject) = tracing::trace_span!("dense_mix_ffn").in_scope(|| {
+            let out = mix_tensor_batch(&res_chunk, &self.hc_ffn[layer], &mut self.dense, count);
+            crate::span_time::step_fence();
+            out
+        })?;
         let ffn_inject = ffn_inject.expect("a block mixer has inject rows");
         Ok((ffn_dst, ffn_inject))
     }
@@ -1023,11 +1111,16 @@ impl Trunk {
     /// device expert banks in expert order, every indexer layer within the
     /// all-tokens-kept window, and the paged KV budget covering the prompt.
     pub fn prefill_supported(&self, tokens: usize) -> bool {
-        if tokens == 0 || self.cpu_expert_layers > 0 {
+        if tokens == 0 {
             return false;
         }
         let hp = &self.hp;
+        let cpu_layers = self.cpu_expert_layers.min(hp.trunk_layers());
         for layer in 0..hp.trunk_layers() {
+            // Host-resident layers run per-token on CPU — no device slab needed.
+            if layer < cpu_layers {
+                continue;
+            }
             if self.banks[layer].gate.whole_slab().is_none()
                 || self.banks[layer].up.whole_slab().is_none()
                 || self.banks[layer].down.whole_slab().is_none()
@@ -2138,7 +2231,9 @@ impl super::ModelArch for Qwen4expArch {
                 .as_ref()
                 .is_some_and(|t| t.prefill_supported(prompt_len));
         if can_batch {
-            let _ps = tracing::trace_span!("prefill", tokens = prompt_len).entered();
+            // Distinct from the `prefill` instrument span so the two do not
+            // merge into one row: this one covers the whole prompt step.
+            let _ps = tracing::trace_span!("prompt", tokens = prompt_len).entered();
             let mixed = self.trunk.as_mut().expect("arch not set up").prefill(
                 prompt_ids,
                 &mut state,

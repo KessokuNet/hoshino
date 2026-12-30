@@ -46,6 +46,16 @@ profile-prefill seconds="10":
     test -n "${MODEL_PATH:-}" || { echo "set MODEL_PATH to the EQ1 GGUF" >&2; exit 1; }
     MODEL_PATH="$MODEL_PATH" RUST_LOG="${RUST_LOG:-hoshino_core=debug}" cargo bench -p hoshino-core --bench prefill_e2e -- --profile-time {{seconds}}
 
+# Span-tree flamegraph of one prefill run: writes folded stacks and a chrome
+# trace, then renders SVG when inferno-flamegraph is installed.
+flamegraph out="prefill" scope="prefill":
+    test -n "${MODEL_PATH:-}" || { echo "set MODEL_PATH to the GGUF" >&2; exit 1; }
+    MODEL_PATH="$MODEL_PATH" HOSHINO_FLAMEGRAPH="{{out}}" cargo bench -p hoshino-core --bench {{scope}}_e2e
+    command -v inferno-flamegraph >/dev/null && \
+        inferno-flamegraph --colors hot --minwidth 0.1 "{{out}}.folded" > "{{out}}.svg" && \
+        echo "wrote {{out}}.svg" || \
+        echo "inferno-flamegraph not installed; open {{out}}.json in Perfetto or chrome://tracing"
+
 # One warmup + timed prefill/decode generation, printing the JSON report.
 bench-one *args:
     test -n "${MODEL_PATH:-}" || { echo "set MODEL_PATH to the GGUF" >&2; exit 1; }

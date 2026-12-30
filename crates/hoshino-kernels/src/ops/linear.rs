@@ -12,15 +12,17 @@ use hoshino_num::blocks::{
 };
 use hoshino_num::{
     QuantFormat, f16_word_at, i8_from_bits, iq1_m_chunk4, iq1_s_chunk4, iq2_s_chunk4, iq2_xs_chunk4,
-    q8_f32,
-    iq2_xxs_chunk4, iq3_s_chunk4, iq3_xxs_chunk4, iq4_xs_chunk4, load_pq2_slice, load_q4_0_word,
-    load_q8_0_word, store_pq2_slice, word_at,
+    q8_f32, iq2_xxs_chunk4, iq3_s_chunk4, iq3_xxs_chunk4, iq4_xs_chunk4, load_pq2_slice,
+    load_q4_0_word, load_q8_0_word, store_pq2_slice, word_at,
 };
+
+use super::iq_mmq;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use super::linear_legacy::*;
 use super::{arg, clamp_row, grid, ROWS_PER_GROUP, ROWS_PER_LANE};
+use super::iq1s_mmq;
 
 const TOKENS_PER_TILE: usize = 4;
 
@@ -2791,5 +2793,112 @@ impl super::Ops {
         );
     }
 
+    /// Whether the IQ1_S MMQ prefill GEMM covers this shape.
+    pub fn iq1s_mmq_covers(out_dim: usize, in_dim: usize) -> bool {
+        iq1s_mmq::covers(out_dim, in_dim)
+    }
 
+    /// IQ1_S all-experts prefill GEMM: dequantize to shared memory once per BK tile,
+    /// reuse across BM=16 tokens. Shape gate is [`Self::iq1s_mmq_covers`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_iq1s_mmq_grouped(
+        client: &Client,
+        w: &Handle,
+        w_words: usize,
+        x: &Handle,
+        x_len: usize,
+        pairs: &Handle,
+        pairs_len: usize,
+        starts: &Handle,
+        starts_len: usize,
+        out: &Handle,
+        out_dim: usize,
+        in_dim: usize,
+        n_expert: usize,
+        slice_bytes: usize,
+        w_base0: usize,
+        m_pairs: usize,
+        by_pair: u32,
+        n_used: usize,
+    ) {
+        let t = iq_tables(client, 19);
+        iq1s_mmq::launch_all(
+            client,
+            w,
+            w_words,
+            &t.grid64,
+            1,
+            x,
+            x_len,
+            pairs,
+            pairs_len,
+            starts,
+            starts_len,
+            out,
+            out_dim,
+            in_dim,
+            n_expert,
+            slice_bytes,
+            w_base0,
+            m_pairs,
+            by_pair,
+            n_used,
+        );
+    }
+
+    /// Generalized IQ MMQ prefill GEMM supporting kinds 16/17/19/22/29.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_iq_mmq_grouped(
+        client: &Client,
+        kind: u32,
+        w: &Handle,
+        w_words: usize,
+        x: &Handle,
+        x_len: usize,
+        pairs: &Handle,
+        pairs_len: usize,
+        starts: &Handle,
+        starts_len: usize,
+        out: &Handle,
+        out_dim: usize,
+        in_dim: usize,
+        n_expert: usize,
+        slice_bytes: usize,
+        w_base0: usize,
+        m_pairs: usize,
+        by_pair: u32,
+        n_used: usize,
+    ) {
+        let t = iq_tables(client, kind);
+        iq_mmq::launch_all(
+            client,
+            kind,
+            w,
+            w_words,
+            &t.grid64,
+            1,
+            &t.signs,
+            1,
+            x,
+            x_len,
+            pairs,
+            pairs_len,
+            starts,
+            starts_len,
+            out,
+            out_dim,
+            in_dim,
+            n_expert,
+            slice_bytes,
+            w_base0,
+            m_pairs,
+            by_pair,
+            n_used,
+        );
+    }
+
+    /// Whether the generalized IQ MMQ covers this shape for the given kind.
+    pub fn iq_mmq_covers(kind: u32, out_dim: usize, in_dim: usize) -> bool {
+        iq_mmq::block_bytes(kind) > 0 && iq_mmq::covers(out_dim, in_dim)
+    }
 }

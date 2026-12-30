@@ -218,12 +218,82 @@ impl Ple {
             &self.offsets,
             &self.vocabs,
         )?;
-        let emb = self.gather(&ids)?;
-        apply_ple(
+        let emb = tracing::trace_span!("ple_gather").in_scope(|| self.gather(&ids))?;
+        let (key, value) = tracing::trace_span!("ple_proj").in_scope(|| self.proj(&emb));
+        tracing::trace_span!("ple_apply").in_scope(|| {
+            apply_ple_proj(
+                hidden,
+                &key,
+                &value,
+                &self.norm_key,
+                &self.norm_query,
+                &self.norm_conv,
+                &self.conv,
+                state,
+                self.n_embd,
+                self.hc,
+                self.kern,
+                self.n_gram,
+                self.eps,
+            )
+        })
+    }
+
+    /// Host key/value projection of one embedding: `key` is `[hc * n_embd]`,
+    /// `value` is `[n_embd]`. The batched prefill path replaces these two GEMVs
+    /// with one GPU GEMM over every prompt token and feeds the results to
+    /// [`Self::apply_proj`].
+    fn proj(&self, emb: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let hcw = self.hc * self.n_embd;
+        let mut key = vec![0.0f32; hcw];
+        matvec(&self.key, emb, &mut key, hcw, self.n_embd);
+        let mut value = vec![0.0f32; self.n_embd];
+        matvec(&self.value, emb, &mut value, self.n_embd, self.n_embd);
+        (key, value)
+    }
+
+    /// `[hc * n_embd, n_embd]` key-projection weight, host row-major.
+    pub fn key_weight(&self) -> &[f32] {
+        &self.key
+    }
+
+    /// `[n_embd, n_embd]` value-projection weight, host row-major.
+    pub fn value_weight(&self) -> &[f32] {
+        &self.value
+    }
+
+    pub fn hc_width(&self) -> usize {
+        self.hc * self.n_embd
+    }
+
+    /// The gathered PLE embedding for one prompt token.
+    pub fn gather_token(&self, token: u32, prev: &[u32]) -> Result<Vec<f32>, String> {
+        let ids = row_ids(
+            token,
+            prev,
+            self.n_gram,
+            self.per_gram,
+            self.eos,
+            &self.multipliers,
+            &self.offsets,
+            &self.vocabs,
+        )?;
+        self.gather(&ids)
+    }
+
+    /// Apply PLE from precomputed `key_raw` `[hc * n_embd]` and `value_raw`
+    /// `[n_embd]` projections, skipping the two GEMVs.
+    pub fn apply_proj(
+        &self,
+        hidden: &mut [f32],
+        key_raw: &[f32],
+        value_raw: &[f32],
+        state: &mut [f32],
+    ) -> Result<(), String> {
+        apply_ple_proj(
             hidden,
-            &emb,
-            &self.key,
-            &self.value,
+            key_raw,
+            value_raw,
             &self.norm_key,
             &self.norm_query,
             &self.norm_conv,
@@ -320,11 +390,14 @@ fn row_ids(
 }
 
 /// `hidden += gated_value + silu(conv(norm(gated_value)))`, and shift `state`.
-fn apply_ple(
+///
+/// The key/value projections are precomputed and passed in: the single-token
+/// decode path fills them with two CPU GEMVs, the batched prefill path runs
+/// them as one GPU GEMM over every prompt token before calling here.
+fn apply_ple_proj(
     hidden: &mut [f32],
-    emb: &[f32],
-    key_w: &[f32],
-    value_w: &[f32],
+    key_raw: &[f32],
+    value_raw: &[f32],
     norm_key: &[f32],
     norm_query: &[f32],
     norm_conv: &[f32],
@@ -337,11 +410,12 @@ fn apply_ple(
     eps: f32,
 ) -> Result<(), String> {
     let hcw = hc * n_embd;
-    if hidden.len() != hcw || emb.len() != n_embd {
+    if hidden.len() != hcw || key_raw.len() != hcw || value_raw.len() != n_embd {
         return Err(format!(
-            "PLE reads a residual of {hcw} and an embedding of {n_embd}, got {} and {}",
+            "PLE reads a residual of {hcw}, key of {hcw}, value of {n_embd}, got {} {} {}",
             hidden.len(),
-            emb.len()
+            key_raw.len(),
+            value_raw.len()
         ));
     }
     let hist = (kern - 1) * dilation;
@@ -353,11 +427,8 @@ fn apply_ple(
         ));
     }
 
-    let mut key = vec![0.0f32; hcw];
-    matvec(key_w, emb, &mut key, hcw, n_embd);
-    let mut value = vec![0.0f32; n_embd];
-    matvec(value_w, emb, &mut value, n_embd, n_embd);
-    let key = grouped_rms(&key, norm_key, hc, n_embd, eps);
+    let key = grouped_rms(key_raw, norm_key, hc, n_embd, eps);
+    let value = value_raw;
     let query = grouped_rms(hidden, norm_query, hc, n_embd, eps);
 
     let mut gated = vec![0.0f32; hcw];
@@ -557,13 +628,12 @@ mod tests {
         let norm = [1.0f32];
         // Tap 0 reads history, tap 1 reads the current step and is weighted 0.
         let conv = [1.0f32, 0.0];
-        let emb = [1.0f32];
         let mut hidden = [10.0f32];
         let mut state = [0.0f32; 2];
         let step = |hidden: &mut [f32], state: &mut [f32]| {
-            apply_ple(
-                hidden, &emb, &key, &value, &norm, &norm, &norm, &conv, state, n_embd, hc, kern,
-                dil, eps,
+            apply_ple_proj(
+                hidden, &key, &value, &norm, &norm, &norm, &conv, state, n_embd, hc, kern, dil,
+                eps,
             )
             .unwrap();
         };
@@ -589,12 +659,10 @@ mod tests {
         let norm_q = [1.0f32];
         let norm_conv = [0.0f32];
         let conv = [0.0f32];
-        let emb = [1.0f32];
         let run = |key: f32| {
             let mut hidden = [1.0f32];
-            apply_ple(
+            apply_ple_proj(
                 &mut hidden,
-                &emb,
                 &[key],
                 &[2.0],
                 &[1.0],

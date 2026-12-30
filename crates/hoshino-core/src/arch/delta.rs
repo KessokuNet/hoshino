@@ -404,25 +404,37 @@ pub fn gdn_prefill(
     let channels = w.conv_channels();
     let key_dim = w.key_dim();
     let value_dim = w.value_dim();
-    let q8x = crate::arch::dense::q8_activation_batch(&device, x_t, count * w.n_embd);
-    let qkv = dense.matmul_q(
-        &device,
-        &w.conv_rows,
-        x_t,
-        Some(&q8x),
-        channels,
-        w.n_embd,
-        count,
-    );
-    let z = dense.matmul_q(
-        &device,
-        &w.gate_rows,
-        x_t,
-        Some(&q8x),
-        value_dim,
-        w.n_embd,
-        count,
-    );
+    let q8x = tracing::trace_span!("gdn_act_q8").in_scope(|| {
+        let q = crate::arch::dense::q8_activation_batch(&device, x_t, count * w.n_embd);
+        crate::span_time::step_fence();
+        q
+    });
+    let qkv = tracing::trace_span!("gdn_proj_qkv").in_scope(|| {
+        let t = dense.matmul_q(
+            &device,
+            &w.conv_rows,
+            x_t,
+            Some(&q8x),
+            channels,
+            w.n_embd,
+            count,
+        );
+        crate::span_time::step_fence();
+        t
+    });
+    let z = tracing::trace_span!("gdn_proj_gate").in_scope(|| {
+        let t = dense.matmul_q(
+            &device,
+            &w.gate_rows,
+            x_t,
+            Some(&q8x),
+            value_dim,
+            w.n_embd,
+            count,
+        );
+        crate::span_time::step_fence();
+        t
+    });
     let beta = dense.matmul_q(
         &device,
         &w.beta_rows,
@@ -451,7 +463,8 @@ pub fn gdn_prefill(
         GateAct::Silu => 0u32,
         GateAct::Sigmoid => 1u32,
     };
-    let (state, out, ring) = backend::gdn_chunk(
+    let (state, out, ring) = tracing::trace_span!("gdn_chunk_scan").in_scope(|| {
+        let r = backend::gdn_chunk(
         qkv,
         z,
         beta,
@@ -469,11 +482,18 @@ pub fn gdn_prefill(
         key_dim,
         w.n_v_heads,
         w.eps,
-        qscale,
-        gate,
-    );
+            qscale,
+            gate,
+        );
+        crate::span_time::step_fence();
+        r
+    });
     st.set_tensors(ring, state);
-    let out = dense.matmul_q(&device, &w.ssm_out, &out, None, w.n_embd, value_dim, count);
+    let out = tracing::trace_span!("gdn_proj_out").in_scope(|| {
+        let t = dense.matmul_q(&device, &w.ssm_out, &out, None, w.n_embd, value_dim, count);
+        crate::span_time::step_fence();
+        t
+    });
     Ok(out)
 }
 

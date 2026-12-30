@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -136,6 +137,9 @@ impl AppState {
 
 /// Sampling fields shared by the three generation routes. Omitted fields stay
 /// at the greedy identity: temperature 0, not OpenAI's 1 or llama.cpp's 0.8.
+///
+/// `serde_json` reads integer JSON numbers into `f32` directly, so
+/// SillyTavern's `temperature: 1` works without a custom deserializer.
 #[derive(Deserialize, Default)]
 struct SamplingFields {
     #[serde(default)]
@@ -170,6 +174,32 @@ struct SamplingFields {
 struct ReasoningBody {
     #[serde(default)]
     effort: Option<String>,
+}
+
+/// Deserialize a JSON body, logging the raw bytes on failure so we can see
+/// what clients like SillyTavern actually send when it doesn't match our
+/// schema.
+fn parse_body<T: serde::de::DeserializeOwned>(body: &Bytes, what: &str) -> Result<T, ApiError> {
+    let mut de = serde_json::Deserializer::from_slice(body);
+    serde_path_to_error::deserialize(&mut de).map_err(|e| {
+        let path = e.path().to_string();
+        let inner = e.into_inner();
+        tracing::warn!(
+            body = %String::from_utf8_lossy(body),
+            path = %path,
+            error = %inner,
+            "failed to deserialize {what}"
+        );
+        ApiError::invalid(format!("invalid {what} body at `{path}`: {inner}"))
+    })
+}
+
+/// Log the raw request body at debug level so client payloads (SillyTavern,
+/// Open WebUI) can be captured and replayed for testing. Debug keeps request
+/// dumps out of the wgpu trace flood. Call once per route after successful
+/// deserialization.
+fn trace_body(body: &Bytes, what: &str) {
+    tracing::debug!(body = %String::from_utf8_lossy(body), "received {what}");
 }
 
 struct Prepared {
@@ -479,10 +509,9 @@ struct GenerateRequest {
     sampling: SamplingFields,
 }
 
-async fn generate(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<GenerateRequest>,
-) -> Result<Response, ApiError> {
+async fn generate(State(state): State<Arc<AppState>>, body: Bytes) -> Result<Response, ApiError> {
+    let req: GenerateRequest = parse_body(&body, "generate request")?;
+    trace_body(&body, "generate request");
     let model = state.model(req.model.as_deref()).await?;
     let ids = encode(&model, &req.prompt)?;
     let max_tokens = req.max_tokens.unwrap_or(64);
@@ -541,10 +570,9 @@ struct ChatRequest {
     sampling: SamplingFields,
 }
 
-async fn chat(
-    State(state): State<Arc<AppState>>,
-    Json(req): Json<ChatRequest>,
-) -> Result<Response, ApiError> {
+async fn chat(State(state): State<Arc<AppState>>, body: Bytes) -> Result<Response, ApiError> {
+    let req: ChatRequest = parse_body(&body, "chat request")?;
+    trace_body(&body, "chat request");
     let model = state.model(req.model.as_deref()).await?;
     let effort = req
         .reasoning_effort
@@ -636,16 +664,46 @@ struct CompletionRequest {
     max_tokens: Option<usize>,
     #[serde(default)]
     stream: bool,
+    #[serde(default)]
+    echo: bool,
+    /// OpenAI `logprobs`: include log probabilities. Accepted but not yet
+    /// computed by the backend; returned as `null`.
+    #[serde(default)]
+    logprobs: Option<serde_json::Value>,
+    /// OpenAI `top_logprobs`: how many alternatives per token. Accepted but
+    /// not yet computed; returned as `null`.
+    #[serde(default)]
+    top_logprobs: Option<serde_json::Value>,
+    /// OpenAI `n`: how many completions. Only `1` is supported (matching
+    /// llama.cpp / infr behavior).
+    #[serde(default)]
+    n: Option<u64>,
+    /// llama.cpp/vLLM extension. Only `best_of = 1` is supported (matching
+    /// llama.cpp / infr behavior).
+    #[serde(default)]
+    best_of: Option<u64>,
+    /// OpenAI `stream_options`; only `include_usage` is read.
+    #[serde(default)]
+    stream_options: Option<serde_json::Value>,
     #[serde(flatten)]
     sampling: SamplingFields,
 }
 
 async fn completions(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<CompletionRequest>,
+    body: Bytes,
 ) -> Result<Response, ApiError> {
+    let req: CompletionRequest = parse_body(&body, "completions request")?;
+    trace_body(&body, "completions request");
+    // llama.cpp / infr reject n > 1 and best_of > 1; match that here.
+    if req.n.unwrap_or(1) > 1 {
+        return Err(ApiError::invalid("n must be 1"));
+    }
+    if req.best_of.unwrap_or(1) > 1 {
+        return Err(ApiError::invalid("best_of must be 1"));
+    }
     let model = state.model(req.model.as_deref()).await?;
-    let text = match req.suffix {
+    let text = match &req.suffix {
         Some(suffix) if !suffix.is_empty() => {
             let fim = model
                 .fim
@@ -661,21 +719,33 @@ async fn completions(
     let ids = encode(&model, &text)?;
     let max_tokens = req.max_tokens.unwrap_or(64);
     let prepared = prepare(&req.sampling, max_tokens, &model.tokenizer, false, None)?;
+    // Completions always stop at the model's eos token even when the client
+    // did not send `stop`, matching llama.cpp / infr behavior.
+    let mut stops = prepared.stops.clone();
+    let eos = model.eos_token.as_str();
+    if !eos.is_empty() && !stops.iter().any(|x| x == eos) {
+        stops.push(eos.to_string());
+    }
     let (rx, cancel) = state.start(&model, ids, prepared.options)?;
     if req.stream {
         let created = now_seconds();
         let id = format!("cmpl-{created}");
-        let parser = hoshino_chat::parser::plain(prepared.stops.clone());
+        let parser = hoshino_chat::parser::plain(stops.clone());
         Ok(sse_response(
             cancel.clone(),
-            text_stream(model, rx, cancel, prepared.stops, parser, id, created),
+            text_stream(model, rx, cancel, stops, parser, id, created),
         ))
     } else {
-        let parser = hoshino_chat::parser::plain(prepared.stops.clone());
+        let parser = hoshino_chat::parser::plain(stops.clone());
         let guard = CancelGuard::new(cancel.clone());
-        let out = collect(&model, rx, &cancel, &prepared.stops, parser, false).await?;
+        let out = collect(&model, rx, &cancel, &stops, parser, false).await?;
         guard.disarm();
         let created = now_seconds();
+        let text_out = if req.echo {
+            format!("{}{}", text, out.text)
+        } else {
+            out.text
+        };
         Ok(Json(json!({
             "id": format!("cmpl-{created}"),
             "object": "text_completion",
@@ -683,7 +753,7 @@ async fn completions(
             "model": model.id,
             "choices": [{
                 "index": 0,
-                "text": out.text,
+                "text": text_out,
                 "logprobs": null,
                 "finish_reason": stop_reason_str(out.stop),
             }],
@@ -1565,8 +1635,9 @@ mod tests {
 
     #[test]
     fn sampling_fields_match_the_llama_cpp_chain() {
-        let fields: SamplingFields = serde_json::from_str(
+        let req: GenerateRequest = serde_json::from_str(
             r#"{
+                "prompt": "hi",
                 "temperature": 0.7,
                 "top_k": 10,
                 "top_p": 0.9,
@@ -1578,7 +1649,7 @@ mod tests {
             }"#,
         )
         .unwrap();
-        let prepared = prepare(&fields, 16, &tiny_tok(), false, None).unwrap();
+        let prepared = prepare(&req.sampling, 16, &tiny_tok(), false, None).unwrap();
         let sample = &prepared.options.sample;
         assert_eq!(sample.temperature, 0.7);
         assert_eq!(sample.top_k, 10);
@@ -1591,14 +1662,16 @@ mod tests {
         assert!(ban.1.is_infinite() && ban.1.is_sign_negative());
         assert_eq!(prepared.stops, vec!["\n\n".to_string(), "END".to_string()]);
 
-        let pairs: SamplingFields =
-            serde_json::from_str(r#"{"logit_bias": [[1, 0.25], ["a", false]]}"#).unwrap();
-        let prepared = prepare(&pairs, 4, &tiny_tok(), false, None).unwrap();
+        let pairs: GenerateRequest =
+            serde_json::from_str(r#"{"prompt": "hi", "logit_bias": [[1, 0.25], ["a", false]]}"#)
+                .unwrap();
+        let prepared = prepare(&pairs.sampling, 4, &tiny_tok(), false, None).unwrap();
         assert_eq!(prepared.options.sample.logit_bias[0], (1, 0.25));
         assert_eq!(prepared.options.sample.logit_bias[1].0, 0);
 
-        let bad: SamplingFields = serde_json::from_str(r#"{"temperature": -1}"#).unwrap();
-        assert!(prepare(&bad, 4, &tiny_tok(), false, None).is_err());
+        let bad: GenerateRequest =
+            serde_json::from_str(r#"{"prompt": "hi", "temperature": -1}"#).unwrap();
+        assert!(prepare(&bad.sampling, 4, &tiny_tok(), false, None).is_err());
     }
 
     #[test]
@@ -1625,6 +1698,50 @@ mod tests {
         let done = visible_parts("<think>\nabc</think>\n\nok", &[], true);
         assert_eq!(done.reasoning, "abc");
         assert_eq!(done.content, "ok");
+    }
+
+    #[test]
+    fn sampling_fields_accept_integer_floats() {
+        // SillyTavern sends integers like `temperature: 1`, `top_p: 1`.
+        let fields: GenerateRequest = serde_json::from_str(
+            r#"{"prompt": "hi", "temperature": 1, "top_p": 1, "min_p": 0,
+               "presence_penalty": 0, "frequency_penalty": 0, "repeat_penalty": 1}"#,
+        )
+        .unwrap();
+        assert_eq!(fields.sampling.temperature, Some(1.0));
+        assert_eq!(fields.sampling.top_p, Some(1.0));
+        assert_eq!(fields.sampling.min_p, Some(0.0));
+        assert_eq!(fields.sampling.presence_penalty, Some(0.0));
+        assert_eq!(fields.sampling.frequency_penalty, Some(0.0));
+        assert_eq!(fields.sampling.repeat_penalty, Some(1.0));
+
+        // Plain floats still work.
+        let fields: GenerateRequest =
+            serde_json::from_str(r#"{"prompt": "hi", "temperature": 0.7}"#).unwrap();
+        assert_eq!(fields.sampling.temperature, Some(0.7));
+    }
+
+    #[test]
+    fn chat_request_accepts_the_sillytavern_payload() {
+        // Exact SillyTavern payload that failed at the HTTP layer.
+        let req: ChatRequest = serde_json::from_str(
+            r#"{"messages":[{"role":"user","content":"Hi"}],"model":"Qwen3.5-4B-Q4_K_M","temperature":1,"max_tokens":512,"stream":false,"presence_penalty":0,"frequency_penalty":0,"top_p":0.95,"logprobs":true,"top_logprobs":5}"#,
+        )
+        .unwrap();
+        assert_eq!(req.sampling.temperature, Some(1.0));
+        assert_eq!(req.sampling.top_p, Some(0.95));
+        assert_eq!(req.sampling.presence_penalty, Some(0.0));
+    }
+
+    #[test]
+    fn completion_request_accepts_integer_sampling() {
+        let req: CompletionRequest = serde_json::from_str(
+            r#"{"model":"Qwen3.5-4B-Q4_K_M","prompt":"Hello","temperature":1,"top_p":1,"max_tokens":50,"stream":true,"presence_penalty":0,"frequency_penalty":0}"#,
+        )
+        .unwrap();
+        assert_eq!(req.sampling.temperature, Some(1.0));
+        assert_eq!(req.sampling.top_p, Some(1.0));
+        assert!(req.stream);
     }
 
     #[tokio::test]
@@ -1725,5 +1842,67 @@ mod tests {
         };
         drop(cancellable);
         assert!(cancel.load(Ordering::Relaxed));
+    }
+
+    // ---- Completions parity tests vs llama.cpp / infr ----
+
+    #[tokio::test]
+    async fn completions_rejects_n_greater_than_one() {
+        let app = router(test_state(true));
+        let resp = call(
+            app,
+            "/v1/completions",
+            "POST",
+            r#"{"model":"test-model","prompt":"hi","n":2}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn completions_rejects_best_of_greater_than_one() {
+        let app = router(test_state(true));
+        let resp = call(
+            app,
+            "/v1/completions",
+            "POST",
+            r#"{"model":"test-model","prompt":"hi","best_of":2}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn completions_echo_prepends_prompt() {
+        let app = router(test_state(true));
+        let resp = call(
+            app,
+            "/v1/completions",
+            "POST",
+            r#"{"model":"test-model","prompt":"ab","stream":false,"echo":true}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["choices"][0]["text"], "ab");
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[tokio::test]
+    async fn completions_default_echo_omits_prompt() {
+        let app = router(test_state(true));
+        let resp = call(
+            app,
+            "/v1/completions",
+            "POST",
+            r#"{"model":"test-model","prompt":"ab","stream":false}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["choices"][0]["text"], "");
+        assert_eq!(v["choices"][0]["finish_reason"], "stop");
     }
 }

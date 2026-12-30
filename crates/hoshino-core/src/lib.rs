@@ -6,6 +6,7 @@ pub mod kv;
 pub mod prefix;
 mod resident;
 pub mod sample;
+pub mod span_time;
 pub mod tracing_init;
 pub use tracing_init::init_tracing;
 

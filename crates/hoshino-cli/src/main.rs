@@ -317,10 +317,17 @@ fn init_tracing(quiet: bool) {
         .ok()
         .and_then(|s| tracing_subscriber::EnvFilter::try_new(s).ok())
         .unwrap_or_else(|| tracing_subscriber::EnvFilter::new("info"));
+    // A stderr line per span close blocks the inference thread; when profiling
+    // we keep the log stream quiet and take timings from the in-memory layer.
+    let span_events = if hoshino_core::span_time::enabled() {
+        tracing_subscriber::fmt::format::FmtSpan::NONE
+    } else {
+        tracing_subscriber::fmt::format::FmtSpan::CLOSE
+    };
     let fmt = (!quiet).then(|| {
         tracing_subscriber::fmt::layer()
             .with_writer(std::io::stderr)
-            .with_span_events(tracing_subscriber::fmt::format::FmtSpan::CLOSE)
+            .with_span_events(span_events)
             .with_filter(filter.clone())
     });
     let tree_layer = if quiet {

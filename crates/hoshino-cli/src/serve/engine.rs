@@ -109,14 +109,15 @@ impl Engine {
                     };
                     let cancel = job.cancel.clone();
                     let tx = job.token_tx.clone();
-                    let result = arch.generate_stream(&job.prompt_ids, &job.options, true, &mut |tok| {
-                        if cancel.load(Ordering::Relaxed) {
-                            false
-                        } else {
-                            let _ = tx.send(TokenEvent::Token(tok));
-                            true
-                        }
-                    });
+                    let result =
+                        arch.generate_stream(&job.prompt_ids, &job.options, true, &mut |tok| {
+                            if cancel.load(Ordering::Relaxed) {
+                                false
+                            } else {
+                                let _ = tx.send(TokenEvent::Token(tok));
+                                true
+                            }
+                        });
                     match &result {
                         Ok(rep) => {
                             tracing::info!(

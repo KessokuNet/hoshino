@@ -5,6 +5,13 @@
 //! output row (two rows per lane, so an activation read feeds both), four
 //! planes per workgroup. Dots use `dp4a`, which the Vulkan backend lowers to
 //! the device's packed integer dot product where available.
+//!
+//! Where it is not available the backend substitutes `cubecl`'s
+//! `dp4a_polyfill`, which sign-extends both operands out of the packed bytes
+//! and then multiplies. That is only competitive when the weights really are
+//! packed as bytes; feeding it codes that a block format already produced as
+//! `i32` pays for packing and unpacking the same value twice, so decode those
+//! inline against the activation bytes instead (see `dot4_word`).
 
 use cubecl::prelude::*;
 use cubecl_runtime::client::Client;
