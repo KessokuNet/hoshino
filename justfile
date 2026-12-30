@@ -82,5 +82,13 @@ bench-llama *args:
 bench-matrix *args:
     python scripts/bench_matrix.py {{args}}
 
+# Greedy behaviour parity against llama.cpp, per model in the matrix.
+parity *args:
+    python scripts/bench_matrix.py --mode parity {{args}}
+
+# Tok/s table and parity tests in one pass.
+bench-parity *args:
+    python scripts/bench_matrix.py --mode both {{args}}
+
 run prompt:
     cargo run --release -p hoshino-cli -- generate "{{prompt}}"
