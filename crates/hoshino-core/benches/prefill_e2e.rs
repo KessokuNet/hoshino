@@ -24,7 +24,14 @@ fn prefill_e2e(c: &mut Criterion) {
         .unwrap_or("")
         .to_string();
     let tok = PromptTokenizer::from_gguf(&gguf).expect("tokenizer");
-    let cfg = TrunkConfig::default();
+    let cpu_expert_layers: usize = std::env::var("CPU_EXPERT_LAYERS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let cfg = TrunkConfig {
+        cpu_expert_layers,
+        ..Default::default()
+    };
     // Prompt length scales by repetition so a bench run can quote a speed at
     // the length another engine quotes (`PREFILL_REPEAT=32` ≈ 960 tokens).
     let repeat: usize = std::env::var("PREFILL_REPEAT")

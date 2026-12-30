@@ -23,7 +23,8 @@ use crate::arch::dense::{Dense, DenseCache};
 use crate::arch::hc::{HcMix, combine_tensor, mix_tensor, mix_tensor_batch};
 use crate::arch::head::{DeviceHead, Head};
 use crate::arch::moe::{
-    ExpertArena, MoeBanks, MoeWeights, cached_weight, moe_ffn, moe_ffn_device, moe_ffn_prefill, moe_ffn_prefill_host,
+    ExpertArena, MoeBanks, MoeWeights, cached_weight, moe_ffn, moe_ffn_device, moe_ffn_prefill,
+    moe_ffn_prefill_cpu, moe_ffn_prefill_host,
 };
 use crate::arch::ple::Ple;
 use crate::arch::qwen4exp::Hparams;
@@ -838,7 +839,18 @@ impl Trunk {
             }
             let moe_out = {
                 let _phase = tracing::trace_span!("phase_moe").entered();
-                let moe = if layer < self.cpu_expert_layers {
+                let cpu_moe = std::env::var("HOSHINO_CPU_MOE_PREFILL").is_ok();
+                let moe = if layer < self.cpu_expert_layers && cpu_moe {
+                    moe_ffn_prefill_cpu(
+                        &moe_in,
+                        n,
+                        &self.moe[layer],
+                        &self.banks[layer],
+                        hp.n_expert_used,
+                        &mut self.dense,
+                        cancel,
+                    )
+                } else if layer < self.cpu_expert_layers {
                     moe_ffn_prefill_host(
                         &moe_in,
                         n,
@@ -1111,7 +1123,7 @@ impl Trunk {
     /// device expert banks in expert order, every indexer layer within the
     /// all-tokens-kept window, and the paged KV budget covering the prompt.
     pub fn prefill_supported(&self, tokens: usize) -> bool {
-        if tokens == 0 {
+        if tokens == 0 || std::env::var("HOSHINO_NO_BATCHED_PREFILL").is_ok() {
             return false;
         }
         let hp = &self.hp;
