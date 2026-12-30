@@ -418,6 +418,15 @@ impl DenseCache {
                     Some((y, ys)) => (y.clone(), ys.clone()),
                     None => q8_activation_batch(device, x, in_dim * m),
                 };
+                if w.scales.is_empty()
+                    && std::env::var("HOSHINO_MM_LDS").is_ok()
+                    && hoshino_kernels::mm_lds_covers(w.kind, out_dim, in_dim)
+                {
+                    let words = w.packed.as_ref().map(|p| p.len() / 4).unwrap_or(0);
+                    return backend::matmul_mm_lds(
+                        w.kind, weights, words, y, ys, out, out_dim, in_dim, m,
+                    );
+                }
                 if w.scales.is_empty() {
                     backend::matmul(w.kind, weights, y, ys, out, out_dim, in_dim, m)
                 } else {

@@ -7,6 +7,7 @@ mod gdn;
 pub mod hadamard;
 mod kq_fma;
 mod lfm3;
+mod matmul_lds;
 pub mod ops;
 pub mod quant;
 pub use ops::Ops;
@@ -20,6 +21,14 @@ pub fn eq_fma_covers(out_dim: usize, in_dim: usize) -> bool {
 pub fn eq1_group_fma_covers(out_dim: usize, in_dim: usize) -> bool {
     eq_group_fma::covers(out_dim, in_dim)
 }
+
+/// Whether the tiled shared-memory prefill GEMM covers this shape and kind.
+pub fn mm_lds_covers(kind: u32, out_dim: usize, in_dim: usize) -> bool {
+    matmul_lds::covers(kind, out_dim, in_dim)
+}
+
+/// Launch the tiled shared-memory prefill GEMM.
+pub use matmul_lds::launch as matmul_lds_launch;
 
 pub fn probe_client() -> cubecl_runtime::client::Client {
     use cubecl_runtime::runtime::Runtime as RuntimeTrait;

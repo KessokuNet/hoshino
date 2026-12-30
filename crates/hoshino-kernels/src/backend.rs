@@ -2712,6 +2712,40 @@ pub fn matmul_iq_grouped(
     out
 }
 
+/// Tiled shared-memory prefill GEMM for K-quant and Q8_0 weights.
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_mm_lds(
+    kind: u32,
+    w: Tensor<1>,
+    w_words: usize,
+    y: Tensor<1>,
+    ys: Tensor<1>,
+    out: Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+) -> Tensor<1> {
+    let wc = cube_of(&w, "mm lds weight");
+    let yc = cube_of(&y, "mm lds input");
+    let ysc = cube_of(&ys, "mm lds scale");
+    let oc = cube_of(&out, "mm lds output");
+    crate::matmul_lds_launch(
+        &oc.client,
+        &wc.handle,
+        w_words,
+        &yc.handle,
+        in_dim * m,
+        &ysc.handle,
+        in_dim / 32 * m,
+        &oc.handle,
+        out_dim,
+        in_dim,
+        m,
+        kind,
+    );
+    out
+}
+
 /// One routed Elastic expert's batched matmul over its pair list.
 #[allow(clippy::too_many_arguments)]
 pub fn matmul_eq_grouped(
