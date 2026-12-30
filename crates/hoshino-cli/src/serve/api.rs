@@ -453,6 +453,8 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/generate", axum::routing::post(generate))
         .route("/v1/chat/completions", axum::routing::post(chat))
         .route("/v1/completions", axum::routing::post(completions))
+        .route("/tokenize", axum::routing::post(tokenize))
+        .route("/detokenize", axum::routing::post(detokenize))
         .with_state(state)
 }
 
@@ -761,6 +763,38 @@ async fn completions(
         }))
         .into_response())
     }
+}
+
+// ---- /tokenize, /detokenize (llama-server compatible) ----
+
+#[derive(Deserialize)]
+struct TokenizeRequest {
+    #[serde(default)]
+    model: Option<String>,
+    content: String,
+}
+
+#[derive(Deserialize)]
+struct DetokenizeRequest {
+    #[serde(default)]
+    model: Option<String>,
+    tokens: Vec<u32>,
+}
+
+/// Token ids for a string, using the same encoding the generation path uses,
+/// so a parity test can compare prompts against another engine's tokenizer.
+async fn tokenize(State(state): State<Arc<AppState>>, body: Bytes) -> Result<Response, ApiError> {
+    let req: TokenizeRequest = parse_body(&body, "tokenize request")?;
+    let model = state.model(req.model.as_deref()).await?;
+    let ids = encode(&model, &req.content)?;
+    Ok(Json(json!({ "tokens": ids, "count": ids.len() })).into_response())
+}
+
+async fn detokenize(State(state): State<Arc<AppState>>, body: Bytes) -> Result<Response, ApiError> {
+    let req: DetokenizeRequest = parse_body(&body, "detokenize request")?;
+    let model = state.model(req.model.as_deref()).await?;
+    let content = model.tokenizer.decode(&req.tokens);
+    Ok(Json(json!({ "content": content })).into_response())
 }
 
 // ---- shared plumbing ----
