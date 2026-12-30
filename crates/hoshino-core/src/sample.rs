@@ -686,4 +686,86 @@ mod tests {
         let choice = sampler.sample(&mut logits, &[], 0);
         assert_eq!(choice, 2);
     }
+
+    /// Independent f64 transcription of llama.cpp's filter chain, used to check
+    /// the f32 in-kernel versions on distributions no hand-written case covers.
+    fn reference_chain(logits: &[f32], top_k: u32, top_p: f32, min_p: f32) -> Vec<usize> {
+        let mut order: Vec<usize> = (0..logits.len()).collect();
+        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+        let limit = if top_k > 0 && (top_k as usize) < logits.len() {
+            top_k as usize
+        } else {
+            order.len()
+        };
+        let mut keep: Vec<usize> = order[..limit].to_vec();
+        let probs = |set: &[usize]| -> Vec<f64> {
+            let max = set
+                .iter()
+                .map(|&i| logits[i] as f64)
+                .fold(f64::NEG_INFINITY, f64::max);
+            let ex: Vec<f64> = set
+                .iter()
+                .map(|&i| (logits[i] as f64 - max).exp())
+                .collect();
+            let sum: f64 = ex.iter().sum();
+            ex.iter().map(|e| e / sum).collect()
+        };
+        if top_p < 1.0 {
+            let p = probs(&keep);
+            let mut cum = 0.0f64;
+            for (n, prob) in p.iter().enumerate() {
+                cum += prob;
+                if cum >= top_p as f64 {
+                    keep.truncate((n + 1).max(1));
+                    break;
+                }
+            }
+        }
+        if min_p > 0.0 {
+            // min_p re-reads the distribution the nucleus filter left behind.
+            let p = probs(&keep);
+            let max = p.iter().copied().fold(0.0f64, f64::max);
+            let thresh = max * min_p as f64;
+            keep = keep
+                .into_iter()
+                .zip(p)
+                .filter(|(_, prob)| *prob >= thresh)
+                .map(|(i, _)| i)
+                .collect();
+        }
+        let mut out = keep;
+        out.sort_unstable();
+        out
+    }
+
+    #[test]
+    fn randomized_nucleus_filters_match_the_reference_chain() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let combos = [(5u32, 0.9f32, 0.0f32), (0, 0.5, 0.1), (3, 0.99, 0.05), (0, 0.8, 0.0)];
+        for case in 0..200usize {
+            let n = 8 + (next() % 24) as usize;
+            let logits: Vec<f32> = (0..n)
+                .map(|_| ((next() % 4000) as f32 / 100.0) - 20.0)
+                .collect();
+            for (top_k, top_p, min_p) in combos {
+                let mut got = logits.clone();
+                apply_top_k(&mut got, top_k);
+                apply_top_p(&mut got, top_p);
+                apply_min_p(&mut got, min_p);
+                let mut got = survivors(&got);
+                got.sort_unstable();
+                let want = reference_chain(&logits, top_k, top_p, min_p);
+                assert_eq!(
+                    got, want,
+                    "case {case} k={top_k} p={top_p} min_p={min_p} logits={logits:?}"
+                );
+            }
+        }
+    }
 }
