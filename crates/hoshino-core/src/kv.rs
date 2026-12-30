@@ -204,35 +204,42 @@ impl PagedKv {
 
     /// Restore logical-order KV (prefix restore) into slots, rebuilding the
     /// block table as blocks fill.
+    ///
+    /// Only the blocks the prefix covers are staged and uploaded: a 200-token
+    /// prefix into a 2048-token pool moves 200 tokens of KV, not the pool.
     pub fn load_flat(&mut self, k: &[f32], v: &[f32]) -> Result<(), String> {
         let tokens = k.len() / self.row;
         if k.len() != tokens * self.row || v.len() != tokens * self.row {
             return Err("paged kv: flat k/v length mismatch".into());
         }
-        if tokens > self.max_slots * self.block_tokens {
+        if tokens > self.capacity_tokens() {
             return Err(format!(
                 "paged kv: {tokens} tokens exceed the {} token budget",
-                self.max_slots * self.block_tokens
+                self.capacity_tokens()
             ));
         }
         self.clear();
-        let device = self.k_dev.device();
-        let mut kbuf = vec![0.0f32; self.max_slots * self.block_elems];
-        let mut vbuf = vec![0.0f32; self.max_slots * self.block_elems];
+        if tokens == 0 {
+            self.table_dev = backend::upload_u32(&self.k_dev.device(), &[]);
+            return Ok(());
+        }
+        let blocks = tokens.div_ceil(self.block_tokens);
+        let elems = blocks * self.block_elems;
+        let mut kbuf = vec![0.0f32; elems];
+        let mut vbuf = vec![0.0f32; elems];
         for t in 0..tokens {
             let block = t / self.block_tokens;
             if block >= self.table.len() {
                 self.table.push(block as u32);
             }
-            let slot = self.table[block] as usize;
             let off = t % self.block_tokens;
-            let base = (slot * self.block_tokens + off) * self.row;
+            let base = (block * self.block_tokens + off) * self.row;
             kbuf[base..base + self.row].copy_from_slice(&k[t * self.row..(t + 1) * self.row]);
             vbuf[base..base + self.row].copy_from_slice(&v[t * self.row..(t + 1) * self.row]);
         }
-        self.k_dev = backend::upload_f32(&device, &kbuf);
-        self.v_dev = backend::upload_f32(&device, &vbuf);
-        self.table_dev = backend::upload_u32(&device, &self.table);
+        self.k_dev = backend::write_f32_at(self.k_dev.clone(), 0, &kbuf);
+        self.v_dev = backend::write_f32_at(self.v_dev.clone(), 0, &vbuf);
+        self.table_dev = backend::upload_u32(&self.k_dev.device(), &self.table);
         self.tokens = tokens;
         Ok(())
     }
@@ -284,6 +291,31 @@ mod tests {
         }
         for (i, (a, b)) in v.iter().zip(&want_v).enumerate() {
             assert!((a - b).abs() < 1e-6, "v[{i}]: {a} vs {b}");
+        }
+        // A restore into a fresh pool must reproduce the same logical KV, and
+        // must round-trip a prefix that is shorter than the pool.
+        for len in [40usize, 17] {
+            let mut restored = PagedKv::new(&device, row, 8);
+            restored
+                .load_flat(&k[..len * row], &v[..len * row])
+                .expect("load_flat");
+            assert_eq!(restored.tokens(), len);
+            let (rk, rv) = restored.flatten().expect("flatten restored");
+            assert_eq!(rk.len(), len * row);
+            for (i, (a, b)) in rk.iter().zip(&want_k[..len * row]).enumerate() {
+                assert!((a - b).abs() < 1e-6, "restored k[{i}]: {a} vs {b}");
+            }
+            for (i, (a, b)) in rv.iter().zip(&want_v[..len * row]).enumerate() {
+                assert!((a - b).abs() < 1e-6, "restored v[{i}]: {a} vs {b}");
+            }
+            // Reuse the same pool for a shorter prefix: stale tail slots must
+            // not leak into the restored logical order.
+            restored.load_flat(&k[..row], &v[..row]).expect("reload");
+            let (sk, _) = restored.flatten().expect("flatten reloaded");
+            assert_eq!(sk.len(), row);
+            for (i, (a, b)) in sk.iter().zip(&want_k[..row]).enumerate() {
+                assert!((a - b).abs() < 1e-6, "reloaded k[{i}]: {a} vs {b}");
+            }
         }
     }
 }
