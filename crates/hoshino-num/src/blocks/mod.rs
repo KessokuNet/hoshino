@@ -14,6 +14,7 @@ pub mod eq;
 pub mod iq;
 pub mod iq4_nl;
 pub mod iq_cube;
+pub mod nvfp4;
 pub mod p5_1;
 pub mod pq2_0;
 pub mod pq2_0m;
@@ -31,6 +32,7 @@ pub use eq::*;
 pub use iq::*;
 pub use iq_cube::*;
 pub use iq4_nl::*;
+pub use nvfp4::*;
 pub use p5_1::*;
 pub use pq2_0::*;
 pub use pq2_0m::*;
@@ -56,6 +58,8 @@ pub mod ggml {
     pub const Q5_K: u32 = 13;
     pub const Q6_K: u32 = 14;
     pub const BF16: u32 = 30;
+    /// One 64-weight NVFP4 block: four E4M3 scales, 32 packed E2M1 nibbles.
+    pub const NVFP4: u32 = 40;
     /// Upstream Q2_0, group 64. Prism's group-128 form is [`PQ2_0`].
     pub const Q2_0: u32 = 42;
     /// Prism PQ2_0. Not upstream Q2_0 (group 64); the published files use 142.
@@ -103,6 +107,7 @@ pub fn elems_per_block(kind: u32) -> Option<usize> {
         ggml::Q4_0 => Some(QK4_0),
         ggml::Q8_0 => Some(QK8_0),
         ggml::Q2_0 => Some(QK2_0),
+        ggml::NVFP4 => Some(QK_NVFP4),
         ggml::PQ2_0 => Some(QK_PQ2_0),
         ggml::PQ2_0M => Some(QK_PQ2_0M),
         ggml::P5_1 => Some(QK_P5_1),
@@ -137,6 +142,7 @@ pub fn block_bytes(kind: u32) -> Option<usize> {
         ggml::Q4_0 => Some(Q4_0_BLOCK_BYTES),
         ggml::Q8_0 => Some(Q8_0_BLOCK_BYTES),
         ggml::Q2_0 => Some(Q2_0_BLOCK_BYTES),
+        ggml::NVFP4 => Some(NVFP4_BLOCK_BYTES),
         ggml::PQ2_0 => Some(PQ2_0_BLOCK_BYTES),
         ggml::PQ2_0M => Some(PQ2_0M_BLOCK_BYTES),
         ggml::P5_1 => Some(P5_1_BLOCK_BYTES),
@@ -412,6 +418,7 @@ fn block_decoder(kind: u32) -> Option<(usize, usize, fn(&[u8], &mut [f32]))> {
         ),
         ggml::Q8_0 => (QK8_0, Q8_0_BLOCK_BYTES, dequant_q8_0),
         ggml::Q2_0 => (QK2_0, Q2_0_BLOCK_BYTES, dequant_q2_0),
+        ggml::NVFP4 => (QK_NVFP4, NVFP4_BLOCK_BYTES, dequant_nvfp4),
         ggml::PQ2_0 => (QK_PQ2_0, PQ2_0_BLOCK_BYTES, dequant_pq2_0),
         ggml::PQ2_0M => (QK_PQ2_0M, PQ2_0M_BLOCK_BYTES, dequant_pq2_0m),
         ggml::P5_1 => (QK_P5_1, P5_1_BLOCK_BYTES, dequant_p5_1),
