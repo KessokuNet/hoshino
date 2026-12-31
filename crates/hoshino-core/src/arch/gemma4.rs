@@ -543,7 +543,7 @@ impl Gemma4Arch {
         } else {
             self.freq_full.clone()
         };
-        backend::rope_norm(
+        backend::rope_half(
             self.b.q.clone(),
             freq.clone(),
             n_head,
@@ -582,7 +582,7 @@ impl Gemma4Arch {
                 hd,
                 eps,
             );
-            backend::rope_norm(self.b.k.clone(), freq, n_kv, hd, rope_dim, pos, theta);
+            backend::rope_half(self.b.k.clone(), freq, n_kv, hd, rope_dim, pos, theta);
             if let Some((kc, vc)) = self.kv[il].clone() {
                 let (kc, vc) = backend::kv_store(
                     self.b.k.clone(),
@@ -775,6 +775,7 @@ impl Gemma4Arch {
         }
         self.head()
     }
+
     /// The final logits with the model's soft cap applied.
     fn logits(&self) -> Result<Vec<f32>, String> {
         let _span = tracing::trace_span!("gemma4_logits").entered();
