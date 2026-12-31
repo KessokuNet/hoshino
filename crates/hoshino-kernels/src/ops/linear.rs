@@ -2281,6 +2281,21 @@ impl super::Ops {
         launch_matvec(client, fmt, w, y, ys, out, out_dim, in_dim);
     }
 
+    /// K-quant matvec straight off f32 activations, so the activation is never
+    /// quantised. `fmt` must be `Q4_K`, `Q5_K` or `Q6_K`; returns false for
+    /// anything else, which lets the caller fall back to [`Self::matvec`].
+    pub fn matvec_f32_act(
+        client: &Client,
+        fmt: QuantFormat,
+        w: &Handle,
+        x: &Handle,
+        out: &Handle,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> bool {
+        super::quant::launch_matvec_f32_act(client, fmt, w, x, out, out_dim, in_dim)
+    }
+
     /// Quantized matvec with companion row scales (Elastic formats).
     #[allow(clippy::too_many_arguments)]
     pub fn matvec_scaled(

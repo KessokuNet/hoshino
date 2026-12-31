@@ -19,8 +19,8 @@ use cubecl_runtime::server::Handle;
 
 use hoshino_num::QuantFormat;
 use hoshino_num::blocks::{
-    Q4_K_BLOCK_WORDS, Q5_K_BLOCK_WORDS, Q6_K_BLOCK_BYTES, dot_q4k_chunk, dot_q5k_chunk,
-    dot_q6k_chunk,
+    Q4_K_BLOCK_WORDS, Q5_K_BLOCK_WORDS, Q6_K_BLOCK_BYTES, dot_q4k_chunk, dot_q4k_chunk_f32,
+    dot_q5k_chunk, dot_q5k_chunk_f32, dot_q6k_chunk, dot_q6k_chunk_f32,
 };
 
 use super::{ROWS_PER_GROUP, ROWS_PER_LANE, arg, clamp_row, grid};
@@ -183,6 +183,168 @@ fn matvec_q6k(w: &[u32], y: &[u32], ys: &[f32], out: &mut [f32], out_dim: usize,
             }
         }
     }
+}
+
+/// K-quant matvec straight off f32 activations, so no `quantize_q8` pass and no
+/// per-block activation scale (kernels from `kq_fma` in infr).
+#[cube(launch)]
+fn matvec_q4k_f32(w: &[u32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim: usize) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let plane = tid / 64usize;
+    let group = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
+    let row = (group * ROWS_PER_GROUP + plane) * ROWS_PER_LANE;
+    if row < out_dim {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        let nb = in_dim / QK_K;
+        let nchunks = nb * 4usize;
+        let base0 = row * nb * Q4_K_BLOCK_WORDS;
+        let base1 = row2 * nb * Q4_K_BLOCK_WORDS;
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut c = lane;
+        while c < nchunks {
+            let b = c / 4usize;
+            let g = c % 4usize;
+            let xb = b * QK_K + g * 64usize;
+            acc0 += dot_q4k_chunk_f32(w, base0 + b * Q4_K_BLOCK_WORDS, g, x, xb);
+            acc1 += dot_q4k_chunk_f32(w, base1 + b * Q4_K_BLOCK_WORDS, g, x, xb);
+            c += 64usize;
+        }
+        let s0 = plane_sum(acc0);
+        let s1 = plane_sum(acc1);
+        if lane == 0usize {
+            out[row] = s0;
+            if row + 1usize < out_dim {
+                out[row2] = s1;
+            }
+        }
+    }
+}
+
+/// [`matvec_q4k_f32`] for Q5_K.
+#[cube(launch)]
+fn matvec_q5k_f32(w: &[u32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim: usize) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let plane = tid / 64usize;
+    let group = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
+    let row = (group * ROWS_PER_GROUP + plane) * ROWS_PER_LANE;
+    if row < out_dim {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        let nb = in_dim / QK_K;
+        let nchunks = nb * 4usize;
+        let base0 = row * nb * Q5_K_BLOCK_WORDS;
+        let base1 = row2 * nb * Q5_K_BLOCK_WORDS;
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut c = lane;
+        while c < nchunks {
+            let b = c / 4usize;
+            let g = c % 4usize;
+            let xb = b * QK_K + g * 64usize;
+            acc0 += dot_q5k_chunk_f32(w, base0 + b * Q5_K_BLOCK_WORDS, g, x, xb);
+            acc1 += dot_q5k_chunk_f32(w, base1 + b * Q5_K_BLOCK_WORDS, g, x, xb);
+            c += 64usize;
+        }
+        let s0 = plane_sum(acc0);
+        let s1 = plane_sum(acc1);
+        if lane == 0usize {
+            out[row] = s0;
+            if row + 1usize < out_dim {
+                out[row2] = s1;
+            }
+        }
+    }
+}
+
+/// [`matvec_q4k_f32`] for Q6_K.
+#[cube(launch)]
+fn matvec_q6k_f32(w: &[u32], x: &[f32], out: &mut [f32], out_dim: usize, in_dim: usize) {
+    let tid = UNIT_POS_X as usize;
+    let lane = tid % 64usize;
+    let plane = tid / 64usize;
+    let group = CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize;
+    let row = (group * ROWS_PER_GROUP + plane) * ROWS_PER_LANE;
+    if row < out_dim {
+        let row2 = clamp_row(row + 1usize, out_dim);
+        let nb = in_dim / QK_K;
+        let nchunks = nb * 4usize;
+        let base0 = row * nb * Q6_K_BLOCK_BYTES;
+        let base1 = row2 * nb * Q6_K_BLOCK_BYTES;
+        let mut acc0 = 0.0f32;
+        let mut acc1 = 0.0f32;
+        let mut c = lane;
+        while c < nchunks {
+            let b = c / 4usize;
+            let g = c % 4usize;
+            let xb = b * QK_K + g * 64usize;
+            acc0 += dot_q6k_chunk_f32(w, base0 + b * Q6_K_BLOCK_BYTES, g, x, xb);
+            acc1 += dot_q6k_chunk_f32(w, base1 + b * Q6_K_BLOCK_BYTES, g, x, xb);
+            c += 64usize;
+        }
+        let s0 = plane_sum(acc0);
+        let s1 = plane_sum(acc1);
+        if lane == 0usize {
+            out[row] = s0;
+            if row + 1usize < out_dim {
+                out[row2] = s1;
+            }
+        }
+    }
+}
+
+/// Launch the f32-activation K-quant matvec for `fmt`, returning false for any
+/// other format.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn launch_matvec_f32_act(
+    client: &Client,
+    fmt: QuantFormat,
+    w: &Handle,
+    x: &Handle,
+    out: &Handle,
+    out_dim: usize,
+    in_dim: usize,
+) -> bool {
+    let groups = out_dim.div_ceil(ROWS_PER_GROUP * ROWS_PER_LANE);
+    let gx = groups.min(65535).max(1);
+    let count = CubeCount::Static(gx as u32, groups.div_ceil(gx) as u32, 1);
+    let dim = CubeDim::new_1d(64 * ROWS_PER_GROUP as u32);
+    let words = out_dim * fmt.row_words(in_dim);
+    match fmt {
+        QuantFormat::Q4_K => matvec_q4k_f32::launch(
+            client,
+            count,
+            dim,
+            arg(w, words),
+            arg(x, in_dim),
+            arg(out, out_dim),
+            out_dim,
+            in_dim,
+        ),
+        QuantFormat::Q5_K => matvec_q5k_f32::launch(
+            client,
+            count,
+            dim,
+            arg(w, words),
+            arg(x, in_dim),
+            arg(out, out_dim),
+            out_dim,
+            in_dim,
+        ),
+        QuantFormat::Q6_K => matvec_q6k_f32::launch(
+            client,
+            count,
+            dim,
+            arg(w, words),
+            arg(x, in_dim),
+            arg(out, out_dim),
+            out_dim,
+            in_dim,
+        ),
+        _ => return false,
+    }
+    true
 }
 
 /// Launch the K-quant matvec for `fmt`, returning false for other formats.

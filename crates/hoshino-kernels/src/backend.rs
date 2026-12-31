@@ -51,7 +51,8 @@ pub trait Backend: burn::backend::Backend {
 
     /// Interleaved RoPE weighted by the model's per-pair frequency factors.
     #[fusion(dtype = x, shape = x)]
-    fn rope_norm(        x: FloatTensor<Self>,
+    fn rope_norm(
+        x: FloatTensor<Self>,
         freq: FloatTensor<Self>,
         n_heads: usize,
         head_dim: usize,
@@ -363,6 +364,19 @@ pub trait Backend: burn::backend::Backend {
     ) -> FloatTensor<Self> {
         let _ = (kind, w, y, ys, out, out_dim, in_dim);
         unimplemented!("matvec runs on the cube backend")
+    }
+
+    #[fusion(dtype = out, shape = out)]
+    fn matvec_f32_act(
+        kind: u32,
+        w: FloatTensor<Self>,
+        x: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (kind, w, x, out, out_dim, in_dim);
+        unimplemented!("matvec_f32_act runs on the cube backend")
     }
 
     #[fusion(dtype = out, shape = out)]
@@ -989,7 +1003,14 @@ impl Backend for CubeBackend {
         n: usize,
         offset: usize,
     ) -> FloatTensor<Self> {
-        Ops::mul_slice(&out.client, &x.handle, &table.handle, &out.handle, n, offset);
+        Ops::mul_slice(
+            &out.client,
+            &x.handle,
+            &table.handle,
+            &out.handle,
+            n,
+            offset,
+        );
         out
     }
 
@@ -1314,6 +1335,26 @@ impl Backend for CubeBackend {
             &w.handle,
             &y.handle,
             &ys.handle,
+            &out.handle,
+            out_dim,
+            in_dim,
+        );
+        out
+    }
+
+    fn matvec_f32_act(
+        kind: u32,
+        w: FloatTensor<Self>,
+        x: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> FloatTensor<Self> {
+        Ops::matvec_f32_act(
+            &out.client,
+            format(kind),
+            &w.handle,
+            &x.handle,
             &out.handle,
             out_dim,
             in_dim,
@@ -2604,6 +2645,27 @@ pub fn matvec(
         w.into_dispatch(),
         y.into_dispatch(),
         ys.into_dispatch(),
+        out.into_dispatch(),
+        out_dim,
+        in_dim,
+    ))
+}
+
+/// K-quant matvec off unquantized f32 activations: `out[r] = dot(dequant(w row
+/// r), x)`. Only `Q4_K`, `Q5_K` and `Q6_K` are implemented; the caller keeps
+/// the `quantize_q8` path for every other format.
+pub fn matvec_f32_act(
+    kind: u32,
+    w: Tensor<1>,
+    x: Tensor<1>,
+    out: Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+) -> Tensor<1> {
+    float(Dispatch::matvec_f32_act(
+        kind,
+        w.into_dispatch(),
+        x.into_dispatch(),
         out.into_dispatch(),
         out_dim,
         in_dim,
