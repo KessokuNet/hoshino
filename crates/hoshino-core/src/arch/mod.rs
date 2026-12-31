@@ -12,6 +12,7 @@ pub mod gemma4;
 mod hadamard;
 pub mod hc;
 pub mod head;
+pub mod inkling2;
 pub mod lfm3;
 pub mod moe;
 mod plan;

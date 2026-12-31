@@ -288,6 +288,33 @@ pub fn metadata_u64(metadata: &BTreeMap<String, Value>, key: &str) -> Option<u64
     })
 }
 
+/// A `float32` metadata value, widened from the JSON number serde kept.
+pub fn metadata_f32(metadata: &BTreeMap<String, Value>, key: &str) -> Option<f32> {
+    metadata
+        .get(key)
+        .and_then(|v| v.as_f64())
+        .map(|f| f as f32)
+}
+
+/// An integer array such as `attention.head_count`, one value per layer.
+pub fn metadata_u32_array(metadata: &BTreeMap<String, Value>, key: &str) -> Option<Vec<u32>> {
+    let items = metadata.get(key)?.as_array()?;
+    items
+        .iter()
+        .map(|v| {
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .or_else(|| v.as_i64().and_then(|n| u32::try_from(n).ok()))
+        })
+        .collect()
+}
+
+/// A `bool` array. `attention.sliding_window_pattern` is one entry per layer.
+pub fn metadata_bool_array(metadata: &BTreeMap<String, Value>, key: &str) -> Option<Vec<bool>> {
+    let items = metadata.get(key)?.as_array()?;
+    items.iter().map(Value::as_bool).collect()
+}
+
 impl GgufFile {
     /// The `tokenizer.ggml.tokens` array: the model's vocabulary, in id order.
     pub fn vocab(&self) -> Result<Vec<String>, String> {

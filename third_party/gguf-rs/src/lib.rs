@@ -546,7 +546,9 @@ pub enum GGMLType {
     IQ4_NL_4_8 = 37, // Unsupported
     IQ4_NL_8_8 = 38, // Unsupported
     MXFP4 = 39,
-    Count = 40,
+    // One 64-weight block: 32 packed E2M1 nibbles under four E4M3 sub-block
+    // scales. Upstream reused the slot the old `Count` sentinel held.
+    NVFP4 = 40,
     // Upstream Q2_0 (group 64) was dropped from the enum and later reused at
     // 42. Prism PQ2_0 is the group-128 form at 142. Neither is in 0.1.8.
     Q2_0 = 42,
@@ -624,7 +626,7 @@ impl Display for GGMLType {
             GGMLType::EQ4 => write!(f, "EQ4"),
             GGMLType::EQ6 => write!(f, "EQ6"),
             GGMLType::EQ8 => write!(f, "EQ8"),
-            GGMLType::Count => write!(f, "Count"),
+            GGMLType::NVFP4 => write!(f, "NVFP4"),
         }
     }
 }
@@ -672,7 +674,7 @@ impl TryFrom<u32> for GGMLType {
             37 => GGMLType::IQ4_NL_4_8,
             38 => GGMLType::IQ4_NL_8_8,
             39 => GGMLType::MXFP4,
-            40 => GGMLType::Count,
+            40 => GGMLType::NVFP4,
             42 => GGMLType::Q2_0,
             142 => GGMLType::PQ2_0,
             64 => GGMLType::P5_1,
@@ -811,7 +813,7 @@ impl GGUFModel {
                 GGMLType::EQ4 => 134,
                 GGMLType::EQ6 => 197,
                 GGMLType::EQ8 => 263,
-                GGMLType::Count => unreachable!("GGMLType::Count is not a real data format"),
+                GGMLType::NVFP4 => block_size / 16 + block_size / 2,
             };
 
             let parameters = shape[0]
@@ -1995,7 +1997,8 @@ mod tests {
 
     #[test]
     fn test_decode_tensor_count_kind_rejected() {
-        // Kind 40 (GGMLType::Count) hits unreachable!(); decode must not reach it.
+        // Kind 40 is NVFP4: 36 bytes per 64 weights, so the parse names it and
+        // hoshino-num decides whether the tensor can be decoded.
         // We assert the safer thing: kind=4 (Q4_2) and kind=5 (Q4_3) which are valid in
         // GGMLType::try_from but type_size=0 — the decoder still accepts them.
         // Use kind=200 to exercise the TryFrom error path.
@@ -2073,7 +2076,7 @@ mod tests {
             F32, F16, Q4_0, Q4_1, Q4_2, Q4_3, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K,
             Q8_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ4_NL, IQ3_S, IQ2_S, IQ4_XS, I8, I16, I32, I64,
             F64, IQ1_M, BF16, Q4_0_4_4, Q4_0_4_8, Q4_0_8_8, TQ1_0, TQ2_0, IQ4_NL_4_4, IQ4_NL_4_8,
-            IQ4_NL_8_8, MXFP4, Count,
+            IQ4_NL_8_8, MXFP4, NVFP4,
         ];
         for v in variants {
             let s = format!("{v}");

@@ -8,5 +8,6 @@
 pub mod loader;
 
 pub use loader::{
-    GgufFile, TensorInfo, metadata_str, metadata_u64, open_gguf, validate_qwen35_q4_k_m,
+    GgufFile, TensorInfo, metadata_f32, metadata_str, metadata_u64, metadata_u32_array,
+    metadata_bool_array, open_gguf, validate_qwen35_q4_k_m,
 };
