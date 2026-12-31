@@ -673,14 +673,18 @@ fn peek_ids(bytes: &[u8]) -> Option<Vec<u32>> {
     for _ in 0..n {
         let kind = c.u32().ok()?;
         let _layer = c.u32().ok()?;
-        let dtype = c.u32().ok()?;
+        let _dtype = c.u32().ok()?;
         let nbytes = c.u64().ok()?;
-        if nbytes > SECTION_CAP || dtype != ggml::I32 {
-            c.take(nbytes as usize).ok()?;
-            continue;
+        if nbytes > SECTION_CAP {
+            return None;
         }
         let payload = c.take(nbytes as usize).ok()?;
-        if kind == KIND_IDS && payload.len().is_multiple_of(4) {
+        // The indexer's `idx_pos` sections are also I32, so matching on the
+        // dtype hands back positional indices that never match a prompt.
+        if kind == KIND_IDS {
+            if !payload.len().is_multiple_of(4) {
+                return None;
+            }
             return Some(
                 payload
                     .chunks_exact(4)
@@ -938,6 +942,10 @@ mod tests {
         assert_eq!(back.idx_pos(3).unwrap(), vec![0, 4]);
         assert_eq!(back.ple(1).unwrap(), vec![1.0, 2.0, 3.0]);
         assert_eq!(back.token().unwrap(), 7);
+        // The indexer sections are I32 as well, so the fast index read has to
+        // pick the ids section out of the table rather than the first I32 one.
+        let bytes = encode(&snap);
+        assert_eq!(peek_ids(&bytes).unwrap(), (0..256).collect::<Vec<u32>>());
     }
 
     fn f32_round_trip_is_the_same_bytes() {
