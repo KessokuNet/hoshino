@@ -32,7 +32,11 @@ can be handed straight back — and loaded on demand: a request naming a differe
 model drops the resident one and loads that one, so one model holds the card at
 a time and the first request for a model pays the load. A request that names no
 model gets the startup one. A model pulled into the cache while the server runs
-shows up without a restart.
+shows up without a restart. `--slots N` keeps up to N models resident and
+unloads the least recently used when a new one arrives; the default of one
+always drops the previous model. `--context 0` (the default) takes the window
+from the GGUF, capped at 4096 tokens — the training length of the 4B models is
+262144, which will not fit a card.
 
 The list holds models, not files: a sharded model appears once, under the first
 shard a loader opens, and the companion files a repo ships next to a model — the
@@ -56,6 +60,12 @@ Endpoints:
   fill-in-the-middle markers and returns only the generated middle.
 - `POST /generate` — native: prompt text in, `{text, tokens, stop_reason}` out,
   or SSE with one event per token.
+- `POST /completion` — llama-server's completion endpoint, which is what
+  SillyTavern drives: string, token-list and batched prompts, raw logits
+  probabilities under `n_probs`, llama's stop-string semantics (`stop_type` /
+  `stopping_word`, text cut mid-token, token lists trimmed), streamed progress
+  frames and no `[DONE]`.
+- `GET /props`, `GET /slots` — llama-server's view of the model and its context.
 - `GET /v1/models`, `GET /health` (503 until warm-up finishes).
 
 One generation runs at a time; a bounded queue answers `503` when full, and
