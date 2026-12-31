@@ -2163,6 +2163,10 @@ impl super::ModelArch for Qwen4expArch {
         "qwen4exp"
     }
 
+    fn reset_state(&mut self) {
+        self.state = None;
+    }
+
     fn n_layers(&self) -> usize {
         self.trunk.as_ref().map(Trunk::n_layers).unwrap_or(0)
     }

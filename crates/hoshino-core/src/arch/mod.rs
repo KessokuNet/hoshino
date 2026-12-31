@@ -270,4 +270,11 @@ pub trait ModelArch: Send {
         quiet: bool,
         on_token: &mut dyn FnMut(u32) -> bool,
     ) -> Result<GenReport, String>;
+
+    /// Drop the resident prompt state so the next `generate` starts cold.
+    ///
+    /// A model keeps the tokens and KV of its last call so a continuation can
+    /// skip the shared prefix; benchmarks and single-shot runs want none of
+    /// that. The default keeps the state.
+    fn reset_state(&mut self) {}
 }

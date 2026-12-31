@@ -51,7 +51,10 @@ fn prefill_e2e(c: &mut Criterion) {
     group.sample_size(10);
     group.measurement_time(std::time::Duration::from_secs(15));
     group.bench_function("prefill", |b| {
+        // The arch keeps last call's state and a repeated prompt resumes from
+        // it, which would time a continuation instead of a prefill.
         b.iter(|| {
+            model.reset_state();
             let _ = model.generate(&ids, 1, true);
         })
     });
