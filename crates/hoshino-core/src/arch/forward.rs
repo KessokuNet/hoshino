@@ -2521,6 +2521,7 @@ fn take_prefix(
     };
     let (n, snap) = found?;
     let trunk = arch.trunk.as_ref()?;
+    tracing::debug!(tokens = n, "prefix cache hit");
     if let Err(e) = write_prefix(state, &trunk.hp, &trunk.gdn, &snap, ids) {
         tracing::warn!(error = %e, "prefix restore failed");
         *state = TrunkState::new(trunk);

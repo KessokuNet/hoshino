@@ -31,8 +31,6 @@ use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::mpsc::{self, SyncSender, TrySendError};
-use std::thread::JoinHandle;
 use std::time::SystemTime;
 
 use hoshino_gguf::loader::GgufFile;
@@ -490,24 +488,9 @@ struct Indexed {
 pub struct Store {
     dir: PathBuf,
     disk_cap: u64,
-    writer: DiskWriter,
     maps: HashMap<String, Arc<Mmap>>,
     order: VecDeque<String>,
     index: Vec<Indexed>,
-}
-
-struct DiskWriter {
-    tx: Option<SyncSender<(String, Vec<u8>)>>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl Drop for DiskWriter {
-    fn drop(&mut self) {
-        self.tx.take();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
 }
 
 impl Store {
@@ -520,22 +503,13 @@ impl Store {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("prefix cache dir mode: {e}"))?;
         let index = scan(&dir);
-        let writer = spawn_writer(&dir, disk_cap)?;
         Ok(Self {
             dir,
             disk_cap,
-            writer,
             maps: HashMap::new(),
             order: VecDeque::new(),
             index,
         })
-    }
-
-    /// Wait for the queued writes to land. Dropping the writer closes the
-    /// channel and joins the thread, so a fresh one starts empty.
-    pub fn flush(&mut self) -> Result<(), String> {
-        self.writer = spawn_writer(&self.dir, self.disk_cap)?;
-        Ok(())
     }
 
     /// Map `key`'s file. The mapping outlives its slot in the handle cache, so
@@ -578,55 +552,36 @@ impl Store {
         out
     }
 
+    /// Write the snapshot through the page cache.
+    ///
+    /// The write is not durable on purpose: a cache entry that vanishes in a
+    /// crash costs one prefill, and dropping `sync_all` is what keeps this off
+    /// the prefill critical path. Writing here rather than on a worker thread
+    /// is also what makes an immediate repeat of the same prompt a hit — a
+    /// queued write would still be in flight when the next request looks.
     pub fn put(&mut self, key: &str, bytes: Vec<u8>) {
         // The file's own token list is the index, so a store and a later scan
         // cannot disagree about what the entry covers.
-        if let Some(ids) = peek_ids(&bytes) {
-            self.index.retain(|e| e.key != key);
-            self.index.push(Indexed {
-                key: key.to_string(),
-                ids,
-            });
-        }
+        let Some(ids) = peek_ids(&bytes) else {
+            return;
+        };
         if bytes.len() as u64 > self.disk_cap {
             return;
         }
-        let Some(tx) = self.writer.tx.as_ref() else {
+        let final_path = self.dir.join(format!("{key}.bin"));
+        let tmp = self.dir.join(format!("{key}.{}.tmp", std::process::id()));
+        if let Err(e) = write_atomic(&tmp, &final_path, &bytes) {
+            tracing::warn!(error = %e, "prefix cache write failed");
+            let _ = fs::remove_file(&tmp);
             return;
-        };
-        match tx.try_send((key.to_string(), bytes)) {
-            Ok(()) => {}
-            Err(TrySendError::Full((key, _))) => {
-                tracing::debug!(key = %key, "prefix disk queue full; dropped");
-            }
-            Err(TrySendError::Disconnected(_)) => {}
         }
+        self.index.retain(|e| e.key != key);
+        self.index.push(Indexed {
+            key: key.to_string(),
+            ids,
+        });
+        evict_disk(&self.dir, self.disk_cap);
     }
-}
-
-/// Start the thread that writes queued snapshots, then ages the directory.
-fn spawn_writer(dir: &Path, disk_cap: u64) -> Result<DiskWriter, String> {
-    let (tx, rx) = mpsc::sync_channel::<(String, Vec<u8>)>(4);
-    let worker_dir = dir.to_path_buf();
-    let handle = std::thread::Builder::new()
-        .name("hoshino-prefix-disk".into())
-        .spawn(move || {
-            while let Ok((key, bytes)) = rx.recv() {
-                let final_path = worker_dir.join(format!("{key}.bin"));
-                let tmp = worker_dir.join(format!("{key}.{}.tmp", std::process::id()));
-                if let Err(e) = write_atomic(&tmp, &final_path, &bytes) {
-                    tracing::warn!(error = %e, "prefix cache write failed");
-                    let _ = fs::remove_file(&tmp);
-                    continue;
-                }
-                evict_disk(&worker_dir, disk_cap);
-            }
-        })
-        .map_err(|e| format!("prefix disk writer: {e}"))?;
-    Ok(DiskWriter {
-        tx: Some(tx),
-        handle: Some(handle),
-    })
 }
 
 /// Read every mapping's token prefix, so a restart can match a prompt exactly.
@@ -707,8 +662,6 @@ fn write_atomic(tmp: &Path, final_path: &Path, bytes: &[u8]) -> Result<(), Strin
             .map_err(|e| format!("open {}: {e}", tmp.display()))?;
         f.write_all(bytes)
             .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        f.sync_all()
-            .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
     }
     fs::set_permissions(tmp, fs::Permissions::from_mode(0o600))
         .map_err(|e| format!("mode {}: {e}", tmp.display()))?;
@@ -997,8 +950,6 @@ mod tests {
         store.put("abc", snap.clone());
         assert!(store.get("missing").is_none());
         assert_eq!(store.candidates(&[1, 2, 3, 4]).len(), 0);
-        store.flush().unwrap();
-        assert_eq!(store.candidates(&[1, 2, 3, 4]).len(), 0);
         drop(store);
         let path = dir.join("abc.bin");
         let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -1071,7 +1022,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let mut cache = cache_for_test(&dir);
         cache.store_exact(&[1, 2, 3], &capture_of(3));
-        cache.store.as_mut().unwrap().flush().unwrap();
         // A divergence before the snapshot cannot use it.
         assert!(cache.longest(&[1, 2, 9, 4]).is_none());
         // A second process finds the boundary by reading the file's token list.
@@ -1092,7 +1042,6 @@ mod tests {
         let mut cache = cache_for_test(&dir);
         cache.store_exact(&[1, 2], &capture_of(2));
         cache.store_exact(&[1, 2, 3, 4], &capture_of(4));
-        cache.store.as_mut().unwrap().flush().unwrap();
         let (n, _) = cache.longest(&[1, 2, 3, 4, 5]).expect("longest hit");
         assert_eq!(n, 4);
         let _ = fs::remove_dir_all(&dir);
