@@ -211,17 +211,58 @@ struct Prepared {
 
 /// OpenAI's pair: `logprobs` turns reporting on, `top_logprobs` says how many
 /// alternatives per token. Both arrive as untyped JSON because clients send
-/// `true`, `1` and `{}` for the flag.
+/// `true`, `1` and `{}` for the flag. llama.cpp defaults the count to 20 and
+/// caps it there, so an enabled request with no count still reports the ladder.
 fn logprobs_top(wanted: Option<&Value>, count: Option<&Value>) -> usize {
-    let on = match wanted {
+    if !logprobs_enabled(wanted) {
+        return 0;
+    }
+    count.and_then(Value::as_u64).unwrap_or(20).min(20) as usize
+}
+
+fn logprobs_enabled(wanted: Option<&Value>) -> bool {
+    match wanted {
         Some(Value::Bool(b)) => *b,
         Some(v) => !v.is_null(),
         None => false,
-    };
-    if !on {
-        return 0;
     }
-    count.and_then(Value::as_u64).unwrap_or(0).min(20) as usize
+}
+
+/// JSON has no infinities, so a token the model ruled out goes out as the
+/// lowest f32 instead of `null`, matching llama.cpp's `logarithm`.
+fn finite(p: f32) -> f32 {
+    if p.is_finite() { p } else { f32::MIN }
+}
+
+/// The chat `logprobs` object: one entry per generated token with the
+/// alternatives it beat. Chat uses a per-token array where completions use
+/// parallel arrays, so a client reading either engine sees the same shape.
+fn chat_logprobs_json(
+    logprobs: &[hoshino_core::sample::TokenLogprob],
+    tokenizer: &PromptTokenizer,
+) -> Value {
+    if logprobs.is_empty() {
+        return Value::Null;
+    }
+    let entry = |tok: u32, lp: f32| {
+        let text = tokenizer.decode(&[tok]);
+        json!({
+            "id": tok,
+            "token": text,
+            "bytes": text.as_bytes(),
+            "logprob": finite(lp),
+        })
+    };
+    let content: Vec<Value> = logprobs
+        .iter()
+        .map(|l| {
+            let mut item = entry(l.token, l.logprob);
+            let top: Vec<Value> = l.top.iter().map(|&(t, p)| entry(t, p)).collect();
+            item["top_logprobs"] = json!(top);
+            item
+        })
+        .collect();
+    json!({"content": content})
 }
 
 /// The completions `logprobs` object: parallel arrays over the generated
@@ -618,6 +659,15 @@ struct ChatRequest {
     /// OpenAI tool definitions; the model's own chat template renders them.
     #[serde(default)]
     tools: Option<Vec<Value>>,
+    /// OpenAI `logprobs`: report the chosen token's log probability and the
+    /// alternatives. Refused together with tools while streaming, as
+    /// llama.cpp does, because tool deltas are not per-token.
+    #[serde(default)]
+    logprobs: Option<Value>,
+    /// OpenAI `top_logprobs`: how many alternatives per token. Requires
+    /// `logprobs`, matching llama.cpp's validation.
+    #[serde(default)]
+    top_logprobs: Option<Value>,
     #[serde(flatten)]
     sampling: SamplingFields,
 }
@@ -625,6 +675,21 @@ struct ChatRequest {
 async fn chat(State(state): State<Arc<AppState>>, body: Bytes) -> Result<Response, ApiError> {
     let req: ChatRequest = parse_body(&body, "chat request")?;
     trace_body(&body, "chat request");
+    if req.top_logprobs.as_ref().is_some_and(|v| !v.is_null())
+        && !logprobs_enabled(req.logprobs.as_ref())
+    {
+        return Err(ApiError::invalid(
+            "top_logprobs requires logprobs to be set to true",
+        ));
+    }
+    if logprobs_enabled(req.logprobs.as_ref())
+        && req.stream
+        && req.tools.as_ref().is_some_and(|t| !t.is_empty())
+    {
+        return Err(ApiError::invalid(
+            "logprobs is not supported with tools + stream",
+        ));
+    }
     let model = state.model(req.model.as_deref()).await?;
     let effort = req
         .reasoning_effort
@@ -653,6 +718,8 @@ async fn chat(State(state): State<Arc<AppState>>, body: Bytes) -> Result<Respons
         thinking,
         budget,
     )?;
+    let mut prepared = prepared;
+    prepared.options.logprobs_top = logprobs_top(req.logprobs.as_ref(), req.top_logprobs.as_ref());
     // Chat turns always stop at the template's end-of-turn marker and the
     // model's eos token, even when the client did not send `stop`.
     let mut stops = prepared.stops.clone();
@@ -695,6 +762,7 @@ async fn chat(State(state): State<Arc<AppState>>, body: Bytes) -> Result<Respons
             "choices": [{
                 "index": 0,
                 "message": assistant_message(&out),
+                "logprobs": chat_logprobs_json(&out.logprobs, &model.tokenizer),
                 "finish_reason": finish,
             }],
             "usage": usage(out.prompt_tokens, out.gen_tokens),
@@ -1291,6 +1359,7 @@ fn chat_stream(
                                 &model.id,
                                 &chat_delta("reasoning_content", &reasoning),
                                 None,
+                                Value::Null,
                             ));
                         }
                         if !content.is_empty() {
@@ -1298,6 +1367,7 @@ fn chat_stream(
                                 &model.id,
                                 &chat_delta("content", &content),
                                 None,
+                                Value::Null,
                             ));
                         }
                     }
@@ -1324,12 +1394,16 @@ fn chat_stream(
                                     "function": {"name": name, "arguments": arguments},
                                 }]}),
                                 None,
+                                Value::Null,
                             ));
                         }
+                        // The per-token ladder goes on the closing chunk, the way
+                        // llama.cpp attaches it to the last delta of a batch.
                         pending.push_back(chat_event(
                             &model.id,
                             &json!({}),
                             Some(stop_reason_str(stop)),
+                            chat_logprobs_json(&rep.logprobs, &model.tokenizer),
                         ));
                         finished = true;
                     }
@@ -1536,17 +1610,21 @@ fn text_event(model: &str, id: &str, created: u64, text: &str, finish: Option<&s
     )
 }
 
-fn chat_event(model: &str, delta: &Value, finish: Option<&str>) -> Event {
+fn chat_event(model: &str, delta: &Value, finish: Option<&str>, logprobs: Value) -> Event {
+    let mut choice = json!({
+        "index": 0,
+        "delta": delta,
+        "finish_reason": finish,
+    });
+    if !logprobs.is_null() {
+        choice["logprobs"] = logprobs;
+    }
     Event::default().data(
         json!({
             "id": "chatcmpl-hoshino",
             "object": "chat.completion.chunk",
             "model": model,
-            "choices": [{
-                "index": 0,
-                "delta": delta,
-                "finish_reason": finish,
-            }],
+            "choices": [choice],
         })
         .to_string(),
     )
@@ -1586,16 +1664,24 @@ mod tests {
             &self,
             _model: ModelTarget,
             _prompt_ids: Vec<u32>,
-            _options: hoshino_core::GenerateOptions,
+            options: hoshino_core::GenerateOptions,
             _cancel: Arc<AtomicBool>,
         ) -> Result<mpsc::UnboundedReceiver<TokenEvent>, String> {
             let (tx, rx) = mpsc::unbounded_channel();
-            let _ = tx.send(TokenEvent::Done(hoshino_core::GenReport {
+            let mut rep = hoshino_core::GenReport {
                 prompt_tokens: 1,
                 gen_tokens: 1,
                 stop_reason: StopReason::Eos,
                 ..hoshino_core::GenReport::cancelled(1)
-            }));
+            };
+            if options.logprobs_top > 0 {
+                rep.logprobs = vec![hoshino_core::sample::TokenLogprob {
+                    token: 1,
+                    logprob: -0.25,
+                    top: vec![(1, -0.25), (0, -1.75)],
+                }];
+            }
+            let _ = tx.send(TokenEvent::Done(rep));
             Ok(rx)
         }
     }
@@ -1612,12 +1698,18 @@ mod tests {
     fn test_state(ready: bool) -> Arc<AppState> {
         // Router tests never load weights; the one model they may reach is
         // opened from these in-memory pieces instead of a GGUF.
+        state_with_template(ready, "{{ messages|length }}")
+    }
+
+    /// Same state with a chat template that renders to a token the tiny
+    /// vocabulary actually has, so a request can reach the response path.
+    fn state_with_template(ready: bool, template: &str) -> Arc<AppState> {
         let opened = Arc::new(ModelContext {
             id: "test-model".into(),
             path: PathBuf::from("/models/test-model.gguf"),
             family: "llama".into(),
             tokenizer: Arc::new(PromptTokenizer::from_json(TINY_TOKENIZER).unwrap()),
-            template: Arc::new(ChatTemplate::new("{{ messages|length }}".into()).unwrap()),
+            template: Arc::new(ChatTemplate::new(template.into()).unwrap()),
             eos_token: "</s>".into(),
             fim: None,
         });
@@ -1644,6 +1736,48 @@ mod tests {
         )
         .await
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn chat_returns_logprobs_when_asked() {
+        let resp = call(
+            router(state_with_template(true, "ab")),
+            "/v1/chat/completions",
+            "POST",
+            r#"{"messages":[{"role":"user","content":"Hi"}],"max_tokens":8,"logprobs":true,"top_logprobs":2}"#,
+        )
+        .await;
+        let body = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let content = v["choices"][0]["logprobs"]["content"]
+            .as_array()
+            .unwrap_or_else(|| panic!("chat logprobs content in {v}"));
+        assert_eq!(content[0]["logprob"], -0.25);
+        assert_eq!(content[0]["top_logprobs"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn chat_rejects_a_count_without_the_flag() {
+        let resp = call(
+            router(test_state(true)),
+            "/v1/chat/completions",
+            "POST",
+            r#"{"messages":[{"role":"user","content":"Hi"}],"top_logprobs":2}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), 400);
+    }
+
+    #[tokio::test]
+    async fn chat_rejects_logprobs_with_tools_while_streaming() {
+        let resp = call(
+            router(test_state(true)),
+            "/v1/chat/completions",
+            "POST",
+            r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true,"logprobs":true,"tools":[{"type":"function","function":{"name":"f"}}]}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), 400);
     }
 
     #[tokio::test]
@@ -1862,10 +1996,32 @@ mod tests {
     fn logprobs_flag_and_count_parse_loosely() {
         assert_eq!(logprobs_top(None, None), 0);
         assert_eq!(logprobs_top(Some(&json!(false)), Some(&json!(5))), 0);
-        assert_eq!(logprobs_top(Some(&json!(true)), None), 0);
+        // llama.cpp reports 20 when the count is omitted.
+        assert_eq!(logprobs_top(Some(&json!(true)), None), 20);
         assert_eq!(logprobs_top(Some(&json!(true)), Some(&json!(5))), 5);
         assert_eq!(logprobs_top(Some(&json!(true)), Some(&json!(99))), 20);
         assert_eq!(logprobs_top(Some(&Value::Null), Some(&json!(5))), 0);
+    }
+
+    #[test]
+    fn chat_logprobs_use_the_per_token_shape() {
+        let tok = tiny_tok();
+        let lps = vec![hoshino_core::sample::TokenLogprob {
+            token: 1,
+            logprob: -0.5,
+            top: vec![(1, -0.5), (0, f32::NEG_INFINITY)],
+        }];
+        let v = chat_logprobs_json(&lps, &tok);
+        let content = v["content"].as_array().unwrap();
+        assert_eq!(content.len(), 1);
+        assert_eq!(content[0]["logprob"], -0.5);
+        assert!(content[0]["token"].is_string());
+        assert!(content[0]["bytes"].is_array());
+        let top = content[0]["top_logprobs"].as_array().unwrap();
+        assert_eq!(top.len(), 2);
+        // A ruled-out token serialises as the lowest f32, never null.
+        assert!(top[1]["logprob"].is_number());
+        assert!(chat_logprobs_json(&[], &tok).is_null());
     }
 
     #[test]
