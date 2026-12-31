@@ -2540,9 +2540,6 @@ fn store_boundary(arch: &mut Qwen4expArch, state: &TrunkState, ids: &[u32], n: u
     let Some(cache) = arch.prefix.as_mut() else {
         return;
     };
-    if n < ids.len() && !cache.stores_grid() {
-        return;
-    }
     let trunk = arch.trunk.as_ref().expect("arch not set up");
     let capture = match capture_prefix(state, &trunk.gdn, &trunk.hp, n, token) {
         Ok(c) => c,
@@ -2554,9 +2551,9 @@ fn store_boundary(arch: &mut Qwen4expArch, state: &TrunkState, ids: &[u32], n: u
     cache.store_capture(ids, &capture);
 }
 
-/// Snapshot at an exact length, kept in RAM whatever the grid is. A chat turn's
-/// next prompt ends where the template's generation marker began, so that
-/// boundary is the one a warm turn can continue from.
+/// Snapshot at an exact length. The file records which tokens it covers, so a
+/// chat turn's next prompt can continue from the boundary just before the
+/// template's generation marker.
 fn store_warm_boundary(
     arch: &mut Qwen4expArch,
     state: &TrunkState,
@@ -2576,7 +2573,7 @@ fn store_warm_boundary(
         }
     };
     if let Some(cache) = arch.prefix.as_mut() {
-        cache.store_warm(ids, &capture);
+        cache.store_exact(ids, &capture);
     }
 }
 
@@ -2768,7 +2765,7 @@ mod tests {
             idx_pos: vec![vec![0, 1]],
         };
         let cap = capture_prefix(&state, &[], &hp, 2, 11).unwrap();
-        let snap = cap.snapshot(crate::prefix::KvDtype::F32).unwrap();
+        let snap = cap.snapshot(crate::prefix::KvDtype::F32, &[9, 10]).unwrap();
         let back = crate::prefix::decode(&crate::prefix::encode(&snap)).unwrap();
         let mut fresh = TrunkState {
             gdn: vec![None],

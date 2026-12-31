@@ -52,7 +52,7 @@ struct RuntimeArgs {
     #[arg(long, env = "HOSHINO_KV_VRAM_BYTES", default_value = "64MiB")]
     kv_vram_bytes: ByteSize,
 
-    /// Prefix cache directory (off when unset or empty)
+    /// Prefix cache directory; entries are mmapped from here (off when unset)
     #[arg(long, env = "HOSHINO_PREFIX_CACHE")]
     prefix_cache: Option<PathBuf>,
 
@@ -60,11 +60,7 @@ struct RuntimeArgs {
     #[arg(long, env = "HOSHINO_PREFIX_KV", value_enum, default_value_t = PrefixKvArg::Pq2_0m)]
     prefix_kv: PrefixKvArg,
 
-    /// Prefix cache RAM LRU budget (e.g. 512MiB)
-    #[arg(long, env = "HOSHINO_PREFIX_RAM", default_value = "512MiB")]
-    prefix_ram: ByteSize,
-
-    /// Prefix cache disk LRU budget (e.g. 8GiB)
+    /// Prefix cache directory budget; entries past it are aged out by mtime
     #[arg(long, env = "HOSHINO_PREFIX_DISK", default_value = "8GiB")]
     prefix_disk: ByteSize,
 
@@ -93,7 +89,6 @@ impl Default for RuntimeArgs {
             kv_vram_bytes: ByteSize::mib(64),
             prefix_cache: None,
             prefix_kv: PrefixKvArg::Pq2_0m,
-            prefix_ram: ByteSize::mib(512),
             prefix_disk: ByteSize::gib(8),
             kv_gpu_ctx: None,
             dory_loops: None,
@@ -121,7 +116,6 @@ impl RuntimeArgs {
                     PrefixKvArg::Pq2_0m => hoshino_core::prefix::KvDtype::Pq2_0m,
                     PrefixKvArg::F32 => hoshino_core::prefix::KvDtype::F32,
                 },
-                ram_bytes: self.prefix_ram.0 as usize,
                 disk_bytes: self.prefix_disk.0 as usize,
             },
         }

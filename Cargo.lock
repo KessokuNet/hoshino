@@ -4183,6 +4183,7 @@ dependencies = [
  "hoshino-kernels",
  "hoshino-num",
  "hoshino-text",
+ "memmap2",
  "rayon",
  "serde_json",
  "tracing",

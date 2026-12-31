@@ -15,21 +15,29 @@
 //!
 //! Set `--prefix-cache` to a directory to turn the cache on. The store
 //! creates it mode 0700 and writes files mode 0600, via a temp name and rename.
-//! Unset, a prefill starts from scratch. qwen35 stores whatever `--prefix-kv`
-//! names. qwen4exp always stores f32: the pq2_0m round trip is not checked
-//! against that attention layout.
+//! Files are mapped, not read into a buffer: the OS decides how much of a
+//! snapshot stays resident, and a mapping costs one page fault, so the cache
+//! needs no RAM budget of its own. Unset, a prefill starts from scratch.
+//! qwen35 stores whatever `--prefix-kv` names. qwen4exp always stores f32: the
+//! pq2_0m round trip is not checked against that attention layout.
+//!
+//! Every snapshot records the token prefix it covers, so the directory is its
+//! own index: a restart scans the files and matches a new prompt against the
+//! stored prefixes exactly, instead of guessing at grid boundaries.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread::JoinHandle;
 use std::time::SystemTime;
 
 use hoshino_gguf::loader::GgufFile;
 use hoshino_num::{dequant_pq2_0m_row, ggml, quantize_pq2_0m};
+use memmap2::Mmap;
 
 /// Tokens between snapshots. Also the prefill chunk: the device state is only
 /// observable at a chunk boundary, so a finer grid could not be saved.
@@ -37,6 +45,11 @@ pub const GRID: usize = 256;
 const MAGIC: &[u8; 4] = b"HPFX";
 const VERSION: u32 = 1;
 const SECTION_CAP: u64 = 1 << 30;
+/// Mappings kept open at once. Each is a file handle and a range of address
+/// space, not a copy, so this only bounds the former.
+const HANDLES: usize = 32;
+/// Files scanned at open. Past this the grid probe alone answers.
+const SCAN_CAP: usize = 4096;
 
 const KIND_KV_K: u32 = 1;
 const KIND_KV_V: u32 = 2;
@@ -46,6 +59,7 @@ const KIND_TOKEN: u32 = 5;
 const KIND_IDX_K: u32 = 6;
 const KIND_IDX_POS: u32 = 7;
 const KIND_PLE: u32 = 8;
+const KIND_IDS: u32 = 9;
 
 /// How full-attention KV is stored. Recurrent sections ignore this and stay f32.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,8 +75,6 @@ pub struct PrefixConfig {
     pub dir: Option<PathBuf>,
     /// How full-attention KV is stored; recurrent sections stay f32.
     pub kv: KvDtype,
-    /// RAM LRU budget in bytes.
-    pub ram_bytes: usize,
     /// Disk LRU budget in bytes.
     pub disk_bytes: usize,
 }
@@ -72,7 +84,6 @@ impl Default for PrefixConfig {
         Self {
             dir: None,
             kv: KvDtype::Pq2_0m,
-            ram_bytes: 512 << 20,
             disk_bytes: 8192 << 20,
         }
     }
@@ -155,6 +166,20 @@ impl Snapshot {
         self.f32_section(KIND_PLE, layer)
     }
 
+    /// The token prefix this snapshot covers, when it was stored with one.
+    pub fn ids(&self) -> Option<Vec<u32>> {
+        let s = self.sections.iter().find(|s| s.kind == KIND_IDS)?;
+        if s.dtype != ggml::I32 || !s.bytes.len().is_multiple_of(4) {
+            return None;
+        }
+        Some(
+            s.bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect(),
+        )
+    }
+
     pub fn token(&self) -> Result<u32, String> {
         let s = self
             .sections
@@ -208,7 +233,7 @@ pub struct Capture {
 }
 
 impl Capture {
-    pub fn snapshot(&self, kv: KvDtype) -> Result<Snapshot, String> {
+    pub fn snapshot(&self, kv: KvDtype, ids: &[u32]) -> Result<Snapshot, String> {
         let mut sections = Vec::new();
         for (layer, vals) in &self.kv_k {
             sections.push(pack_kv(KIND_KV_K, *layer, vals, kv)?);
@@ -237,6 +262,10 @@ impl Capture {
             dtype: ggml::F32,
             bytes: self.token.to_le_bytes().to_vec(),
         });
+        // The covered prefix travels with the snapshot so the directory can be
+        // matched against a prompt without rehashing candidate lengths.
+        let covered = ids.get(..self.n_tokens).unwrap_or(ids);
+        sections.push(pack_u32(KIND_IDS, 0, covered));
         sections.sort_by_key(|s| (s.kind, s.layer));
         Ok(Snapshot {
             n_tokens: self.n_tokens as u32,
@@ -445,53 +474,26 @@ fn key_hex(stamp: &[u8], kv: KvDtype, ids: &[u32]) -> String {
     key_bytes(stamp, kv, ids).to_hex().to_string()
 }
 
-struct Ram {
-    cap: usize,
-    used: usize,
-    order: VecDeque<String>,
-    map: HashMap<String, Vec<u8>>,
+/// A stored prefix that a prompt can continue from.
+struct Indexed {
+    key: String,
+    ids: Vec<u32>,
 }
 
-impl Ram {
-    fn get(&mut self, key: &str) -> Option<Vec<u8>> {
-        let bytes = self.map.get(key)?.clone();
-        if let Some(i) = self.order.iter().position(|k| k == key) {
-            self.order.remove(i);
-        }
-        self.order.push_back(key.to_string());
-        Some(bytes)
-    }
-
-    fn put(&mut self, key: String, bytes: Vec<u8>) {
-        if bytes.len() > self.cap {
-            return;
-        }
-        if let Some(old) = self.map.remove(&key) {
-            self.used -= old.len();
-            if let Some(i) = self.order.iter().position(|k| k == &key) {
-                self.order.remove(i);
-            }
-        }
-        while self.used + bytes.len() > self.cap {
-            let Some(old) = self.order.pop_front() else {
-                break;
-            };
-            if let Some(prev) = self.map.remove(&old) {
-                self.used -= prev.len();
-            }
-        }
-        self.used += bytes.len();
-        self.order.push_back(key.clone());
-        self.map.insert(key, bytes);
-    }
-}
-
-/// RAM LRU in front of a directory of snapshot files.
+/// A directory of mapped snapshot files.
+///
+/// There is no in-RAM tier: a file is mapped on the first lookup and the
+/// kernel decides how much of it stays resident, so a big cache costs page
+/// cache rather than a budget this code has to police. The index holds each
+/// file's token prefix (the first section of the file), which is what makes an
+/// exact match possible after a restart.
 pub struct Store {
     dir: PathBuf,
-    ram: Ram,
     disk_cap: u64,
     writer: DiskWriter,
+    maps: HashMap<String, Arc<Mmap>>,
+    order: VecDeque<String>,
+    index: Vec<Indexed>,
 }
 
 struct DiskWriter {
@@ -509,7 +511,7 @@ impl Drop for DiskWriter {
 }
 
 impl Store {
-    pub fn open(dir: PathBuf, ram_cap: usize, disk_cap: u64) -> Result<Self, String> {
+    pub fn open(dir: PathBuf, disk_cap: u64) -> Result<Self, String> {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
@@ -517,52 +519,74 @@ impl Store {
             .map_err(|e| format!("prefix cache dir {}: {e}", dir.display()))?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
             .map_err(|e| format!("prefix cache dir mode: {e}"))?;
-        let (tx, rx) = mpsc::sync_channel::<(String, Vec<u8>)>(4);
-        let worker_dir = dir.clone();
-        let handle = std::thread::Builder::new()
-            .name("hoshino-prefix-disk".into())
-            .spawn(move || {
-                while let Ok((key, bytes)) = rx.recv() {
-                    let final_path = worker_dir.join(format!("{key}.bin"));
-                    let tmp = worker_dir.join(format!("{key}.{}.tmp", std::process::id()));
-                    if let Err(e) = write_atomic(&tmp, &final_path, &bytes) {
-                        tracing::warn!(error = %e, "prefix cache write failed");
-                        let _ = fs::remove_file(&tmp);
-                        continue;
-                    }
-                    evict_disk(&worker_dir, disk_cap);
-                }
-            })
-            .map_err(|e| format!("prefix disk writer: {e}"))?;
+        let index = scan(&dir);
+        let writer = spawn_writer(&dir, disk_cap)?;
         Ok(Self {
             dir,
-            ram: Ram {
-                cap: ram_cap,
-                used: 0,
-                order: VecDeque::new(),
-                map: HashMap::new(),
-            },
             disk_cap,
-            writer: DiskWriter {
-                tx: Some(tx),
-                handle: Some(handle),
-            },
+            writer,
+            maps: HashMap::new(),
+            order: VecDeque::new(),
+            index,
         })
     }
 
-    pub fn get(&mut self, key: &str) -> Option<Vec<u8>> {
-        if let Some(hit) = self.ram.get(key) {
+    /// Wait for the queued writes to land. Dropping the writer closes the
+    /// channel and joins the thread, so a fresh one starts empty.
+    pub fn flush(&mut self) -> Result<(), String> {
+        self.writer = spawn_writer(&self.dir, self.disk_cap)?;
+        Ok(())
+    }
+
+    /// Map `key`'s file. The mapping outlives its slot in the handle cache, so
+    /// a caller can keep reading it while another lookup drops the slot.
+    pub fn get(&mut self, key: &str) -> Option<Arc<Mmap>> {
+        if let Some(hit) = self.maps.get(key) {
+            let hit = hit.clone();
+            if let Some(i) = self.order.iter().position(|k| k == key) {
+                self.order.remove(i);
+            }
+            self.order.push_back(key.to_string());
             return Some(hit);
         }
         let path = self.dir.join(format!("{key}.bin"));
-        let bytes = fs::read(&path).ok()?;
-        self.ram.put(key.to_string(), bytes.clone());
-        Some(bytes)
+        let file = fs::File::open(&path).ok()?;
+        let map = Arc::new(unsafe { Mmap::map(&file).ok()? });
+        self.maps.insert(key.to_string(), map.clone());
+        self.order.push_back(key.to_string());
+        while self.maps.len() > HANDLES {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            self.maps.remove(&old);
+        }
+        Some(map)
+    }
+
+    /// Stored prefixes that `ids` continues, longest first.
+    pub fn candidates(&mut self, ids: &[u32]) -> Vec<(usize, String)> {
+        let mut out: Vec<(usize, String)> = self
+            .index
+            .iter()
+            .filter(|e| e.ids.len() <= ids.len() && ids[..e.ids.len()] == e.ids[..])
+            .map(|e| (e.ids.len(), e.key.clone()))
+            .collect();
+        out.sort_by_key(|e| std::cmp::Reverse(e.0));
+        // A candidate whose file the key check rejects costs a hash; decoding
+        // four is already more than any prompt needs.
+        out.truncate(4);
+        out
     }
 
     pub fn put(&mut self, key: &str, bytes: Vec<u8>) {
-        if bytes.len() <= self.ram.cap {
-            self.ram.put(key.to_string(), bytes.clone());
+        // The file's own token list is the index, so a store and a later scan
+        // cannot disagree about what the entry covers.
+        if let Some(ids) = peek_ids(&bytes) {
+            self.index.retain(|e| e.key != key);
+            self.index.push(Indexed {
+                key: key.to_string(),
+                ids,
+            });
         }
         if bytes.len() as u64 > self.disk_cap {
             return;
@@ -578,6 +602,94 @@ impl Store {
             Err(TrySendError::Disconnected(_)) => {}
         }
     }
+}
+
+/// Start the thread that writes queued snapshots, then ages the directory.
+fn spawn_writer(dir: &Path, disk_cap: u64) -> Result<DiskWriter, String> {
+    let (tx, rx) = mpsc::sync_channel::<(String, Vec<u8>)>(4);
+    let worker_dir = dir.to_path_buf();
+    let handle = std::thread::Builder::new()
+        .name("hoshino-prefix-disk".into())
+        .spawn(move || {
+            while let Ok((key, bytes)) = rx.recv() {
+                let final_path = worker_dir.join(format!("{key}.bin"));
+                let tmp = worker_dir.join(format!("{key}.{}.tmp", std::process::id()));
+                if let Err(e) = write_atomic(&tmp, &final_path, &bytes) {
+                    tracing::warn!(error = %e, "prefix cache write failed");
+                    let _ = fs::remove_file(&tmp);
+                    continue;
+                }
+                evict_disk(&worker_dir, disk_cap);
+            }
+        })
+        .map_err(|e| format!("prefix disk writer: {e}"))?;
+    Ok(DiskWriter {
+        tx: Some(tx),
+        handle: Some(handle),
+    })
+}
+
+/// Read every mapping's token prefix, so a restart can match a prompt exactly.
+///
+/// One page per file is faulted in: the token section sits behind the header,
+/// and the payload after it is never touched.
+fn scan(dir: &Path) -> Vec<Indexed> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut index = Vec::new();
+    for ent in rd.flatten().take(SCAN_CAP) {
+        let path = ent.path();
+        if path.extension().and_then(|s| s.to_str()) != Some("bin") {
+            continue;
+        }
+        let Some(key) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Ok(file) = fs::File::open(&path) else {
+            continue;
+        };
+        let Ok(map) = (unsafe { Mmap::map(&file) }) else {
+            continue;
+        };
+        let Some(ids) = peek_ids(&map) else { continue };
+        index.push(Indexed {
+            key: key.to_string(),
+            ids,
+        });
+    }
+    index
+}
+
+/// The `KIND_IDS` section of an encoded snapshot, without decoding the rest.
+fn peek_ids(bytes: &[u8]) -> Option<Vec<u32>> {
+    let mut c = Cur { b: bytes, i: 0 };
+    if c.take(4).ok()? != MAGIC || c.u32().ok()? != VERSION {
+        return None;
+    }
+    let _n_tokens = c.u32().ok()?;
+    let _kv = c.u32().ok()?;
+    let n = c.u32().ok()? as usize;
+    for _ in 0..n {
+        let kind = c.u32().ok()?;
+        let _layer = c.u32().ok()?;
+        let dtype = c.u32().ok()?;
+        let nbytes = c.u64().ok()?;
+        if nbytes > SECTION_CAP || dtype != ggml::I32 {
+            c.take(nbytes as usize).ok()?;
+            continue;
+        }
+        let payload = c.take(nbytes as usize).ok()?;
+        if kind == KIND_IDS && payload.len().is_multiple_of(4) {
+            return Some(
+                payload
+                    .chunks_exact(4)
+                    .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+                    .collect(),
+            );
+        }
+    }
+    None
 }
 
 fn write_atomic(tmp: &Path, final_path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -630,21 +742,9 @@ fn evict_disk(dir: &Path, cap: u64) {
 pub struct Cache {
     stamp: Vec<u8>,
     kv: KvDtype,
-    /// Grid-aligned snapshots on disk and in the LRU. `None` when no directory
-    /// is configured; the warm entry above still works without one.
+    /// Mapped snapshots in the configured directory, indexed by token prefix.
+    /// `None` when no directory is set, which turns the cache off.
     store: Option<Store>,
-    /// Snapshots at exact lengths, kept in RAM.
-    ///
-    /// The grid exists because a disk entry has to be found by hash from the
-    /// token prefix alone. A chat turn re-sends the conversation, so the next
-    /// prompt usually ends where the last one did — or, when the template adds
-    /// a generation prompt the client does not echo back, one boundary earlier.
-    /// Those exact lengths are the only boundaries a warm turn can continue
-    /// from, since a 256-token grid redoes everything after the boundary and
-    /// a recurrent state cannot be rewound.
-    warm: Vec<(Vec<u32>, Snapshot)>,
-    /// Total bytes the warm entries may hold, from [`PrefixConfig::ram_bytes`].
-    ram_bytes: usize,
 }
 
 impl Cache {
@@ -678,15 +778,15 @@ impl Cache {
         };
         let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
         let dir = cfg.dir.as_ref().filter(|d| !d.as_os_str().is_empty());
-        let store = dir.and_then(|dir| {
-            match Store::open(dir.clone(), cfg.ram_bytes, cfg.disk_bytes as u64) {
+        let store = dir.and_then(
+            |dir| match Store::open(dir.clone(), cfg.disk_bytes as u64) {
                 Ok(s) => Some(s),
                 Err(e) => {
                     tracing::warn!(error = %e, "prefix cache disabled");
                     None
                 }
-            }
-        });
+            },
+        );
         if kv == KvDtype::Pq2_0m {
             tracing::warn!(
                 "prefix cache KV is pq2_0m; a restored continuation is not guaranteed token-identical"
@@ -696,8 +796,6 @@ impl Cache {
             stamp: model_stamp(path, len, gguf, arch),
             kv,
             store,
-            warm: Vec::new(),
-            ram_bytes: cfg.ram_bytes,
         })
     }
 
@@ -711,40 +809,38 @@ impl Cache {
         self.store.is_some()
     }
 
-    /// Longest warm snapshot that is a prefix of `ids`.
-    fn take_warm(&mut self, ids: &[u32]) -> Option<(usize, Snapshot)> {
-        let pick = self
-            .warm
-            .iter()
-            .enumerate()
-            .filter(|(_, (held, _))| held.len() <= ids.len() && ids[..held.len()] == held[..])
-            .max_by_key(|(_, (held, _))| held.len())
-            .map(|(i, _)| i);
-        let Some(i) = pick else {
-            if !self.warm.is_empty() {
-                tracing::debug!(
-                    ids = ids.len(),
-                    "no warm snapshot is a prefix of the prompt"
-                );
-            }
-            return None;
-        };
-        let (held, snap) = self.warm.remove(i);
-        Some((held.len(), snap))
-    }
-
-    /// Longest cached prefix of `ids`: a warm snapshot at an exact length, else
-    /// the longest grid boundary on disk or in the RAM LRU.
+    /// Longest stored prefix `ids` continues.
+    ///
+    /// Files carry their token prefix, so this is an exact match against the
+    /// index rather than a walk down the grid. The grid remains as a fallback
+    /// for entries written before the token list was part of the file.
     pub fn longest(&mut self, ids: &[u32]) -> Option<(usize, Snapshot)> {
-        if let Some(hit) = self.take_warm(ids) {
-            return Some(hit);
+        if ids.is_empty() {
+            return None;
         }
+        let stamp = self.stamp.clone();
+        let kv = self.kv;
         let store = self.store.as_mut()?;
+        for (n, key) in store.candidates(ids) {
+            if n == 0 || n > ids.len() || key != key_hex(&stamp, kv, &ids[..n]) {
+                continue;
+            }
+            let Some(map) = store.get(&key) else { continue };
+            match decode(&map) {
+                Ok(snap) if snap.n_tokens as usize == n => return Some((n, snap)),
+                Ok(_) => tracing::warn!(tokens = n, "prefix snapshot length mismatch"),
+                Err(e) => tracing::warn!(tokens = n, error = %e, "prefix snapshot rejected"),
+            }
+        }
         let mut n = (ids.len() / GRID) * GRID;
         while n >= GRID {
-            let key = key_hex(&self.stamp, self.kv, &ids[..n]);
-            if let Some(bytes) = store.get(&key) {
-                match decode(&bytes) {
+            if n == ids.len() {
+                n -= GRID;
+                continue;
+            }
+            let key = key_hex(&stamp, kv, &ids[..n]);
+            if let Some(map) = store.get(&key) {
+                match decode(&map) {
                     Ok(snap) if snap.n_tokens as usize == n => return Some((n, snap)),
                     Ok(_) => tracing::warn!(tokens = n, "prefix snapshot length mismatch"),
                     Err(e) => tracing::warn!(tokens = n, error = %e, "prefix snapshot rejected"),
@@ -756,68 +852,48 @@ impl Cache {
     }
 
     /// Keep the capture as a snapshot of `ids[..n]`, whatever that length is.
-    pub fn store_warm(&mut self, ids: &[u32], capture: &Capture) {
-        if capture.n_tokens == 0 || capture.n_tokens > ids.len() {
-            return;
-        }
-        let snap = match capture.snapshot(self.kv) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, "prefix snapshot skipped");
-                return;
-            }
-        };
-        let bytes: usize = snap.sections.iter().map(|s| s.bytes.len()).sum();
-        tracing::debug!(tokens = capture.n_tokens, bytes, "warm snapshot kept");
-        self.warm.retain(|(held, _)| held.len() != capture.n_tokens);
-        self.warm.push((ids[..capture.n_tokens].to_vec(), snap));
-        self.trim_warm();
+    /// A chat turn's next prompt ends where the template's generation marker
+    /// began, so that exact boundary is the one a warm turn continues from.
+    pub fn store_exact(&mut self, ids: &[u32], capture: &Capture) {
+        self.store_any(ids, capture);
     }
 
-    /// Keep the capture. A snapshot of the whole prompt takes the warm slot at
-    /// its exact length; grid-aligned ones go to the disk-backed LRU.
+    /// Keep a grid-aligned capture.
     pub fn store_capture(&mut self, ids: &[u32], capture: &Capture) {
-        if capture.n_tokens == 0 || capture.n_tokens > ids.len() {
+        if capture.n_tokens == ids.len() {
+            self.store_any(ids, capture);
             return;
         }
-        if capture.n_tokens == ids.len() {
-            self.store_warm(ids, capture);
+        if !capture.n_tokens.is_multiple_of(GRID) {
+            return;
+        }
+        self.store_any(ids, capture);
+    }
+
+    fn store_any(&mut self, ids: &[u32], capture: &Capture) {
+        let n = capture.n_tokens;
+        if n == 0 || n > ids.len() {
             return;
         }
         let Some(store) = self.store.as_mut() else {
             return;
         };
-        if !capture.n_tokens.is_multiple_of(GRID) {
-            return;
-        }
-        let snap = match capture.snapshot(self.kv) {
+        let snap = match capture.snapshot(self.kv, &ids[..n]) {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(error = %e, "prefix snapshot skipped");
                 return;
             }
         };
-        let key = key_hex(&self.stamp, self.kv, &ids[..capture.n_tokens]);
+        let key = key_hex(&self.stamp, self.kv, &ids[..n]);
         let bytes = encode(&snap);
         tracing::debug!(
-            tokens = capture.n_tokens,
+            tokens = n,
             bytes = bytes.len(),
             kv = ?self.kv,
             "prefix cache store"
         );
         store.put(&key, bytes);
-    }
-
-    /// Drop the oldest warm entries until they fit the RAM budget again. The
-    /// newest is always kept: a snapshot above the budget is still the only
-    /// thing that can spare the next turn a full prefill.
-    fn trim_warm(&mut self) {
-        let size = |snap: &Snapshot| -> usize { snap.sections.iter().map(|s| s.bytes.len()).sum() };
-        let mut total: usize = self.warm.iter().map(|(_, s)| size(s)).sum();
-        while total > self.ram_bytes && self.warm.len() > 1 {
-            let (_, old) = self.warm.remove(0);
-            total -= size(&old);
-        }
     }
 }
 
@@ -838,7 +914,7 @@ mod tests {
             ple: Vec::new(),
             token: 42,
         }
-        .snapshot(kv)
+        .snapshot(kv, &(0..256).collect::<Vec<u32>>())
         .unwrap()
     }
 
@@ -855,7 +931,7 @@ mod tests {
             ple: vec![(1, vec![1.0, 2.0, 3.0])],
             token: 7,
         }
-        .snapshot(KvDtype::F32)
+        .snapshot(KvDtype::F32, &(0..256).collect::<Vec<u32>>())
         .unwrap();
         let back = decode(&encode(&snap)).unwrap();
         assert_eq!(back.idx_k(3).unwrap(), vec![0.25, -0.5]);
@@ -903,16 +979,18 @@ mod tests {
     }
 
     #[test]
-    fn disk_round_trip_is_private_and_lru() {
+    fn disk_round_trip_is_private_and_indexed() {
         let dir = std::env::temp_dir().join(format!("hoshino-prefix-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let mut store = Store::open(dir.clone(), 64, 10_000).unwrap();
+        let mut store = Store::open(dir.clone(), 10_000).unwrap();
         let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
         let snap = encode(&sample(KvDtype::F32));
         store.put("abc", snap.clone());
         assert!(store.get("missing").is_none());
-        // RAM cap 64 bytes: the snapshot is larger, so it lives on disk only.
+        assert_eq!(store.candidates(&[1, 2, 3, 4]).len(), 0);
+        store.flush().unwrap();
+        assert_eq!(store.candidates(&[1, 2, 3, 4]).len(), 0);
         drop(store);
         let path = dir.join("abc.bin");
         let file_mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
@@ -922,9 +1000,14 @@ mod tests {
                 .unwrap()
                 .all(|e| { !e.unwrap().path().extension().is_some_and(|x| x == "tmp") })
         );
-        let mut store = Store::open(dir.clone(), 64, 10_000).unwrap();
-        assert_eq!(store.get("abc").unwrap(), snap);
+        // Reopening reads the token prefix back out of the file.
+        let mut store = Store::open(dir.clone(), 10_000).unwrap();
+        assert_eq!(&store.get("abc").unwrap()[..], &snap[..]);
         assert!(store.get("missing").is_none());
+        // `sample` claims the tokens 0..256, which is what the index reports.
+        let covered: Vec<u32> = (0..256).collect();
+        assert_eq!(store.candidates(&covered).len(), 1);
+        assert!(store.candidates(&(1..257).collect::<Vec<u32>>()).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -952,13 +1035,11 @@ mod tests {
     }
 
     /// A cache over a temporary directory, without a GGUF to stamp it with.
-    fn cache_for_test(dir: &Path, ram_bytes: usize) -> Cache {
+    fn cache_for_test(dir: &Path) -> Cache {
         Cache {
             stamp: b"test".to_vec(),
             kv: KvDtype::F32,
-            store: Store::open(dir.to_path_buf(), ram_bytes, 1 << 20).ok(),
-            warm: Vec::new(),
-            ram_bytes,
+            store: Store::open(dir.to_path_buf(), 1 << 20).ok(),
         }
     }
 
@@ -977,32 +1058,34 @@ mod tests {
     }
 
     #[test]
-    fn a_warm_snapshot_serves_a_longer_prompt_only() {
+    fn a_stored_snapshot_survives_a_restart() {
         let dir = std::env::temp_dir().join(format!("hoshino-warm-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let mut cache = cache_for_test(&dir, 1 << 20);
-        cache.store_warm(&[1, 2, 3], &capture_of(3));
-        // A longer prompt that extends the snapshot continues from it.
+        let mut cache = cache_for_test(&dir);
+        cache.store_exact(&[1, 2, 3], &capture_of(3));
+        cache.store.as_mut().unwrap().flush().unwrap();
+        // A divergence before the snapshot cannot use it.
+        assert!(cache.longest(&[1, 2, 9, 4]).is_none());
+        // A second process finds the boundary by reading the file's token list.
+        drop(cache);
+        let mut cache = cache_for_test(&dir);
         let (n, snap) = cache.longest(&[1, 2, 3, 4, 5]).expect("extension hit");
         assert_eq!(n, 3);
         assert_eq!(snap.token().unwrap(), 9);
-        // The hit is spent; the next request has to rebuild.
-        assert!(cache.longest(&[1, 2, 3, 4]).is_none());
-        cache.store_warm(&[1, 2, 3], &capture_of(3));
-        // A prompt that diverges before the snapshot cannot use it.
-        assert!(cache.longest(&[1, 2, 9, 4]).is_none());
+        // The mapping is not a one-shot: the same prefix serves again.
+        assert_eq!(cache.longest(&[1, 2, 3, 6]).unwrap().0, 3);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn longer_warm_snapshots_win_and_fit_the_budget() {
+    fn the_longest_stored_prefix_wins() {
         let dir = std::env::temp_dir().join(format!("hoshino-warm-many-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let mut cache = cache_for_test(&dir, 1);
-        cache.store_warm(&[1, 2], &capture_of(2));
-        cache.store_warm(&[1, 2, 3, 4], &capture_of(4));
-        // The budget is one byte, so only the newest entry survives.
-        let (n, _) = cache.longest(&[1, 2, 3, 4, 5]).expect("newest hit");
+        let mut cache = cache_for_test(&dir);
+        cache.store_exact(&[1, 2], &capture_of(2));
+        cache.store_exact(&[1, 2, 3, 4], &capture_of(4));
+        cache.store.as_mut().unwrap().flush().unwrap();
+        let (n, _) = cache.longest(&[1, 2, 3, 4, 5]).expect("longest hit");
         assert_eq!(n, 4);
         let _ = fs::remove_dir_all(&dir);
     }

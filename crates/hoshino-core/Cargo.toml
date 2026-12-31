@@ -12,6 +12,7 @@ hoshino-gguf = { path = "../hoshino-gguf" }
 hoshino-text = { path = "../hoshino-text" }
 hoshino-num = { path = "../hoshino-num" }
 hoshino-kernels = { path = "../hoshino-kernels" }
+memmap2 = "0.9.12"
 serde_json = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

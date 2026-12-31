@@ -673,10 +673,8 @@ impl Inference {
     }
 
     fn store_prefix(&mut self, ids: &[u32], n_tokens: usize) {
-        match self.prefix.as_ref() {
-            None => return,
-            Some(cache) if n_tokens < ids.len() && !cache.stores_grid() => return,
-            Some(_) => {}
+        if self.prefix.is_none() {
+            return;
         }
         let capture = match self.capture_prefix(n_tokens) {
             Ok(c) => c,
@@ -690,7 +688,7 @@ impl Inference {
         }
     }
 
-    /// Snapshot at an exact length, kept in RAM whatever the grid is.
+    /// Snapshot at an exact length; the file records the tokens it covers.
     fn store_prefix_at(&mut self, ids: &[u32], n_tokens: usize) {
         if self.prefix.is_none() || n_tokens == 0 || n_tokens > ids.len() {
             return;
@@ -703,7 +701,7 @@ impl Inference {
             }
         };
         if let Some(cache) = self.prefix.as_mut() {
-            cache.store_warm(ids, &capture);
+            cache.store_exact(ids, &capture);
         }
     }
 
