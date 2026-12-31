@@ -89,7 +89,11 @@ fn check(kind: u32, block_bytes: usize) {
         .map(|i| {
             let word = y_host[i / 4];
             let raw = (word >> ((i % 4) * 8)) & 0xFF;
-            let v = if raw >= 128 { raw as i32 - 256 } else { raw as i32 };
+            let v = if raw >= 128 {
+                raw as i32 - 256
+            } else {
+                raw as i32
+            };
             v as f32 * ys_host[i / 32]
         })
         .collect();
@@ -161,7 +165,10 @@ fn check(kind: u32, block_bytes: usize) {
                 hi += wv * xq[k] as f64;
             }
         }
-        println!("  host row0 block0: lo {lo:.4} hi {hi:.4} sum {:.4}", lo + hi);
+        println!(
+            "  host row0 block0: lo {lo:.4} hi {hi:.4} sum {:.4}",
+            lo + hi
+        );
         let rb = hoshino_num::row_bytes(8, IN).expect("q8 row bytes");
         let (mut lo_all, mut hi_all) = (0.0f64, 0.0f64);
         for b in 0..IN / 32 {
@@ -182,7 +189,10 @@ fn check(kind: u32, block_bytes: usize) {
             lo_all + hi_all
         );
     }
-    assert!(dev_err < 2e-4, "kind {kind} lds != fused kernel: {dev_err:.3e}");
+    assert!(
+        dev_err < 2e-4,
+        "kind {kind} lds != fused kernel: {dev_err:.3e}"
+    );
     assert!(err < 2e-4, "kind {kind} lds != host reference: {err:.3e}");
 }
 
@@ -217,18 +227,35 @@ fn ones_probe() {
     let xq: Vec<f64> = (0..M * IN)
         .map(|i| {
             let raw = (y_host[i / 4] >> ((i % 4) * 8)) & 0xFF;
-            let v = if raw >= 128 { raw as i32 - 256 } else { raw as i32 };
+            let v = if raw >= 128 {
+                raw as i32 - 256
+            } else {
+                raw as i32
+            };
             v as f64 * ys_host[i / 32] as f64
         })
         .collect();
     let w_dev = backend::upload_bytes(&device, &packed);
     let out = backend::alloc_f32(&device, M * OUT);
-    backend::matmul_mm_lds(8, w_dev, packed.len() / 4, y_dev, ys_dev, out.clone(), OUT, IN, M);
+    backend::matmul_mm_lds(
+        8,
+        w_dev,
+        packed.len() / 4,
+        y_dev,
+        ys_dev,
+        out.clone(),
+        OUT,
+        IN,
+        M,
+    );
     let got = backend::read_f32(&out, M * OUT).expect("read");
     let full: f64 = xq[..IN].iter().sum();
     let lo: f64 = (0..IN).filter(|k| k % 32 < 16).map(|k| xq[k]).sum();
     let hi: f64 = (0..IN).filter(|k| k % 32 >= 16).map(|k| xq[k]).sum();
-    println!("probe: got {:.4} full {full:.4} lo {lo:.4} hi {hi:.4}", got[0]);
+    println!(
+        "probe: got {:.4} full {full:.4} lo {lo:.4} hi {hi:.4}",
+        got[0]
+    );
 
     // Same probe with the weights zeroed above k%32 == 16, so the output is the
     // low half of the activation tile only.
@@ -254,7 +281,17 @@ fn ones_probe() {
         yslo.clone(),
         M * IN,
     );
-    backend::matmul_mm_lds(8, wlo, packed_lo.len() / 4, ylo, yslo, olo.clone(), OUT, IN, M);
+    backend::matmul_mm_lds(
+        8,
+        wlo,
+        packed_lo.len() / 4,
+        ylo,
+        yslo,
+        olo.clone(),
+        OUT,
+        IN,
+        M,
+    );
     let glo = backend::read_f32(&olo, M * OUT).expect("read");
     println!("probe lo-half: got {:.4} want {lo:.4}", glo[0]);
     println!(
@@ -274,7 +311,17 @@ fn ones_probe() {
     backend::quantize_q8(x1_dev, y1.clone(), ys1.clone(), M * IN);
     let w1 = backend::upload_bytes(&device, &packed);
     let o1 = backend::alloc_f32(&device, M * OUT);
-    backend::matmul_mm_lds(8, w1.clone(), packed.len() / 4, y1.clone(), ys1.clone(), o1.clone(), OUT, IN, M);
+    backend::matmul_mm_lds(
+        8,
+        w1.clone(),
+        packed.len() / 4,
+        y1.clone(),
+        ys1.clone(),
+        o1.clone(),
+        OUT,
+        IN,
+        M,
+    );
     let g1 = backend::read_f32(&o1, M * OUT).expect("read");
     let r1 = backend::alloc_f32(&device, M * OUT);
     backend::matmul(8, w1, y1, ys1, r1.clone(), OUT, IN, M);
@@ -290,7 +337,17 @@ fn ones_probe() {
     backend::quantize_q8(xt_dev, yt.clone(), yst.clone(), M * IN);
     let wt = backend::upload_bytes(&device, &packed);
     let ot = backend::alloc_f32(&device, M * OUT);
-    backend::matmul_mm_lds(8, wt.clone(), packed.len() / 4, yt.clone(), yst.clone(), ot.clone(), OUT, IN, M);
+    backend::matmul_mm_lds(
+        8,
+        wt.clone(),
+        packed.len() / 4,
+        yt.clone(),
+        yst.clone(),
+        ot.clone(),
+        OUT,
+        IN,
+        M,
+    );
     let gt = backend::read_f32(&ot, M * OUT).expect("read");
     let rt = backend::alloc_f32(&device, M * OUT);
     backend::matmul(8, wt, yt, yst, rt.clone(), OUT, IN, M);

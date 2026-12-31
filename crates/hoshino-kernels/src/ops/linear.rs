@@ -6,21 +6,21 @@ use cubecl_runtime::server::Handle;
 
 use cubecl_common::device::ServiceId;
 use hoshino_num::blocks::{
-    Q4_K_BLOCK_WORDS, Q5_K_BLOCK_WORDS, Q6K_D_OFF, Q6K_QH_OFF, Q6K_QL_OFF, Q6K_SCALE_OFF,
-    Q6_K_BLOCK_BYTES, VALUES, dot_q4k_chunk, dot_q5k_chunk, dot_q6k_chunk, iq1s_grid, iq2s_grid,
+    Q4_K_BLOCK_WORDS, Q5_K_BLOCK_WORDS, Q6_K_BLOCK_BYTES, Q6K_D_OFF, Q6K_QH_OFF, Q6K_QL_OFF,
+    Q6K_SCALE_OFF, VALUES, dot_q4k_chunk, dot_q5k_chunk, dot_q6k_chunk, iq1s_grid, iq2s_grid,
     iq2xs_grid, iq2xxs_grid, iq3s_grid, iq3xxs_grid, ksigns_iq2xs,
 };
 use hoshino_num::{
-    QuantFormat, f16_word_at, i8_from_bits, iq1_m_chunk4, iq1_s_chunk4, iq2_s_chunk4, iq2_xs_chunk4,
-    q8_f32, iq2_xxs_chunk4, iq3_s_chunk4, iq3_xxs_chunk4, iq4_xs_chunk4, load_pq2_slice,
-    load_q4_0_word, load_q8_0_word, store_pq2_slice, word_at,
+    QuantFormat, f16_word_at, i8_from_bits, iq1_m_chunk4, iq1_s_chunk4, iq2_s_chunk4,
+    iq2_xs_chunk4, iq2_xxs_chunk4, iq3_s_chunk4, iq3_xxs_chunk4, iq4_xs_chunk4, load_pq2_slice,
+    load_q4_0_word, load_q8_0_word, q8_f32, store_pq2_slice, word_at,
 };
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use super::linear_legacy::*;
-use super::{arg, clamp_row, grid, ROWS_PER_GROUP, ROWS_PER_LANE};
+use super::{ROWS_PER_GROUP, ROWS_PER_LANE, arg, clamp_row, grid};
 
 const TOKENS_PER_TILE: usize = 4;
 
@@ -347,7 +347,11 @@ pub fn embed_q6k_batch(
         let l = r % 32usize;
         let ql_off = block_byte + Q6K_QL_OFF + half * 64usize + l + (seg % 2usize) * 32usize;
         let ql_byte = word_at(w, ql_off) & 0xFFu32;
-        let qlo = if seg >= 2usize { ql_byte >> 4u32 } else { ql_byte & 0x0Fu32 };
+        let qlo = if seg >= 2usize {
+            ql_byte >> 4u32
+        } else {
+            ql_byte & 0x0Fu32
+        };
         let qh_byte = word_at(w, block_byte + Q6K_QH_OFF + half * 32usize + l) & 0xFFu32;
         let qh2 = (qh_byte >> u32::cast_from(seg * 2usize)) & 0x03u32;
         let q = i32::cast_from(qlo | (qh2 << 4u32)) - 32;
@@ -374,7 +378,11 @@ pub fn embed_q6k(ids: &[u32], idx: usize, w: &[u32], out: &mut [f32], dim: usize
         let l = r % 32usize;
         let ql_off = block_byte + Q6K_QL_OFF + half * 64usize + l + (seg % 2usize) * 32usize;
         let ql_byte = word_at(w, ql_off) & 0xFFu32;
-        let qlo = if seg >= 2usize { ql_byte >> 4u32 } else { ql_byte & 0x0Fu32 };
+        let qlo = if seg >= 2usize {
+            ql_byte >> 4u32
+        } else {
+            ql_byte & 0x0Fu32
+        };
         let qh_byte = word_at(w, block_byte + Q6K_QH_OFF + half * 32usize + l) & 0xFFu32;
         let qh2 = (qh_byte >> u32::cast_from(seg * 2usize)) & 0x03u32;
         let q = i32::cast_from(qlo | (qh2 << 4u32)) - 32;

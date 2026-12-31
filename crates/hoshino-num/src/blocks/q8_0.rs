@@ -56,13 +56,7 @@ pub fn load_q8_0_word(w: &[u32], base: usize, wi: usize) -> Q8_0Word {
 impl Q8_0Word {
     /// Dot of this word's 4 elements against a Q8-quantized activation row
     /// (`y` int8 values in `i32`, `ys` per-32-element block scales).
-    pub fn dot_q8(
-        &self,
-        y: &[u32],
-        ys: &[f32],
-        xbase: usize,
-        sbase: usize,
-    ) -> f32 {
+    pub fn dot_q8(&self, y: &[u32], ys: &[f32], xbase: usize, sbase: usize) -> f32 {
         let off = (xbase + usize::cast_from(self.off)) / 4usize;
         let s1 = dp4a(i32::cast_from(self.q), i32::cast_from(y[off]), 0i32);
         ys[sbase + usize::cast_from(self.off) / 32usize] * self.d * f32::cast_from(s1)

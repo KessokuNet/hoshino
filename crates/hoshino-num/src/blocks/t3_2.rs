@@ -77,13 +77,7 @@ fn t3_grid(k: u32) -> f32 {
 /// One 32-weight slice of a T3_2 block. `si` counts chunks across the four
 /// sub-blocks, so 0..16 covers the 512 weights.
 #[cube]
-pub fn t3_slice_dot(
-    w: &[u32],
-    base: usize,
-    si: usize,
-    y: &[u32],
-    xbase: usize,
-) -> f32 {
+pub fn t3_slice_dot(w: &[u32], base: usize, si: usize, y: &[u32], xbase: usize) -> f32 {
     let sub = si / 4usize;
     let code_at = base + sub;
     let code_word = word_at(w, code_at - code_at % 4usize);

@@ -1,7 +1,7 @@
 //! Apertus 1.5 parser: ` thinking`/`inner_suffix` reasoning, tools in `<|tools_prefix|>...<|tools_suffix|>`.
 
 use super::ResponseParser;
-use super::tags::{ParseConfig, TagParser, TOOL_TAGS_HERMES};
+use super::tags::{ParseConfig, TOOL_TAGS_HERMES, TagParser};
 use crate::stream::{ChatOutput, Delta};
 
 pub struct ApertusParser {

@@ -4,14 +4,13 @@ use cubecl::prelude::*;
 use hoshino_num::{
     eq_slice_dot, eq_slice_dot4, iq1_m_chunk, iq1_s_chunk, iq1_s_chunk4, iq2_s_chunk, iq2_s_chunk4,
     iq2_xs_chunk, iq2_xs_chunk4, iq2_xxs_chunk, iq2_xxs_chunk4, iq3_s_chunk, iq3_s_chunk4,
-    iq3_xxs_chunk, iq3_xxs_chunk4, iq4_nl_chunk, iq4_xs_chunk, iq4_xs_chunk4, p5_slice_dot,
-    q8_f32, t3_slice_dot, u27_slice_dot, u81_slice_dot,
+    iq3_xxs_chunk, iq3_xxs_chunk4, iq4_nl_chunk, iq4_xs_chunk, iq4_xs_chunk4, p5_slice_dot, q8_f32,
+    t3_slice_dot, u27_slice_dot, u81_slice_dot,
 };
 
-use super::{clamp_row, ROWS_PER_GROUP, ROWS_PER_LANE};
+use super::{ROWS_PER_GROUP, ROWS_PER_LANE, clamp_row};
 
 const TOKENS_PER_TILE: usize = 4;
-
 
 /// P5_1, U27_1, T3_2 and U81_1. `kind` picks the slice dot; the block geometry
 /// is `elems` and `block_bytes`, the same split as the Q2 kernels.
@@ -682,14 +681,7 @@ pub fn matvec_bf16(
 }
 
 #[cube]
-fn ternary_slice(
-    w: &[u32],
-    base: usize,
-    si: usize,
-    y: &[u32],
-    xbase: usize,
-    kind: u32,
-) -> f32 {
+fn ternary_slice(w: &[u32], base: usize, si: usize, y: &[u32], xbase: usize, kind: u32) -> f32 {
     match kind {
         64u32 => p5_slice_dot(w, base, si, y, xbase),
         66u32 => u27_slice_dot(w, base, si, y, xbase),
@@ -697,4 +689,3 @@ fn ternary_slice(
         _ => u81_slice_dot(w, base, si, y, xbase),
     }
 }
-

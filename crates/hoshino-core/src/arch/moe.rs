@@ -1861,8 +1861,8 @@ fn moe_prefill_impl(
                 let groups = batch_groups(&active, &starts);
                 let gate_bases = batch_scale_bases(&active, &banks.gate, gate_scale_tbl.is_some());
                 let up_bases = batch_scale_bases(&active, &banks.up, up_scale_tbl.is_some());
-                let (stage_t, bases, words) = tracing::trace_span!("moe_gate_up_stage")
-                    .in_scope(|| {
+                let (stage_t, bases, words) =
+                    tracing::trace_span!("moe_gate_up_stage").in_scope(|| {
                         stage_expert_batch(
                             stage,
                             &device,
@@ -1939,8 +1939,7 @@ fn moe_prefill_impl(
                     continue;
                 }
                 let groups = batch_groups(&active, &starts);
-                let down_bases =
-                    batch_scale_bases(&active, &banks.down, down_scale_tbl.is_some());
+                let down_bases = batch_scale_bases(&active, &banks.down, down_scale_tbl.is_some());
                 let (stage_t, bases, words) =
                     tracing::trace_span!("moe_down_stage").in_scope(|| {
                         stage_expert_batch(

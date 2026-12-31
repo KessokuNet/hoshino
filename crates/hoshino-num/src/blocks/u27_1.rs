@@ -153,13 +153,7 @@ pub fn ternary_part_dot(
 ///
 /// The activation scale is the caller's; this is only the weight side.
 #[cube]
-pub fn u27_slice_dot(
-    w: &[u32],
-    base: usize,
-    si: usize,
-    y: &[u32],
-    xbase: usize,
-) -> f32 {
+pub fn u27_slice_dot(w: &[u32], base: usize, si: usize, y: &[u32], xbase: usize) -> f32 {
     let d = f16_word_at(w, base);
     let a = ternary_part_dot(w, base, 2usize, 4usize, si, y, xbase);
     let b = ternary_part_dot(w, base, 52usize, 28usize, si, y, xbase);

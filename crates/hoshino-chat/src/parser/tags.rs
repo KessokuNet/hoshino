@@ -8,7 +8,6 @@ use crate::stream::{ChatOutput, Delta};
 pub const THINK_OPEN: &str = concat!("<", "think", ">");
 pub const THINK_CLOSE: &str = "</think>";
 
-
 /// How a particular model family frames reasoning and tool calls.
 #[derive(Debug, Clone)]
 pub struct ParseConfig {
@@ -26,8 +25,10 @@ pub struct ParseConfig {
     pub parse_tool_calls: bool,
 }
 
-pub const TOOL_TAGS_HERMES: &[(&str, &str)] =
-    &[("<tool_call>", "</tool_call>"), ("<|tool_call>", "</|tool_call|>")];
+pub const TOOL_TAGS_HERMES: &[(&str, &str)] = &[
+    ("<tool_call>", "</tool_call>"),
+    ("<|tool_call>", "</|tool_call|>"),
+];
 
 pub const TOOL_TAGS_NONE: &[(&str, &str)] = &[];
 
@@ -445,10 +446,7 @@ mod tests {
     #[test]
     fn prefill_opens_thinking() {
         let mut p = TagParser::new(ParseConfig::chatml(true, true), vec![]);
-        let out = drain(
-            &mut p,
-            &["I should answer", "\n</think>\n\nHello"],
-        );
+        let out = drain(&mut p, &["I should answer", "\n</think>\n\nHello"]);
         assert!(out.contains(&Delta::Reasoning("I should answer".into())));
         assert!(out.contains(&Delta::Content("Hello".into())));
         assert_eq!(p.output().reasoning, "I should answer");
@@ -458,10 +456,7 @@ mod tests {
     #[test]
     fn opens_thinking_in_output() {
         let mut p = TagParser::new(ParseConfig::chatml(true, false), vec![]);
-        let out = drain(
-            &mut p,
-            &[THINK_OPEN, "hmm", THINK_CLOSE, "Hello"],
-        );
+        let out = drain(&mut p, &[THINK_OPEN, "hmm", THINK_CLOSE, "Hello"]);
         assert!(out.contains(&Delta::Reasoning("hmm".into())));
         assert!(out.contains(&Delta::Content("Hello".into())));
     }
@@ -483,10 +478,7 @@ mod tests {
 
     #[test]
     fn stops_cut_output() {
-        let mut p = TagParser::new(
-            ParseConfig::chatml(true, true),
-            vec!["<|im_end|>".into()],
-        );
+        let mut p = TagParser::new(ParseConfig::chatml(true, true), vec!["<|im_end|>".into()]);
         let out = drain(&mut p, &["hmm", "</think>Hello<|im_end|>world"]);
         let text = text(&out);
         assert!(text.contains("Hello"));
@@ -499,7 +491,9 @@ mod tests {
         let mut p = TagParser::new(ParseConfig::chatml(false, false), vec![]);
         let out = drain(
             &mut p,
-            &["<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>"],
+            &[
+                "<tool_call>{\"name\":\"get_weather\",\"arguments\":{\"city\":\"Paris\"}}</tool_call>",
+            ],
         );
         assert!(matches!(&out[0], Delta::ToolCall { name, .. } if name == "get_weather"));
     }
@@ -530,9 +524,24 @@ mod tests {
     #[test]
     fn holds_partial_markers_across_chunks() {
         let mut p = TagParser::new(ParseConfig::chatml(false, false), vec![]);
-        let out = drain(&mut p, &["a<tool_ca", "ll>{\"name\":\"x\",\"arguments\":{}}</tool_call>b"]);
-        assert!(out.iter().any(|d| matches!(d, Delta::Content(t) if t == "a")));
-        assert!(out.iter().any(|d| matches!(d, Delta::ToolCall { name, .. } if name == "x")));
-        assert!(out.iter().any(|d| matches!(d, Delta::Content(t) if t == "b")));
+        let out = drain(
+            &mut p,
+            &[
+                "a<tool_ca",
+                "ll>{\"name\":\"x\",\"arguments\":{}}</tool_call>b",
+            ],
+        );
+        assert!(
+            out.iter()
+                .any(|d| matches!(d, Delta::Content(t) if t == "a"))
+        );
+        assert!(
+            out.iter()
+                .any(|d| matches!(d, Delta::ToolCall { name, .. } if name == "x"))
+        );
+        assert!(
+            out.iter()
+                .any(|d| matches!(d, Delta::Content(t) if t == "b"))
+        );
     }
 }

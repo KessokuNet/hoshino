@@ -185,9 +185,7 @@ pub fn times() -> SpanTimes {
 /// Whether `HOSHINO_PROFILE` or `HOSHINO_FLAMEGRAPH` asked for in-memory
 /// profiling. Asking for a flamegraph implies collecting the numbers.
 pub fn enabled() -> bool {
-    *ENABLED.get_or_init(|| {
-        std::env::var_os("HOSHINO_PROFILE").is_some() || flame_enabled()
-    })
+    *ENABLED.get_or_init(|| std::env::var_os("HOSHINO_PROFILE").is_some() || flame_enabled())
 }
 
 /// Prints the aggregated table; a no-op unless profiling is enabled.
@@ -205,14 +203,20 @@ pub fn report() {
         .map(|(_, t)| t.busy_ms)
         .sum();
     eprintln!("\nspan busy time (top-level {total:.1} ms):");
-    eprintln!("{:>10}  {:>7}  {:>10}  {}", "busy ms", "count", "per-call", "span");
+    eprintln!(
+        "{:>10}  {:>7}  {:>10}  {}",
+        "busy ms", "count", "per-call", "span"
+    );
     for (name, t) in rows {
         let per = if t.count > 0 {
             t.busy_ms / t.count as f64
         } else {
             0.0
         };
-        eprintln!("{:>10.2}  {:>7}  {:>9.3}ms  {}", t.busy_ms, t.count, per, name);
+        eprintln!(
+            "{:>10.2}  {:>7}  {:>9.3}ms  {}",
+            t.busy_ms, t.count, per, name
+        );
     }
 }
 
@@ -319,12 +323,15 @@ where
                     p.child_ms += a.busy_ms;
                 }
             }
-            flame_records().lock().expect("flame records").push(FlameRecord {
-                path: a.path,
-                start_ms: a.start_ms,
-                dur_ms: a.busy_ms,
-                self_ms: a.busy_ms - a.child_ms,
-            });
+            flame_records()
+                .lock()
+                .expect("flame records")
+                .push(FlameRecord {
+                    path: a.path,
+                    start_ms: a.start_ms,
+                    dur_ms: a.busy_ms,
+                    self_ms: a.busy_ms - a.child_ms,
+                });
         }
     }
 }

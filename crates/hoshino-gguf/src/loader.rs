@@ -290,10 +290,7 @@ pub fn metadata_u64(metadata: &BTreeMap<String, Value>, key: &str) -> Option<u64
 
 /// A `float32` metadata value, widened from the JSON number serde kept.
 pub fn metadata_f32(metadata: &BTreeMap<String, Value>, key: &str) -> Option<f32> {
-    metadata
-        .get(key)
-        .and_then(|v| v.as_f64())
-        .map(|f| f as f32)
+    metadata.get(key).and_then(|v| v.as_f64()).map(|f| f as f32)
 }
 
 /// An integer array such as `attention.head_count`, one value per layer.

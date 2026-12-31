@@ -632,8 +632,7 @@ mod tests {
         let mut state = [0.0f32; 2];
         let step = |hidden: &mut [f32], state: &mut [f32]| {
             apply_ple_proj(
-                hidden, &key, &value, &norm, &norm, &norm, &conv, state, n_embd, hc, kern, dil,
-                eps,
+                hidden, &key, &value, &norm, &norm, &norm, &conv, state, n_embd, hc, kern, dil, eps,
             )
             .unwrap();
         };

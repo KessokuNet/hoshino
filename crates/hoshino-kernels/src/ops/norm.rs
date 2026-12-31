@@ -119,7 +119,14 @@ fn hc_rms_norm(x: &[f32], norm: &[f32], out: &mut [f32], hc: usize, ne: usize, e
 }
 
 #[cube]
-fn pack_q8_blocks(out: &mut [f32], y: &mut [u32], ys: &mut [f32], base: usize, ne: usize, lane: usize) {
+fn pack_q8_blocks(
+    out: &mut [f32],
+    y: &mut [u32],
+    ys: &mut [f32],
+    base: usize,
+    ne: usize,
+    lane: usize,
+) {
     let blocks = ne / 32usize;
     let mut blk = lane;
     while blk < blocks {

@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use burn::cubecl::bytes::Bytes;
-use cubecl_runtime::storage::{HostRange, HOST_MEMORY_ALIGNMENT_BYTES};
+use cubecl_runtime::storage::{HOST_MEMORY_ALIGNMENT_BYTES, HostRange};
 use hoshino_kernels::ops::Ops;
 
 const OUT: usize = 2048;
@@ -39,7 +39,11 @@ fn main() {
 
     let w_bytes = weights();
     let w_len = w_bytes.len();
-    assert_eq!(w_len % HOST_MEMORY_ALIGNMENT_BYTES, 0, "weights must be 64KiB aligned");
+    assert_eq!(
+        w_len % HOST_MEMORY_ALIGNMENT_BYTES,
+        0,
+        "weights must be 64KiB aligned"
+    );
 
     let x_bytes = vec![0.01f32; IN * M]
         .iter()
@@ -68,7 +72,10 @@ fn main() {
     };
     let out_host = client.empty(out_elems * 4);
 
-    let bench = |w: &cubecl_runtime::server::Handle, out: &cubecl_runtime::server::Handle, reps: usize| -> f64 {
+    let bench = |w: &cubecl_runtime::server::Handle,
+                 out: &cubecl_runtime::server::Handle,
+                 reps: usize|
+     -> f64 {
         // warm
         for _ in 0..2 {
             Ops::matmul_f32(&client, w, &x, out, OUT, IN, M);
@@ -88,8 +95,14 @@ fn main() {
 
     let gflop = 2.0 * (OUT * IN * M) as f64 / 1e9;
     println!("out_dim={OUT} in_dim={IN} m={M}  ({gflop:.2} GFLOP/iter)");
-    println!("VRAM weights:  {vram_ms:.3} ms/iter  ({:.1} GFLOP/s)", gflop / (vram_ms / 1000.0));
-    println!("host weights:  {host_ms:.3} ms/iter  ({:.1} GFLOP/s)", gflop / (host_ms / 1000.0));
+    println!(
+        "VRAM weights:  {vram_ms:.3} ms/iter  ({:.1} GFLOP/s)",
+        gflop / (vram_ms / 1000.0)
+    );
+    println!(
+        "host weights:  {host_ms:.3} ms/iter  ({:.1} GFLOP/s)",
+        gflop / (host_ms / 1000.0)
+    );
 
     let a = client.read_one(out_vram.clone()).unwrap().to_vec();
     let b = client.read_one(out_host.clone()).unwrap().to_vec();

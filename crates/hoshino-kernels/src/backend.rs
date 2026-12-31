@@ -3336,10 +3336,14 @@ pub fn attn_flash_prefill(
         ));
     }
     if gpu_rows > seq_len {
-        return Err(format!("flash prefill gpu rows {gpu_rows} exceed seq {seq_len}"));
+        return Err(format!(
+            "flash prefill gpu rows {gpu_rows} exceed seq {seq_len}"
+        ));
     }
     if n_heads != n_kv * 4 {
-        return Err(format!("flash prefill wants 4 query heads per kv head, got {n_heads}/{n_kv}"));
+        return Err(format!(
+            "flash prefill wants 4 query heads per kv head, got {n_heads}/{n_kv}"
+        ));
     }
     let qc = cube_of(&q, "flash prefill q");
     let kc = cube_of(&kcache, "flash prefill kcache");
@@ -3348,8 +3352,19 @@ pub fn attn_flash_prefill(
     let vhc = cube_of(&vhost, "flash prefill vhost");
     let oc = cube_of(&out, "flash prefill out");
     Ops::flash_prefill(
-        &oc.client, &qc.handle, &kc.handle, &vc.handle, &khc.handle, &vhc.handle, &oc.handle,
-        n_heads, n_kv, gpu_rows, seq_len, n_queries, scale,
+        &oc.client,
+        &qc.handle,
+        &kc.handle,
+        &vc.handle,
+        &khc.handle,
+        &vhc.handle,
+        &oc.handle,
+        n_heads,
+        n_kv,
+        gpu_rows,
+        seq_len,
+        n_queries,
+        scale,
     );
     Ok(out)
 }
@@ -3583,15 +3598,7 @@ pub fn embed_q6k_batch(
     let wc = cube_of(&w, "embed_q6k_batch weight");
     let oc = cube_of(&out, "embed_q6k_batch out");
     Ops::embed_q6k_batch(
-        &oc.client,
-        &ic.handle,
-        ids_len,
-        start,
-        &wc.handle,
-        w_words,
-        &oc.handle,
-        dim,
-        n_tokens,
+        &oc.client, &ic.handle, ids_len, start, &wc.handle, w_words, &oc.handle, dim, n_tokens,
     );
     out
 }

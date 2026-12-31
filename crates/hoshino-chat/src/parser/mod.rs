@@ -5,7 +5,6 @@
 //! complete. The caller picks one with [`for_model`], or [`plain`] for
 //! endpoints that return raw model text.
 
-mod tags;
 pub mod apertus;
 pub mod cohere2moe;
 pub mod deepseek;
@@ -28,8 +27,8 @@ pub mod muse;
 pub mod olala;
 pub mod qwen35;
 pub mod qwen3_coder;
+mod tags;
 pub mod translate_gemma;
-
 
 use crate::stream::{ChatOutput, Delta};
 
@@ -54,29 +53,69 @@ pub fn for_model(
 ) -> Box<dyn ResponseParser> {
     match family {
         "apertus" => Box::new(apertus::ApertusParser::new(stops, thinking, prompt_opens)),
-        "cohere2moe" => Box::new(cohere2moe::Cohere2MoeParser::new(stops, thinking, prompt_opens)),
-        "deepseek" | "deepseek_v3_2" | "deepseek_v4" => Box::new(deepseek::DeepSeekParser::new(stops, thinking, prompt_opens)),
-        "functionary" | "functionary_v3_2" => Box::new(functionary::FunctionaryParser::new(stops, thinking, prompt_opens)),
+        "cohere2moe" => Box::new(cohere2moe::Cohere2MoeParser::new(
+            stops,
+            thinking,
+            prompt_opens,
+        )),
+        "deepseek" | "deepseek_v3_2" | "deepseek_v4" => {
+            Box::new(deepseek::DeepSeekParser::new(stops, thinking, prompt_opens))
+        }
+        "functionary" | "functionary_v3_2" => Box::new(functionary::FunctionaryParser::new(
+            stops,
+            thinking,
+            prompt_opens,
+        )),
         "gemma4" => Box::new(gemma4::Gemma4Parser::new(stops, thinking, prompt_opens)),
-        "gigachat" | "gigachat_v3" => Box::new(gigachat::GigaChatParser::new(stops, thinking, prompt_opens)),
+        "gigachat" | "gigachat_v3" => {
+            Box::new(gigachat::GigaChatParser::new(stops, thinking, prompt_opens))
+        }
         "gpt_oss" => Box::new(gpt_oss::GptOssParser::new(stops, thinking, prompt_opens)),
-        "harmony_xml" => Box::new(harmony_xml::HarmonyXmlParser::new(stops, thinking, prompt_opens)),
+        "harmony_xml" => Box::new(harmony_xml::HarmonyXmlParser::new(
+            stops,
+            thinking,
+            prompt_opens,
+        )),
         "inkling" => Box::new(inkling::InklingParser::new(stops, thinking, prompt_opens)),
-        "k2_horizon" => Box::new(k2_horizon::K2HorizonParser::new(stops, thinking, prompt_opens)),
+        "k2_horizon" => Box::new(k2_horizon::K2HorizonParser::new(
+            stops,
+            thinking,
+            prompt_opens,
+        )),
         "kimi_k2" => Box::new(kimi_k2::KimiK2Parser::new(stops, thinking, prompt_opens)),
         "kimi_k3" => Box::new(kimi_k3::KimiK3Parser::new(stops, thinking, prompt_opens)),
         "ling3" => Box::new(ling3::Ling3Parser::new(stops, thinking, prompt_opens)),
-        "llm_jp_harmony" => Box::new(llm_jp_harmony::LlmJpHarmonyParser::new(stops, thinking, prompt_opens)),
+        "llm_jp_harmony" => Box::new(llm_jp_harmony::LlmJpHarmonyParser::new(
+            stops,
+            thinking,
+            prompt_opens,
+        )),
         "minicpm5" => Box::new(minicpm5::Minicpm5Parser::new(stops, thinking, prompt_opens)),
-        "minimax_m3" => Box::new(minimax_m3::MinimaxM3Parser::new(stops, thinking, prompt_opens)),
-        "ministral3" => Box::new(ministral3::Ministral3Parser::new(stops, thinking, prompt_opens)),
+        "minimax_m3" => Box::new(minimax_m3::MinimaxM3Parser::new(
+            stops,
+            thinking,
+            prompt_opens,
+        )),
+        "ministral3" => Box::new(ministral3::Ministral3Parser::new(
+            stops,
+            thinking,
+            prompt_opens,
+        )),
         "muse" => Box::new(muse::MuseParser::new(stops, thinking, prompt_opens)),
         "olala" => Box::new(olala::OlalaParser::new(stops, thinking, prompt_opens)),
-        "qwen3_coder" => Box::new(qwen3_coder::Qwen3CoderParser::new(stops, thinking, prompt_opens)),
-        "translate_gemma" => Box::new(translate_gemma::TranslateGemmaParser::new(stops, thinking, prompt_opens)),
-        "qwen35" | "qwen4exp" | "dory2" => Box::new(qwen35::Qwen35Parser::new(
-            stops, thinking, prompt_opens,
+        "qwen3_coder" => Box::new(qwen3_coder::Qwen3CoderParser::new(
+            stops,
+            thinking,
+            prompt_opens,
         )),
+        "translate_gemma" => Box::new(translate_gemma::TranslateGemmaParser::new(
+            stops,
+            thinking,
+            prompt_opens,
+        )),
+        "qwen35" | "qwen4exp" | "dory2" => {
+            Box::new(qwen35::Qwen35Parser::new(stops, thinking, prompt_opens))
+        }
         "lfm3" => Box::new(lfm3::Lfm3Parser::new(stops, thinking, prompt_opens)),
         _ => Box::new(tags::TagParser::new(
             tags::ParseConfig::chatml(thinking, prompt_opens),

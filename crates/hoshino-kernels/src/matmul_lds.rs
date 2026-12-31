@@ -104,7 +104,11 @@ fn store_row(
         #[unroll]
         for l in 0..16usize {
             let byte = byte_at(w, qs + kk0 + l);
-            let q = if half == 0usize { byte & 0xFu32 } else { byte >> 4u32 };
+            let q = if half == 0usize {
+                byte & 0xFu32
+            } else {
+                byte >> 4u32
+            };
             ws_sm[(kk0 + l) * BN + row] = dl * f32::cast_from(q) - ml;
         }
     } else {
@@ -121,7 +125,11 @@ fn store_row(
         for l in 0..16usize {
             let k = kk0 + l;
             let byte = byte_at(w, qs + k);
-            let low = if half == 0usize { byte & 0xFu32 } else { byte >> 4u32 };
+            let low = if half == 0usize {
+                byte & 0xFu32
+            } else {
+                byte >> 4u32
+            };
             let high = (byte_at(w, qh + k) >> u32::cast_from(bit)) & 1u32;
             ws_sm[k * BN + row] = dl * f32::cast_from(low + high * 16u32) - ml;
         }
@@ -176,7 +184,11 @@ fn matmul_q_lds(
     if out_row < out_dim {
         let blocks = in_dim / 256usize;
         let steps = in_dim / BK;
-        let row_stride = if kind == Q8_0 { blocks * 272usize } else { blocks * block_bytes };
+        let row_stride = if kind == Q8_0 {
+            blocks * 272usize
+        } else {
+            blocks * block_bytes
+        };
         let row_base = out_row * row_stride;
         let mut as_sm = Shared::<[f32]>::new_slice(BK * BM);
         let mut ws_sm = Shared::<[f32]>::new_slice(BK * BN);

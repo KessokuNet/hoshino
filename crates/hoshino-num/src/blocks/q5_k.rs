@@ -99,8 +99,7 @@ pub fn dot_q5k_chunk(
         let qw = w[qbase + k];
         let qh = w[qhbase + k];
         let lo = (qw & 0x0F0F0F0Fu32) | (((qh >> sh_lo) & 0x01010101u32) << 4u32);
-        let hi = ((qw >> 4u32) & 0x0F0F0F0Fu32)
-            | (((qh >> sh_hi) & 0x01010101u32) << 4u32);
+        let hi = ((qw >> 4u32) & 0x0F0F0F0Fu32) | (((qh >> sh_hi) & 0x01010101u32) << 4u32);
         let yw0 = i32::cast_from(y[ybase + k]);
         let yw1 = i32::cast_from(y[ybase + 8usize + k]);
         qsum0 = dp4a(i32::cast_from(lo), yw0, qsum0);
@@ -109,9 +108,11 @@ pub fn dot_q5k_chunk(
         ysum1 = dp4a(yw1, 0x01010101i32, ysum1);
     }
 
-    let a0 = ys[yb] * (d * f32::cast_from(sc0) * f32::cast_from(qsum0)
-        - dmin * f32::cast_from(m0) * f32::cast_from(ysum0));
-    let a1 = ys[yb + 1usize] * (d * f32::cast_from(sc1) * f32::cast_from(qsum1)
-        - dmin * f32::cast_from(m1) * f32::cast_from(ysum1));
+    let a0 = ys[yb]
+        * (d * f32::cast_from(sc0) * f32::cast_from(qsum0)
+            - dmin * f32::cast_from(m0) * f32::cast_from(ysum0));
+    let a1 = ys[yb + 1usize]
+        * (d * f32::cast_from(sc1) * f32::cast_from(qsum1)
+            - dmin * f32::cast_from(m1) * f32::cast_from(ysum1));
     a0 + a1
 }

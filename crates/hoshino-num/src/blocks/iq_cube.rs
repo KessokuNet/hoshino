@@ -227,8 +227,8 @@ pub fn iq3_xxs_chunk(
             } else {
                 1.0f32
             };
-            acc += f32::cast_from(b1) * s1 * q8_f32(v0, e)
-                + f32::cast_from(b2) * s2 * q8_f32(v1, e);
+            acc +=
+                f32::cast_from(b1) * s1 * q8_f32(v0, e) + f32::cast_from(b2) * s2 * q8_f32(v1, e);
         }
     }
     ys[xbase / 32usize] * db * acc
@@ -284,8 +284,8 @@ pub fn iq3_s_chunk(
             } else {
                 1.0f32
             };
-            acc += f32::cast_from(b1) * s1 * q8_f32(v0, e)
-                + f32::cast_from(b2) * s2 * q8_f32(v1, e);
+            acc +=
+                f32::cast_from(b1) * s1 * q8_f32(v0, e) + f32::cast_from(b2) * s2 * q8_f32(v1, e);
         }
     }
     ys[xbase / 32usize] * db * acc
@@ -344,15 +344,7 @@ pub fn iq1_s_chunk(
 }
 
 #[cube]
-fn iq1_m_8(
-    idx: usize,
-    dl: f32,
-    delta: f32,
-    grid: &[u32],
-    y: &[u32],
-    yb: usize,
-    l: usize,
-) -> f32 {
+fn iq1_m_8(idx: usize, dl: f32, delta: f32, grid: &[u32], y: &[u32], yb: usize, l: usize) -> f32 {
     let lo = grid[idx * 2usize];
     let hi = grid[idx * 2usize + 1usize];
     let v0 = y[yb + l * 2usize];
@@ -409,11 +401,7 @@ pub fn iq1_m_chunk(
     } else {
         sc3
     };
-    let sh = if chunk % 2usize == 0usize {
-        0u32
-    } else {
-        6u32
-    };
+    let sh = if chunk % 2usize == 0usize { 0u32 } else { 6u32 };
     let dl1 = d * (2.0f32 * f32::cast_from((sc >> sh) & 7u32) + 1.0f32);
     let dl2 = d * (2.0f32 * f32::cast_from((sc >> (sh + 3u32)) & 7u32) + 1.0f32);
     let qw = word_at(w, base + chunk * 4usize);
@@ -424,10 +412,26 @@ pub fn iq1_m_chunk(
     let idx1 = usize::cast_from(((qw >> 8u32) & 0xFFu32) | ((h0 << 4u32) & 0x700u32));
     let idx2 = usize::cast_from(((qw >> 16u32) & 0xFFu32) | ((h1 << 8u32) & 0x700u32));
     let idx3 = usize::cast_from((qw >> 24u32) | ((h1 << 4u32) & 0x700u32));
-    let d0 = if (h0 & 0x08u32) != 0u32 { -0.125f32 } else { 0.125f32 };
-    let d1 = if (h0 & 0x80u32) != 0u32 { -0.125f32 } else { 0.125f32 };
-    let d2 = if (h1 & 0x08u32) != 0u32 { -0.125f32 } else { 0.125f32 };
-    let d3 = if (h1 & 0x80u32) != 0u32 { -0.125f32 } else { 0.125f32 };
+    let d0 = if (h0 & 0x08u32) != 0u32 {
+        -0.125f32
+    } else {
+        0.125f32
+    };
+    let d1 = if (h0 & 0x80u32) != 0u32 {
+        -0.125f32
+    } else {
+        0.125f32
+    };
+    let d2 = if (h1 & 0x08u32) != 0u32 {
+        -0.125f32
+    } else {
+        0.125f32
+    };
+    let d3 = if (h1 & 0x80u32) != 0u32 {
+        -0.125f32
+    } else {
+        0.125f32
+    };
     let yb = xbase / 4usize;
     let acc = iq1_m_8(idx0, dl1, d0, grid, y, yb, 0usize)
         + iq1_m_8(idx1, dl1, d1, grid, y, yb, 1usize)
@@ -525,14 +529,10 @@ fn dot8_i32x4(
 ) -> (i32, i32, i32, i32) {
     let cw0 = pack_i8x4(c0, c1, c2, c3);
     let cw1 = pack_i8x4(c4, c5, c6, c7);
-    let s0 = dp4a(cw0, i32::cast_from(y[a0]), 0i32)
-        + dp4a(cw1, i32::cast_from(y[b0]), 0i32);
-    let s1 = dp4a(cw0, i32::cast_from(y[a1]), 0i32)
-        + dp4a(cw1, i32::cast_from(y[b1]), 0i32);
-    let s2 = dp4a(cw0, i32::cast_from(y[a2]), 0i32)
-        + dp4a(cw1, i32::cast_from(y[b2]), 0i32);
-    let s3 = dp4a(cw0, i32::cast_from(y[a3]), 0i32)
-        + dp4a(cw1, i32::cast_from(y[b3]), 0i32);
+    let s0 = dp4a(cw0, i32::cast_from(y[a0]), 0i32) + dp4a(cw1, i32::cast_from(y[b0]), 0i32);
+    let s1 = dp4a(cw0, i32::cast_from(y[a1]), 0i32) + dp4a(cw1, i32::cast_from(y[b1]), 0i32);
+    let s2 = dp4a(cw0, i32::cast_from(y[a2]), 0i32) + dp4a(cw1, i32::cast_from(y[b2]), 0i32);
+    let s3 = dp4a(cw0, i32::cast_from(y[a3]), 0i32) + dp4a(cw1, i32::cast_from(y[b3]), 0i32);
     (s0, s1, s2, s3)
 }
 
@@ -997,11 +997,7 @@ pub fn iq1_m_chunk4(
     } else {
         sc3
     };
-    let sh = if chunk % 2usize == 0usize {
-        0u32
-    } else {
-        6u32
-    };
+    let sh = if chunk % 2usize == 0usize { 0u32 } else { 6u32 };
     let dl1 = d * (2.0f32 * f32::cast_from((sc >> sh) & 7u32) + 1.0f32);
     let dl2 = d * (2.0f32 * f32::cast_from((sc >> (sh + 3u32)) & 7u32) + 1.0f32);
     let m0 = dl1 * 0.125f32;

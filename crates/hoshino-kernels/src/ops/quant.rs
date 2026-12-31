@@ -81,14 +81,7 @@ fn dequant_q8_kernel(y: &[u32], ys: &[f32], out: &mut [f32], n: usize) {
 }
 
 #[cube(launch)]
-fn matvec_q4k(
-    w: &[u32],
-    y: &[u32],
-    ys: &[f32],
-    out: &mut [f32],
-    out_dim: usize,
-    in_dim: usize,
-) {
+fn matvec_q4k(w: &[u32], y: &[u32], ys: &[f32], out: &mut [f32], out_dim: usize, in_dim: usize) {
     let tid = UNIT_POS_X as usize;
     let lane = tid % 64usize;
     let plane = tid / 64usize;
@@ -123,14 +116,7 @@ fn matvec_q4k(
 }
 
 #[cube(launch)]
-fn matvec_q5k(
-    w: &[u32],
-    y: &[u32],
-    ys: &[f32],
-    out: &mut [f32],
-    out_dim: usize,
-    in_dim: usize,
-) {
+fn matvec_q5k(w: &[u32], y: &[u32], ys: &[f32], out: &mut [f32], out_dim: usize, in_dim: usize) {
     let tid = UNIT_POS_X as usize;
     let lane = tid % 64usize;
     let plane = tid / 64usize;
@@ -165,14 +151,7 @@ fn matvec_q5k(
 }
 
 #[cube(launch)]
-fn matvec_q6k(
-    w: &[u32],
-    y: &[u32],
-    ys: &[f32],
-    out: &mut [f32],
-    out_dim: usize,
-    in_dim: usize,
-) {
+fn matvec_q6k(w: &[u32], y: &[u32], ys: &[f32], out: &mut [f32], out_dim: usize, in_dim: usize) {
     let tid = UNIT_POS_X as usize;
     let lane = tid % 64usize;
     let plane = tid / 64usize;

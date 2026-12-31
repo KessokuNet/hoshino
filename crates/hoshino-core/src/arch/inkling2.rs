@@ -77,8 +77,9 @@ impl Hparams {
             .ok_or_else(|| bad("inkling2_loop.attention.head_count"))?;
         let n_head_kv = metadata_u32_array(metadata, "inkling2_loop.attention.head_count_kv")
             .ok_or_else(|| bad("inkling2_loop.attention.head_count_kv"))?;
-        let is_swa = metadata_bool_array(metadata, "inkling2_loop.attention.sliding_window_pattern")
-            .ok_or_else(|| bad("inkling2_loop.attention.sliding_window_pattern"))?;
+        let is_swa =
+            metadata_bool_array(metadata, "inkling2_loop.attention.sliding_window_pattern")
+                .ok_or_else(|| bad("inkling2_loop.attention.sliding_window_pattern"))?;
         if n_head.len() != n_layer || n_head_kv.len() != n_layer || is_swa.len() != n_layer {
             return Err(format!(
                 "inkling2: per-layer arrays cover {} / {} / {} layers, the file has {n_layer}",
@@ -95,8 +96,7 @@ impl Hparams {
                 .ok_or_else(|| bad("inkling2_loop.expert_feed_forward_length"))?
                 as usize,
             n_expert: metadata_u64(metadata, "inkling2_loop.expert_count")
-                .ok_or_else(|| bad("inkling2_loop.expert_count"))?
-                as usize,
+                .ok_or_else(|| bad("inkling2_loop.expert_count"))? as usize,
             n_expert_used: metadata_u64(metadata, "inkling2_loop.expert_used_count")
                 .ok_or_else(|| bad("inkling2_loop.expert_used_count"))?
                 as usize,
@@ -137,11 +137,8 @@ impl Hparams {
                 .ok_or_else(|| bad("inkling2_loop.attention.log_scale_alpha"))?,
             situ_beta: metadata_f32(metadata, "inkling2_loop.activation.situ_beta")
                 .ok_or_else(|| bad("inkling2_loop.activation.situ_beta"))?,
-            situ_linear_beta: metadata_f32(
-                metadata,
-                "inkling2_loop.activation.situ_linear_beta",
-            )
-            .ok_or_else(|| bad("inkling2_loop.activation.situ_linear_beta"))?,
+            situ_linear_beta: metadata_f32(metadata, "inkling2_loop.activation.situ_linear_beta")
+                .ok_or_else(|| bad("inkling2_loop.activation.situ_linear_beta"))?,
             expert_weights_scale: metadata_f32(metadata, "inkling2_loop.expert_weights_scale")
                 .unwrap_or(1.0),
             f_final_logit_softcapping: metadata_f32(
@@ -152,7 +149,8 @@ impl Hparams {
             n_vocab: metadata_u64(metadata, "inkling2_loop.vocab_size")
                 .ok_or_else(|| bad("inkling2_loop.vocab_size"))? as usize,
             n_vocab_unpadded: metadata_u64(metadata, "inkling2_loop.vocab_size_unpadded")
-                .ok_or_else(|| bad("inkling2_loop.vocab_size_unpadded"))? as usize,
+                .ok_or_else(|| bad("inkling2_loop.vocab_size_unpadded"))?
+                as usize,
             loop_start: metadata_u64(metadata, "inkling2_loop.loop.start")
                 .ok_or_else(|| bad("inkling2_loop.loop.start"))? as usize,
             loop_end: metadata_u64(metadata, "inkling2_loop.loop.end")
@@ -160,7 +158,8 @@ impl Hparams {
             loop_count: metadata_u64(metadata, "inkling2_loop.loop.count")
                 .ok_or_else(|| bad("inkling2_loop.loop.count"))? as usize,
             loop_gate_rank: metadata_u64(metadata, "inkling2_loop.loop.gate_rank")
-                .ok_or_else(|| bad("inkling2_loop.loop.gate_rank"))? as usize,
+                .ok_or_else(|| bad("inkling2_loop.loop.gate_rank"))?
+                as usize,
         };
         hp.validate()?;
         Ok(hp)
@@ -208,7 +207,9 @@ impl Hparams {
             self.situ_linear_beta,
         ] {
             if !value.is_finite() || value <= 0.0 {
-                return Err("inkling2: normalization and scaling constants must be positive".into());
+                return Err(
+                    "inkling2: normalization and scaling constants must be positive".into(),
+                );
             }
         }
         if !self.f_log_scale_alpha.is_finite() || self.f_log_scale_alpha < 0.0 {
@@ -262,15 +263,27 @@ impl Hparams {
     pub fn schedule(&self) -> Vec<Visit> {
         let mut out = Vec::with_capacity(self.n_visit());
         for phys in 0..self.loop_start {
-            out.push(Visit { slot: phys, phys, pass: 0 });
+            out.push(Visit {
+                slot: phys,
+                phys,
+                pass: 0,
+            });
         }
         for pass in 0..self.loop_count {
             for phys in self.loop_start..self.loop_end {
-                out.push(Visit { slot: self.core_slot(phys, pass), phys, pass });
+                out.push(Visit {
+                    slot: self.core_slot(phys, pass),
+                    phys,
+                    pass,
+                });
             }
         }
         for phys in self.loop_end..self.n_layer {
-            out.push(Visit { slot: phys, phys, pass: 0 });
+            out.push(Visit {
+                slot: phys,
+                phys,
+                pass: 0,
+            });
         }
         out
     }

@@ -29,13 +29,7 @@ const QHE: usize = 104;
 
 /// One 32-weight slice of a U81_1 block. The two pad bytes are not read.
 #[cube]
-pub fn u81_slice_dot(
-    w: &[u32],
-    base: usize,
-    si: usize,
-    y: &[u32],
-    xbase: usize,
-) -> f32 {
+pub fn u81_slice_dot(w: &[u32], base: usize, si: usize, y: &[u32], xbase: usize) -> f32 {
     let d = f16_word_at(w, base);
     let a = ternary_part_dot(w, base, 2usize, 4usize, si, y, xbase);
     let b = ternary_part_dot(w, base, 52usize, 28usize, si, y, xbase);

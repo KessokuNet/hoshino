@@ -73,13 +73,7 @@ fn p5_bits3(h0: u32, h1: u32, bit: u32) -> u32 {
 
 /// One 32-weight slice of a P5_1 block. The scale sits at byte 38.
 #[cube]
-pub fn p5_slice_dot(
-    w: &[u32],
-    base: usize,
-    si: usize,
-    y: &[u32],
-    xbase: usize,
-) -> f32 {
+pub fn p5_slice_dot(w: &[u32], base: usize, si: usize, y: &[u32], xbase: usize) -> f32 {
     let d = f16_word_at(w, base + 38usize);
     let a_word = word_at(w, base + si * 8usize);
     let b_word = word_at(w, base + si * 8usize + 4usize);

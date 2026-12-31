@@ -82,13 +82,7 @@ impl Pq2Slice {
     /// `y` is int8 values in `i32` lanes, `ys` one scale per 32 elements.
     /// `sbase` is that scale's index. The only floating multiply is the
     /// product of the two scales with the integer sum.
-    pub fn dot_q8(
-        &self,
-        y: &[u32],
-        ys: &[f32],
-        xbase: usize,
-        sbase: usize,
-    ) -> f32 {
+    pub fn dot_q8(&self, y: &[u32], ys: &[f32], xbase: usize, sbase: usize) -> f32 {
         let base = (xbase + usize::cast_from(self.off)) / 4usize;
         let acc = pq2_word_dot(self.lo, y, base) + pq2_word_dot(self.hi, y, base + 4usize);
         ys[sbase] * self.d * f32::cast_from(acc)
