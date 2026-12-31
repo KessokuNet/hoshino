@@ -64,6 +64,22 @@ pub trait Backend: burn::backend::Backend {
         unimplemented!("rope_norm runs on the cube backend")
     }
 
+    /// Half-split RoPE (`p` turns with `p + rope_dim/2`), weighted by the model's
+    /// per-pair frequency factors.
+    #[fusion(dtype = x, shape = x)]
+    fn rope_half(
+        x: FloatTensor<Self>,
+        freq: FloatTensor<Self>,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos: usize,
+        theta: f32,
+    ) -> FloatTensor<Self> {
+        let _ = (x, freq, n_heads, head_dim, rope_dim, pos, theta);
+        unimplemented!("rope_half runs on the cube backend")
+    }
+
     /// `out = x * factor` over the first `n` elements.
     #[fusion(dtype = out, shape = out)]
     fn scale_into(
@@ -974,6 +990,28 @@ impl Backend for CubeBackend {
         theta: f32,
     ) -> FloatTensor<Self> {
         Ops::rope_norm(
+            &x.client,
+            &x.handle,
+            &freq.handle,
+            n_heads,
+            head_dim,
+            rope_dim,
+            pos,
+            theta,
+        );
+        x
+    }
+
+    fn rope_half(
+        x: FloatTensor<Self>,
+        freq: FloatTensor<Self>,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos: usize,
+        theta: f32,
+    ) -> FloatTensor<Self> {
+        Ops::rope_half(
             &x.client,
             &x.handle,
             &freq.handle,
@@ -2044,6 +2082,26 @@ pub fn rope_norm(
     theta: f32,
 ) -> Tensor<1> {
     float(Dispatch::rope_norm(
+        x.into_dispatch(),
+        freq.into_dispatch(),
+        n_heads,
+        head_dim,
+        rope_dim,
+        pos,
+        theta,
+    ))
+}
+
+pub fn rope_half(
+    x: Tensor<1>,
+    freq: Tensor<1>,
+    n_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    pos: usize,
+    theta: f32,
+) -> Tensor<1> {
+    float(Dispatch::rope_half(
         x.into_dispatch(),
         freq.into_dispatch(),
         n_heads,

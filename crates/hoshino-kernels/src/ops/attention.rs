@@ -38,6 +38,35 @@ fn rope_apply(
 }
 
 #[cube(launch)]
+fn rope_half_apply(
+    x: &mut [f32],
+    freq: &[f32],
+    n_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    pos: usize,
+    theta: f32,
+) {
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
+    let pairs = rope_dim / 2usize;
+    let total = n_heads * pairs;
+    if i < total {
+        let h = i / pairs;
+        let p = i % pairs;
+        let base = h * head_dim;
+        let angle = f32::cast_from(pos)
+            / (f32::powf(theta, 2.0f32 * f32::cast_from(p) / f32::cast_from(rope_dim)) * freq[p]);
+        let c = f32::cos(angle);
+        let s = f32::sin(angle);
+        let x0 = x[base + p];
+        let x1 = x[base + p + pairs];
+        x[base + p] = x0 * c - x1 * s;
+        x[base + p + pairs] = x0 * s + x1 * c;
+    }
+}
+
+#[cube(launch)]
 fn rope_apply_batch(
     x: &mut [f32],
     n_heads: usize,
@@ -572,6 +601,32 @@ fn attn_gate_batch(
 }
 
 impl super::Ops {
+    /// Half-split RoPE: element `p` turns with `p + rope_dim/2`, divided by `freq[p]`.
+    pub fn rope_half(
+        client: &Client,
+        x: &Handle,
+        freq: &Handle,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos: usize,
+        theta: f32,
+    ) {
+        let (count, block) = grid(n_heads * (rope_dim / 2));
+        rope_half_apply::launch(
+            client,
+            count,
+            block,
+            arg(x, n_heads * head_dim),
+            arg(freq, rope_dim / 2),
+            n_heads,
+            head_dim,
+            rope_dim,
+            pos,
+            theta,
+        );
+    }
+
     pub fn rope_apply(
         client: &Client,
         x: &Handle,
