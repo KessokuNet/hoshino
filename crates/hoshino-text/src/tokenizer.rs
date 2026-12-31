@@ -61,6 +61,19 @@ impl PromptTokenizer {
             .unwrap_or_default()
     }
 
+    /// The text one id stands for. The vocabulary entry is byte-level
+    /// (`Ġhello`), so the decoder is asked first; a token that decodes to
+    /// nothing (an incomplete byte sequence, a control token) falls back to
+    /// its stored spelling.
+    pub fn token_text(&self, id: u32) -> String {
+        let decoded = self.decode(&[id]);
+        if decoded.is_empty() {
+            self.tokenizer.id_to_token(id).unwrap_or_default()
+        } else {
+            decoded
+        }
+    }
+
     pub fn bos_token(&self) -> String {
         self.tokenizer.id_to_token(self.bos_id).unwrap_or_default()
     }

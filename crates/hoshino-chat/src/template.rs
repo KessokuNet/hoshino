@@ -70,6 +70,9 @@ pub const DEFAULT_CHAT_TEMPLATE: &str = "{% for message in messages %}{{ bos_tok
 /// A parsed GGUF chat template.
 pub struct ChatTemplate {
     inner: HfTemplate,
+    /// The jinja source the template was built from. `/props` has to hand it
+    /// to a client verbatim, and a compiled template cannot be printed back.
+    source: String,
 }
 
 impl ChatTemplate {
@@ -84,8 +87,13 @@ impl ChatTemplate {
 
     pub fn new(source: String) -> Result<Self, String> {
         HfTemplate::from_str(&source)
-            .map(|t| Self { inner: t })
+            .map(|inner| Self { inner, source })
             .map_err(|e| format!("chat template does not parse: {e}"))
+    }
+
+    /// The jinja source, as it was read from the GGUF.
+    pub fn source(&self) -> &str {
+        &self.source
     }
 
     /// Render `messages` into the model's prompt text.
