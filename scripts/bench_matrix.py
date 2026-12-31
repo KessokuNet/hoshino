@@ -71,6 +71,9 @@ PARITY_DEFAULTS = {
 # than two kernels flipping a flat coin. At greedy, a token llama emits at
 # logprob >= -1.0 had >= 37% probability, so anything else taking it is a bug.
 TIE_CONFIDENCE = -1.0
+# How far below its own choice hoshino may rate llama's token before the split
+# counts as a real distribution disagreement rather than tie-breaking, in nats.
+LOG_RATIO_TIE = -1.0
 PARITY_SKIP = "skip: "
 
 
@@ -350,12 +353,28 @@ def completion_text(
     choice = choices[0]
     entries: list[dict] = []
     detail = choice.get("logprobs")
-    if isinstance(detail, dict):
-        for item in detail.get("content") or []:
+    if isinstance(detail, dict) and isinstance(detail.get("content"), list):
+        # Chat-style: one object per token.
+        for item in detail["content"]:
             if isinstance(item, dict) and "logprob" in item:
                 entries.append(
                     {"token": str(item.get("token") or ""), "logprob": float(item["logprob"])}
                 )
+    elif isinstance(detail, dict):
+        # Completions-style, what both engines send here: parallel arrays with
+        # the alternatives per position keyed by their decoded text.
+        toks = detail.get("tokens") or []
+        levels = detail.get("token_logprobs") or []
+        tops = detail.get("top_logprobs") or []
+        for i, tok in enumerate(toks):
+            best = tops[i] if i < len(tops) and isinstance(tops[i], dict) else {}
+            entries.append(
+                {
+                    "token": str(tok),
+                    "logprob": float(levels[i]) if i < len(levels) else None,
+                    "top": {str(k): float(v) for k, v in best.items()},
+                }
+            )
     return {
         "text": str(choice.get("text") or ""),
         "probs": entries,
@@ -409,6 +428,46 @@ def common_prefix(a: str, b: str) -> int:
     return idx
 
 
+def first_token_divergence(hoshino: dict, llama: dict) -> int | None:
+    """Index of the first position where the two engines picked a different
+    token, or None when the token lists agree as far as both go."""
+    a, b = hoshino["probs"], llama["probs"]
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x["token"] != y["token"]:
+            return i
+    if len(a) != len(b):
+        return min(len(a), len(b))
+    return None
+
+
+def cross_opinion(hoshino: dict, llama: dict, index: int | None) -> dict:
+    """How each engine rates the other's answer at one position.
+
+    `hoshino_for_llama` is the interesting one: hoshino's own log-probability
+    for the token llama chose. When it sits in hoshino's top-N, hoshino's
+    distribution still covers llama's answer and the split is tie-breaking;
+    when nothing of llama's choice shows up in hoshino's shortlist, the two
+    distributions genuinely disagree.
+    """
+    if index is None:
+        return {}
+    h = hoshino["probs"][index] if index < len(hoshino["probs"]) else None
+    l = llama["probs"][index] if index < len(llama["probs"]) else None
+    if h is None or l is None:
+        return {}
+    h_top = h.get("top") or {}
+    l_top = l.get("top") or {}
+    return {
+        "cross_index": index,
+        "hoshino_token": h["token"],
+        "llama_token": l["token"],
+        "hoshino_self": h.get("logprob"),
+        "llama_self": l.get("logprob"),
+        "hoshino_for_llama": h_top.get(l["token"]),
+        "llama_for_hoshino": l_top.get(h["token"]),
+    }
+
+
 def compare_texts(hoshino: dict, llama: dict) -> dict:
     hoshino_text = hoshino["text"]
     llama_text = llama["text"]
@@ -440,6 +499,7 @@ def compare_texts(hoshino: dict, llama: dict) -> dict:
         "diverge_at": None if exact else matched,
         "confidence": confidence,
         "verdict": verdict,
+        **({"token_div": None} if exact else cross_opinion(hoshino, llama, first_token_divergence(hoshino, llama))),
     }
 
 
@@ -606,7 +666,7 @@ def run_parity(
 
         url, proc = boot_hoshino(model, defaults, args, settings)
         try:
-            measured = run_engine_cases(url, model_id, settings, False)
+            measured = run_engine_cases(url, model_id, settings, True)
         finally:
             if not args.keep_servers:
                 stop_server(proc)
@@ -641,6 +701,17 @@ def run_parity(
                 # this model's numeric resolution, not a defect.
                 if entry["diverge_at"] is None or entry["diverge_at"] >= bound["diverge_at"]:
                     entry["verdict"] = "tie"
+            # Cross-opinion settles the cases text alone cannot: compare
+            # hoshino's probability for llama's token against its own choice. A
+            # gap under one nat means hoshino had both continuations near the
+            # top and the split is tie-breaking, not a defect.
+            cross = entry.get("hoshino_for_llama")
+            own = entry.get("hoshino_self")
+            ratio = None if cross is None or own is None else cross - own
+            entry["log_ratio"] = ratio
+            if entry["verdict"] == "BUG" and ratio is not None and ratio >= LOG_RATIO_TIE:
+                entry["verdict"] = "tie"
+                entry["cross_note"] = "hoshino rates llama's token within one nat"
             results.append(entry)
             conf = entry.get("confidence")
             if entry["verdict"] in ("LENGTH", "exact"):
@@ -648,6 +719,8 @@ def run_parity(
             else:
                 status = f"{entry['verdict']} at {entry['diverge_at']} ({entry['matched']}/{entry['span']} chars"
                 status += ")" if conf is None else f", llama lp={conf:.2f})"
+            if ratio is not None:
+                status += f" log-ratio={ratio:+.2f}"
             print(f"  parity {name}: {status}", file=sys.stderr, flush=True)
     except (ValueError, TimeoutError) as exc:
         return results, str(exc)
@@ -655,16 +728,26 @@ def run_parity(
 
 
 def print_parity_table(rows: list[dict], show_text: bool = False) -> None:
-    headers = ["model", "case", "verdict", "matched", "llama lp", "first diff", "llama self"]
+    headers = [
+        "model",
+        "case",
+        "verdict",
+        "matched",
+        "llama lp",
+        "log-ratio",
+        "first diff",
+        "llama self",
+    ]
     table = [headers]
     for row in rows:
         for case in row["parity"]:
             if case.get("error"):
                 table.append(
-                    [row["name"], case["case"], "err", "-", "-", "-", case["error"][:60]]
+                    [row["name"], case["case"], "err", "-", "-", "-", "-", case["error"][:60]]
                 )
                 continue
             conf = case.get("confidence")
+            ratio = case.get("log_ratio")
             stable = case.get("llama_stable")
             if stable is None:
                 self_note = "-"
@@ -679,6 +762,7 @@ def print_parity_table(rows: list[dict], show_text: bool = False) -> None:
                     case.get("verdict", "?"),
                     f"{case['matched']}/{case['span']}",
                     "-" if conf is None else f"{conf:.2f}",
+                    "-" if ratio is None else f"{ratio:+.2f}",
                     "-" if case.get("exact") else str(case.get("diverge_at")),
                     self_note,
                 ]
@@ -695,7 +779,9 @@ def print_parity_table(rows: list[dict], show_text: bool = False) -> None:
         "\nverdicts: exact = same text; TOKENS = the prompt itself tokenized differently; "
         "LENGTH = one engine stopped where the other kept going; "
         "BUG = diverged where llama's two builds agree and llama was confident; "
-        "tie = diverged where llama's own CPU build does too, or where its logprob was flat"
+        "tie = diverged where llama's own CPU build does too, or where its logprob was flat. "
+        "log-ratio = hoshino's logprob for the token llama chose minus its own choice's, in nats; "
+        "near 0 means both sat on top of hoshino's distribution"
     )
     if show_text:
         for row in rows:
@@ -707,6 +793,14 @@ def print_parity_table(rows: list[dict], show_text: bool = False) -> None:
                 print(f"  llama    : {case['llama_text']!r}")
                 if case.get("llama_cpu_text") is not None:
                     print(f"  llama cpu: {case['llama_cpu_text']!r}")
+                if case.get("hoshino_for_llama") is not None:
+                    print(
+                        "  at token "
+                        f"{case['cross_index']}: hoshino {case['hoshino_token']!r} "
+                        f"(lp {case['hoshino_self']}), llama {case['llama_token']!r} "
+                        f"(lp {case['llama_self']}); hoshino rates llama's token "
+                        f"{case['hoshino_for_llama']}"
+                    )
 
 
 def average(reports: list[dict]) -> dict:
