@@ -126,6 +126,8 @@ into a device slab batch by batch (`stage_slab`), about 4.3 GB per prefill at
 the ~5 GB/s cubecl write path, roughly 0.86 s. Staging and GEMM cannot overlap
 because both land on that one wgpu queue, and cubecl does not expose a second
 one, so double-buffering or a background copy thread only adds contention.
+`docs/hardware.md` covers the large-BAR setting that removes the staging bounce
+under this copy.
 
 That bound is why the cheap-looking levers measured flat or worse, each in its
 own experiment: a device-side top-k instead of a host readback, one grouped

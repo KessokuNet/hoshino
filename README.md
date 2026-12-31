@@ -82,6 +82,15 @@ turns the Qwen think span on or off, and `reasoning_budget` or
 `thinking_budget` caps it by forcing `</think>`. A closed span comes back as
 `reasoning_content` with the answer in `content`.
 
+## Hardware
+
+`docs/hardware.md` covers the two settings that decide throughput on a GCN
+card: VRAM headroom, and a large BAR so expert uploads land in VRAM instead of
+through a staging buffer. The second one normally needs Above 4G Decoding plus
+`amdgpu.rebar=1`; the doc has the commands and what the aperture does not fix.
+Work that changes how hoshino spends its time is written up in
+`docs/profiling.md`.
+
 ## Service units
 
 `systemd/hoshino.service` runs the CLI headless; `systemd/hoshino-serve.service`
