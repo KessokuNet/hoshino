@@ -29,6 +29,25 @@ So: GGUF parsing never learns about the Hub, the cache, tokenization or prompt
 rendering; chat templating never reads a GGUF byte itself; a download never
 knows what a tensor is.
 
+## One mechanism per concern
+
+The same rule applies inside `hoshino-core`: state, memory and cache machinery
+is a shared module that every architecture composes, never a per-arch copy.
+When a second architecture needs something the first one grew privately, lift
+it into the shared module in the same change instead of duplicating it.
+
+| module | owns |
+|---|---|
+| `crates/hoshino-core/src/kv.rs` | the paged KV pool: allocation, block spans, slot tables, restore. |
+| `crates/hoshino-core/src/prefix.rs` | prefix snapshots and their store: capture, key, warm entries, RAM/disk budgets. |
+| `crates/hoshino-core/src/stepped.rs` | what a resident state holds, so the next prompt can be recognised as a continuation of it. |
+| `crates/hoshino-core/src/resident.rs` | keeping a loaded model's weights and state alive across requests. |
+
+An architecture implements what is genuinely its own — projections, attention,
+router, head — and calls the shared mechanism for the rest. A parameter that
+two architectures need (`cpu_expert_layers`, prefix directory, context length)
+travels through `TrunkConfig`, not through a new per-arch field.
+
 ## Layout
 
 - Workspace crates live under `crates/hoshino-*`. Model architectures are
