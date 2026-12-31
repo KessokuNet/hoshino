@@ -69,9 +69,50 @@ fn host_weights(kind: u32, packed: &[u8], in_dim: usize) -> Vec<f32> {
     w
 }
 
+/// One-hot activations against real weights: `got[0]` is the weight at that k,
+/// so a staging bug shows which k it is.
+fn per_k_kind(kind: u32, packed: &[u8], host: &[f32]) {
+    let device = backend::vulkan_device();
+    let w_dev = backend::upload_bytes(&device, packed);
+    let mut bad = 0usize;
+    let mut per_si = [0usize; 8];
+    for k0 in 0..IN {
+        let x: Vec<f32> = (0..M * IN)
+            .map(|i| if i % IN == k0 { 1.0 } else { 0.0 })
+            .collect();
+        let x_dev = backend::upload_f32(&device, &x);
+        let y = backend::alloc_f32(&device, M * IN);
+        let ys = backend::alloc_f32(&device, M * IN / 32);
+        backend::quantize_q8(x_dev, y.clone(), ys.clone(), M * IN);
+        let out = backend::alloc_f32(&device, M * OUT);
+        backend::matmul_mm_lds(
+            kind,
+            w_dev.clone(),
+            packed.len() / 4,
+            y,
+            ys,
+            out.clone(),
+            OUT,
+            IN,
+            M,
+        );
+        let got = backend::read_f32(&out, M * OUT).expect("read");
+        let w = host[k0];
+        if (got[0] - w).abs() > 1e-3 * w.abs().max(1.0) {
+            if bad < 16 {
+                println!("kind {kind} k {k0}: got {:.4} want {:.4}", got[0], w);
+            }
+            bad += 1;
+            per_si[(k0 % 256usize) / 32usize] += 1;
+        }
+    }
+    println!("kind {kind} per-k bad {bad}/{IN} {per_si:?}");
+}
+
 fn check(kind: u32, block_bytes: usize) {
     let packed = pack(kind, block_bytes);
     let host = host_weights(kind, &packed, IN);
+    per_k_kind(kind, &packed, &host);
 
     // Deterministic activations, quantized to q8 on the device exactly as the
     // model path does, then read back so the reference dots the same values.
@@ -197,11 +238,59 @@ fn check(kind: u32, block_bytes: usize) {
 }
 
 fn main() {
+    per_k_probe();
     ones_probe();
     check(8, 34);
     check(12, 144);
     check(13, 176);
     println!("mm lds matches the reference");
+}
+
+/// One nonzero activation per k, all-ones weights: the output is the k's own
+/// contribution, so a staging bug shows which k it is.
+fn per_k_probe() {
+    let mut packed = Vec::new();
+    for _r in 0..OUT {
+        for _b in 0..IN / 32 {
+            let mut blk = vec![1u8; 34];
+            blk[0] = 0x00;
+            blk[1] = 0x3C;
+            packed.extend_from_slice(&blk);
+        }
+    }
+    let device = backend::vulkan_device();
+    let w_dev = backend::upload_bytes(&device, &packed);
+    let mut worst = (0.0f64, 0usize);
+    for k0 in 0..IN {
+        let x: Vec<f32> = (0..M * IN)
+            .map(|i| if i % IN == k0 { 1.0 } else { 0.0 })
+            .collect();
+        let x_dev = backend::upload_f32(&device, &x);
+        let y = backend::alloc_f32(&device, M * IN);
+        let ys = backend::alloc_f32(&device, M * IN / 32);
+        backend::quantize_q8(x_dev, y.clone(), ys.clone(), M * IN);
+        let out = backend::alloc_f32(&device, M * OUT);
+        backend::matmul_mm_lds(
+            8,
+            w_dev.clone(),
+            packed.len() / 4,
+            y,
+            ys,
+            out.clone(),
+            OUT,
+            IN,
+            M,
+        );
+        let got = backend::read_f32(&out, M * OUT).expect("read");
+        let e = (got[0] as f64 - 1.0).abs();
+        if e > worst.0 {
+            worst = (e, k0);
+        }
+        if e > 0.02 {
+            println!("k {k0}: got {:.4} (want 1.0)", got[0]);
+        }
+    }
+    println!("per-k worst {:.4} at k {}", worst.0, worst.1);
 }
 
 /// Every weight is exactly 1.0, so the output is the plain activation sum and

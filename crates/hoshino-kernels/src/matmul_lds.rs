@@ -100,16 +100,17 @@ fn store_row(
         let dmin = f16_word_at(w, base + 2usize);
         let dl = d * k4_sc(w, base + 4usize, si);
         let ml = dmin * k4_mn(w, base + 4usize, si);
-        let qs = base + 16usize + si * 16usize;
+        let qb = base + 16usize + (si / 2usize) * 32usize;
         #[unroll]
         for l in 0..16usize {
-            let byte = byte_at(w, qs + kk0 + l);
-            let q = if half == 0usize {
+            let kk = kk0 + l;
+            let byte = byte_at(w, qb + kk);
+            let q = if si % 2usize == 0usize {
                 byte & 0xFu32
             } else {
                 byte >> 4u32
             };
-            ws_sm[(kk0 + l) * BN + row] = dl * f32::cast_from(q) - ml;
+            ws_sm[kk * BN + row] = dl * f32::cast_from(q) - ml;
         }
     } else {
         let base = row_base + block * 176usize;
@@ -117,21 +118,19 @@ fn store_row(
         let dmin = f16_word_at(w, base + 2usize);
         let dl = d * k4_sc(w, base + 4usize, si);
         let ml = dmin * k4_mn(w, base + 4usize, si);
-        let group = si / 2usize;
-        let qh = base + 16usize + group * 32usize;
-        let qs = base + 48usize + group * 32usize;
-        let bit = si % 2usize;
+        let qb = base + 48usize + (si / 2usize) * 32usize;
+        let qhb = base + 16usize;
         #[unroll]
         for l in 0..16usize {
-            let k = kk0 + l;
-            let byte = byte_at(w, qs + k);
-            let low = if half == 0usize {
+            let kk = kk0 + l;
+            let byte = byte_at(w, qb + kk);
+            let low = if si % 2usize == 0usize {
                 byte & 0xFu32
             } else {
                 byte >> 4u32
             };
-            let high = (byte_at(w, qh + k) >> u32::cast_from(bit)) & 1u32;
-            ws_sm[k * BN + row] = dl * f32::cast_from(low + high * 16u32) - ml;
+            let high = (byte_at(w, qhb + kk) >> u32::cast_from(si)) & 1u32;
+            ws_sm[kk * BN + row] = dl * f32::cast_from(low + high * 16u32) - ml;
         }
     }
 }
@@ -158,7 +157,8 @@ fn load_acts(
         let mut v = 0.0f32;
         if t < m {
             let idx = t * in_dim + k0 + kk;
-            v = q8_f32(word_at(y, idx), idx % 4usize) * ys[idx / 32usize];
+            let byte = idx % 4usize;
+            v = q8_f32(word_at(y, idx - byte), byte) * ys[idx / 32usize];
         }
         as_sm[kk * BM + tok] = v;
     }

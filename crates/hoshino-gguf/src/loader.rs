@@ -113,12 +113,74 @@ pub fn open_gguf(path: &Path) -> Result<GgufFile, String> {
         }
     }
     let model = model.expect("a GGUF has at least one shard");
-    Ok(GgufFile {
+    let mut file = GgufFile {
         path: path.to_path_buf(),
         metadata: model.metadata,
         tensors,
         shards,
-    })
+    };
+    for extra in extra_paths() {
+        file.extend(&extra)?;
+    }
+    Ok(file)
+}
+
+/// Companion files named by `HOSHINO_EXTRA_GGUF` (colon-separated).
+///
+/// A main quant can omit the per-layer embeddings, which a vendor then ships
+/// as a separate GGUF whose shard numbering does not relate to the main file;
+/// the two are paired by hand, not by the split naming.
+fn extra_paths() -> Vec<PathBuf> {
+    std::env::var("HOSHINO_EXTRA_GGUF")
+        .map(|v| {
+            v.split(':')
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+impl GgufFile {
+    /// Add the tensors of another GGUF with the same architecture.
+    ///
+    /// Tensors already present win, so a companion file only fills gaps. The
+    /// added file is mapped and appended as one more shard, which keeps every
+    /// tensor offset meaningful for the mapper.
+    pub fn extend(&mut self, path: &Path) -> Result<(), String> {
+        let container = parse(path)?;
+        let section_start = self
+            .shards
+            .last()
+            .map(|s| s.section_start + s.data_len)
+            .unwrap_or(0);
+        let data_len = container.data_len;
+        let mut added = 0usize;
+        for t in &container.tensors {
+            if self.tensors.iter().any(|e| e.name == t.name) {
+                continue;
+            }
+            added += 1;
+            self.tensors.push(TensorInfo {
+                name: t.name.clone(),
+                kind: t.kind,
+                shape: t.shape.clone(),
+                offset: section_start + t.offset,
+                size: t.size,
+            });
+        }
+        let shard_map = map_file(path)?;
+        self.shards.push(Shard {
+            path: path.to_path_buf(),
+            data_offset: container.data_offset,
+            data_len,
+            section_start,
+            map: shard_map.map,
+            file: shard_map.file,
+        });
+        let _ = added;
+        Ok(())
+    }
 }
 
 /// Packed byte count for a tensor, computed from the format table in
