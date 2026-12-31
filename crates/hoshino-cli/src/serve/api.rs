@@ -209,6 +209,56 @@ struct Prepared {
     thinking: bool,
 }
 
+/// OpenAI's pair: `logprobs` turns reporting on, `top_logprobs` says how many
+/// alternatives per token. Both arrive as untyped JSON because clients send
+/// `true`, `1` and `{}` for the flag.
+fn logprobs_top(wanted: Option<&Value>, count: Option<&Value>) -> usize {
+    let on = match wanted {
+        Some(Value::Bool(b)) => *b,
+        Some(v) => !v.is_null(),
+        None => false,
+    };
+    if !on {
+        return 0;
+    }
+    count.and_then(Value::as_u64).unwrap_or(0).min(20) as usize
+}
+
+/// The completions `logprobs` object: parallel arrays over the generated
+/// tokens, with the alternatives per position keyed by their decoded text.
+/// `null` when the request did not ask, which is also what llama.cpp sends.
+fn logprobs_json(
+    logprobs: &[hoshino_core::sample::TokenLogprob],
+    tokenizer: &PromptTokenizer,
+) -> Value {
+    if logprobs.is_empty() {
+        return Value::Null;
+    }
+    let mut tokens = Vec::with_capacity(logprobs.len());
+    let mut probs = Vec::with_capacity(logprobs.len());
+    let mut alts = Vec::with_capacity(logprobs.len());
+    let mut offsets = Vec::with_capacity(logprobs.len());
+    let mut cursor = 0usize;
+    for lp in logprobs {
+        let text = tokenizer.decode(&[lp.token]);
+        offsets.push(cursor);
+        cursor += text.len();
+        tokens.push(Value::String(text));
+        probs.push(json!(lp.logprob));
+        let mut best = serde_json::Map::new();
+        for (tok, p) in &lp.top {
+            best.insert(tokenizer.decode(&[*tok]), json!(p));
+        }
+        alts.push(Value::Object(best));
+    }
+    json!({
+        "tokens": tokens,
+        "token_logprobs": probs,
+        "top_logprobs": alts,
+        "text_offset": offsets,
+    })
+}
+
 fn prepare(
     fields: &SamplingFields,
     max_tokens: usize,
@@ -284,6 +334,7 @@ fn prepare(
             sample,
             reasoning_budget: budget,
             think_end,
+            logprobs_top: 0,
             cancel: None,
         },
         stops,
@@ -291,8 +342,7 @@ fn prepare(
     })
 }
 
-/// `none` closes the think span. The other OpenAI efforts open it. An explicit
-/// `enable_thinking` wins over either.
+/// `none` closes the think span. The other OpenAI efforts open it. An explicit/// `enable_thinking` wins over either.
 fn resolve_thinking(explicit: Option<bool>, effort: Option<&str>) -> Result<bool, ApiError> {
     if let Some(v) = explicit {
         return Ok(v);
@@ -720,7 +770,8 @@ async fn completions(
     };
     let ids = encode(&model, &text)?;
     let max_tokens = req.max_tokens.unwrap_or(64);
-    let prepared = prepare(&req.sampling, max_tokens, &model.tokenizer, false, None)?;
+    let mut prepared = prepare(&req.sampling, max_tokens, &model.tokenizer, false, None)?;
+    prepared.options.logprobs_top = logprobs_top(req.logprobs.as_ref(), req.top_logprobs.as_ref());
     // Completions always stop at the model's eos token even when the client
     // did not send `stop`, matching llama.cpp / infr behavior.
     let mut stops = prepared.stops.clone();
@@ -756,7 +807,7 @@ async fn completions(
             "choices": [{
                 "index": 0,
                 "text": text_out,
-                "logprobs": null,
+                "logprobs": logprobs_json(&out.logprobs, &model.tokenizer),
                 "finish_reason": stop_reason_str(out.stop),
             }],
             "usage": usage(out.prompt_tokens, out.gen_tokens),
@@ -836,6 +887,8 @@ struct Collected {
     stop: StopReason,
     prompt_tokens: usize,
     gen_tokens: usize,
+    /// One entry per generated token when the request asked for logprobs.
+    logprobs: Vec<hoshino_core::sample::TokenLogprob>,
 }
 
 fn assistant_message(out: &Collected) -> Value {
@@ -892,18 +945,14 @@ async fn collect(
                     cancel.store(true, Ordering::Relaxed);
                 }
             }
-            TokenEvent::Done {
-                stop,
-                prompt_tokens,
-                ..
-            } => {
+            TokenEvent::Done(rep) => {
                 let raw = model.tokenizer.decode(&ids);
                 let piece = hoshino_chat::decoded_suffix(parser.raw(), &raw, true);
                 if !piece.is_empty() {
                     parser.push(piece, &mut ignore);
                 }
                 parser.finish(&mut ignore);
-                let stop = if closed { StopReason::Eos } else { stop };
+                let stop = if closed { StopReason::Eos } else { rep.stop_reason };
                 let out = parser.output();
                 let reasoning = thinking.then(|| out.reasoning.clone());
                 return Ok(Collected {
@@ -913,7 +962,8 @@ async fn collect(
                     reasoning,
                     tool_calls: out.tool_calls.clone(),
                     stop,
-                    prompt_tokens,
+                    prompt_tokens: rep.prompt_tokens,
+                    logprobs: rep.logprobs.clone(),
                 });
             }
             TokenEvent::Failed(e) => return Err(ApiError::internal(e)),
@@ -1098,19 +1148,19 @@ fn native_stream(
                         false,
                     )
                 }
-                TokenEvent::Done {
-                    stop,
-                    prompt_tokens,
-                    gen_tokens,
-                } => {
-                    let stop = if closed { StopReason::Eos } else { stop };
+                TokenEvent::Done(rep) => {
+                    let stop = if closed {
+                        StopReason::Eos
+                    } else {
+                        rep.stop_reason
+                    };
                     (
                         Event::default().data(
                             json!({
                                 "done": true,
                                 "stop_reason": stop_reason_str(stop),
-                                "prompt_tokens": prompt_tokens,
-                                "gen_tokens": gen_tokens,
+                                "prompt_tokens": rep.prompt_tokens,
+                                "gen_tokens": rep.gen_tokens,
                             })
                             .to_string(),
                         ),
@@ -1251,8 +1301,12 @@ fn chat_stream(
                             ));
                         }
                     }
-                    TokenEvent::Done { stop, .. } => {
-                        let stop = if closed { StopReason::Eos } else { stop };
+                    TokenEvent::Done(rep) => {
+                        let stop = if closed {
+                            StopReason::Eos
+                        } else {
+                            rep.stop_reason
+                        };
                         let raw = model.tokenizer.decode(&ids);
                         let piece = hoshino_chat::decoded_suffix(parser.raw(), &raw, true);
                         if !piece.is_empty() {
@@ -1417,8 +1471,12 @@ fn text_stream(
                             pending.push_back(text_event(&model.id, &id, created, &content, None));
                         }
                     }
-                    TokenEvent::Done { stop, .. } => {
-                        let stop = if closed { StopReason::Eos } else { stop };
+                    TokenEvent::Done(rep) => {
+                        let stop = if closed {
+                            StopReason::Eos
+                        } else {
+                            rep.stop_reason
+                        };
                         let raw = model.tokenizer.decode(&ids);
                         let piece = hoshino_chat::decoded_suffix(parser.raw(), &raw, true);
                         if !piece.is_empty() {
@@ -1532,11 +1590,12 @@ mod tests {
             _cancel: Arc<AtomicBool>,
         ) -> Result<mpsc::UnboundedReceiver<TokenEvent>, String> {
             let (tx, rx) = mpsc::unbounded_channel();
-            let _ = tx.send(TokenEvent::Done {
-                stop: StopReason::Eos,
+            let _ = tx.send(TokenEvent::Done(hoshino_core::GenReport {
                 prompt_tokens: 1,
                 gen_tokens: 1,
-            });
+                stop_reason: StopReason::Eos,
+                ..hoshino_core::GenReport::cancelled(1)
+            }));
             Ok(rx)
         }
     }
@@ -1797,6 +1856,33 @@ mod tests {
             .filter(|line| *line != "[DONE]")
             .filter_map(|line| serde_json::from_str(line).ok())
             .collect()
+    }
+
+    #[test]
+    fn logprobs_flag_and_count_parse_loosely() {
+        assert_eq!(logprobs_top(None, None), 0);
+        assert_eq!(logprobs_top(Some(&json!(false)), Some(&json!(5))), 0);
+        assert_eq!(logprobs_top(Some(&json!(true)), None), 0);
+        assert_eq!(logprobs_top(Some(&json!(true)), Some(&json!(5))), 5);
+        assert_eq!(logprobs_top(Some(&json!(true)), Some(&json!(99))), 20);
+        assert_eq!(logprobs_top(Some(&Value::Null), Some(&json!(5))), 0);
+    }
+
+    #[test]
+    fn logprobs_json_lists_the_chosen_token_and_alternatives() {
+        let tok = tiny_tok();
+        let lps = vec![hoshino_core::sample::TokenLogprob {
+            token: 1,
+            logprob: -0.5,
+            top: vec![(1, -0.5), (0, -1.5)],
+        }];
+        let v = logprobs_json(&lps, &tok);
+        assert!(v["tokens"][0].is_string());
+        assert_eq!(v["token_logprobs"][0], -0.5);
+        assert_eq!(v["text_offset"][0], 0);
+        let alts = v["top_logprobs"][0].as_object().unwrap();
+        assert_eq!(alts.len(), 2);
+        assert!(logprobs_json(&[], &tok).is_null());
     }
 
     #[tokio::test]

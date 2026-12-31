@@ -30,12 +30,10 @@ pub struct ModelTarget {
 pub enum TokenEvent {
     /// A sampled token id.
     Token(u32),
-    /// The job finished; no more events follow.
-    Done {
-        stop: StopReason,
-        prompt_tokens: usize,
-        gen_tokens: usize,
-    },
+    /// The job finished; no more events follow. The report is the same type every
+    /// architecture returns, so the HTTP layer reads timings, tokens and
+    /// per-token logprobs from one place instead of a copied-out subset.
+    Done(hoshino_core::GenReport),
     /// The engine failed; no more events follow.
     Failed(String),
 }
@@ -75,11 +73,11 @@ impl Engine {
                 let mut active: Option<(String, Box<dyn ModelArch>)> = None;
                 while let Some(mut job) = rx.blocking_recv() {
                     if job.cancel.load(Ordering::Relaxed) {
-                        let _ = job.token_tx.send(TokenEvent::Done {
-                            stop: StopReason::Cancelled,
-                            prompt_tokens: job.prompt_ids.len(),
-                            gen_tokens: 0,
-                        });
+                        let _ = job
+                            .token_tx
+                            .send(TokenEvent::Done(hoshino_core::GenReport::cancelled(
+                                job.prompt_ids.len(),
+                            )));
                         continue;
                     }
                     job.options = job.options.with_cancel(job.cancel.clone());
@@ -97,11 +95,11 @@ impl Engine {
                         }
                     }
                     if job.cancel.load(Ordering::Relaxed) {
-                        let _ = job.token_tx.send(TokenEvent::Done {
-                            stop: StopReason::Cancelled,
-                            prompt_tokens: job.prompt_ids.len(),
-                            gen_tokens: 0,
-                        });
+                        let _ = job
+                            .token_tx
+                            .send(TokenEvent::Done(hoshino_core::GenReport::cancelled(
+                                job.prompt_ids.len(),
+                            )));
                         continue;
                     }
                     let Some((_, arch)) = active.as_mut() else {
@@ -140,11 +138,7 @@ impl Engine {
                         }
                     }
                     let event = match result {
-                        Ok(rep) => TokenEvent::Done {
-                            stop: rep.stop_reason,
-                            prompt_tokens: rep.prompt_tokens,
-                            gen_tokens: rep.gen_tokens,
-                        },
+                        Ok(rep) => TokenEvent::Done(rep),
                         Err(e) => TokenEvent::Failed(e),
                     };
                     let _ = job.token_tx.send(event);
@@ -214,14 +208,10 @@ mod tests {
             )
             .unwrap();
         match rx.recv().await {
-            Some(TokenEvent::Done {
-                stop,
-                prompt_tokens,
-                gen_tokens,
-            }) => {
-                assert_eq!(stop, StopReason::Cancelled);
-                assert_eq!(prompt_tokens, 2);
-                assert_eq!(gen_tokens, 0);
+            Some(TokenEvent::Done(rep)) => {
+                assert_eq!(rep.stop_reason, StopReason::Cancelled);
+                assert_eq!(rep.prompt_tokens, 2);
+                assert_eq!(rep.gen_tokens, 0);
             }
             other => panic!("expected cancelled Done, got {other:?}"),
         }
