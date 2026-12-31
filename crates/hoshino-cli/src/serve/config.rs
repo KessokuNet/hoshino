@@ -13,6 +13,10 @@ pub struct ServeConfig {
     pub ctx: usize,
     /// Bounded request queue: one generation in flight plus this many waiting.
     pub queue: usize,
+    /// How many models may stay resident. A request naming a model that is not
+    /// resident evicts the least recently used one when the cap is reached, so
+    /// the default of one always unloads the previous model.
+    pub slots: usize,
     pub body_limit: usize,
     pub request_timeout: Duration,
     /// Runtime sizing knobs shared with the generate/chat/bench subcommands.
@@ -28,6 +32,7 @@ impl Default for ServeConfig {
             file: None,
             ctx: 2048,
             queue: 2,
+            slots: 1,
             body_limit: 1024 * 1024,
             request_timeout: Duration::from_secs(120),
             runtime: crate::RuntimeArgs::default(),

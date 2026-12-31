@@ -133,6 +133,25 @@ fn quant_matches(file: &str, quant: &str) -> bool {
     stem.split(['-', '.']).any(|seg| seg == q) || stem.ends_with(&format!("-{q}"))
 }
 
+/// The id a file in `repo` is listed under: `owner/name:QUANT`, or the file
+/// stem when the name carries no quantisation tag. The startup model uses this
+/// so its id is the one a client reads from `/v1/models`; a second spelling
+/// would make the same weights load twice.
+pub fn model_id(repo: &str, file: &str) -> String {
+    match model_name(file) {
+        Some(name) => format!("{repo}:{}", name.tag),
+        None => {
+            // A name the listing would filter out (a shard, a projector) still
+            // has to be addressable when it is the model on the command line.
+            let stem = strip_gguf(file).unwrap_or(file);
+            format!(
+                "{repo}:{}",
+                quant_tag(split_shard(stem).0).unwrap_or_else(|| stem.to_string())
+            )
+        }
+    }
+}
+
 /// One GGUF the cache holds, ready to be served.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedModel {
@@ -242,9 +261,7 @@ impl ModelStore {
                 }
                 let filename = match file {
                     RepoFile::Name(name) => name.clone(),
-                    RepoFile::Quant(quant) => {
-                        self.pick_gguf(repo, owner, name, Some(quant))?
-                    }
+                    RepoFile::Quant(quant) => self.pick_gguf(repo, owner, name, Some(quant))?,
                     RepoFile::Auto => self.pick_gguf(repo, owner, name, None)?,
                 };
                 tracing::info!(repo = %repo, file = %filename, offline = self.offline, "resolving model");

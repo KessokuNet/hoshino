@@ -67,14 +67,19 @@ impl Registry {
 
 /// The registry entry for the model named at startup.
 pub fn startup_model(resolved: &ResolvedModel) -> CachedModel {
+    let repo = resolved.repo.clone().unwrap_or_else(|| "local".into());
+    let file = resolved
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| resolved.id.clone());
+    // The id has to be the one the cache listing gives this file, or the same
+    // weights end up resident twice under two spellings.
+    let id = hoshino_hub::model_id(&repo, &file);
     CachedModel {
-        id: resolved.id.clone(),
-        repo: resolved.repo.clone().unwrap_or_else(|| "local".into()),
-        file: resolved
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| resolved.id.clone()),
+        id,
+        repo,
+        file,
         path: resolved.path.clone(),
     }
 }
@@ -85,6 +90,10 @@ pub struct ModelContext {
     pub id: String,
     pub path: PathBuf,
     pub family: String,
+    /// The context window this model runs with: the configured value when one
+    /// was given, else the model's declared `context_length` clamped to
+    /// [`DEFAULT_CTX`].
+    pub ctx: usize,
     pub tokenizer: Arc<PromptTokenizer>,
     pub template: Arc<ChatTemplate>,
     pub eos_token: String,
@@ -92,16 +101,27 @@ pub struct ModelContext {
     pub fim: Option<FimMarkers>,
 }
 
+/// Window used when neither the flag nor the GGUF says anything, and the
+/// ceiling the automatic choice will not cross: the model's declared length is
+/// usually its training window (Qwen3.5 declares 262144), which a card cannot
+/// hold. Ollama's `num_ctx` default is the same number.
+pub const DEFAULT_CTX: usize = 4096;
+
 impl ModelContext {
-    pub fn open(entry: &CachedModel) -> Result<Self, String> {
+    /// Open a model's metadata. `configured` is the server's `--context`; zero
+    /// sizes the window from the model, the way `llama-server -c 0` does.
+    pub fn open(entry: &CachedModel, configured: usize) -> Result<Self, String> {
         let gguf = hoshino_gguf::open_gguf(&entry.path)?;
         let family = hoshino_gguf::metadata_str(&gguf.metadata, "general.architecture")
             .unwrap_or_default()
             .to_string();
+        let ctx = context_window(&gguf, &family, configured);
+        tracing::debug!(model = %entry.id, ctx, configured, "context window");
         Ok(Self {
             id: entry.id.clone(),
             path: entry.path.clone(),
             family,
+            ctx,
             tokenizer: Arc::new(PromptTokenizer::from_gguf(&gguf)?),
             template: Arc::new(ChatTemplate::from_gguf(&gguf)?),
             eos_token: PromptTokenizer::from_gguf(&gguf)
@@ -109,6 +129,22 @@ impl ModelContext {
                 .unwrap_or_default(),
             fim: fim_markers(&gguf),
         })
+    }
+}
+
+/// The window a model runs with: the flag wins, else the model's declared
+/// context clamped to [`DEFAULT_CTX`], else [`DEFAULT_CTX`] itself. A declared
+/// length is only trusted when it is a real number, so a malformed header falls
+/// through instead of loading a zero-token context.
+fn context_window(file: &hoshino_gguf::GgufFile, family: &str, configured: usize) -> usize {
+    if configured > 0 {
+        return configured;
+    }
+    let declared = hoshino_gguf::metadata_u64(&file.metadata, &format!("{family}.context_length"))
+        .unwrap_or(0) as usize;
+    match declared {
+        0 => DEFAULT_CTX,
+        n => n.min(DEFAULT_CTX),
     }
 }
 

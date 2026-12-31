@@ -287,13 +287,18 @@ struct ServeArgs {
     #[arg(long)]
     file: Option<String>,
 
-    /// Maximum context length
-    #[arg(long, default_value_t = 2048)]
+    /// Maximum context length (0 = the model's trained context)
+    #[arg(long, env = "HOSHINO_CONTEXT", default_value_t = 0)]
     context: usize,
 
     /// How many requests may wait for the engine
     #[arg(long, default_value_t = 2)]
     queue: usize,
+
+    /// How many models stay resident; the least recently used one is unloaded
+    /// when a request names a model that does not fit
+    #[arg(long, env = "HOSHINO_SLOTS", default_value_t = 1)]
+    slots: usize,
 
     /// Request body size limit in bytes
     #[arg(long, default_value_t = 1024 * 1024)]
@@ -412,6 +417,7 @@ fn main() {
                 file: args.file,
                 ctx: args.context,
                 queue: args.queue,
+                slots: args.slots,
                 body_limit: args.body_limit,
                 request_timeout: Duration::from_secs(args.timeout_s),
                 runtime: args.runtime,

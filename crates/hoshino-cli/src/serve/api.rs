@@ -1,5 +1,6 @@
 //! HTTP routes: the native `/generate`, OpenAI-compatible
-//! `/v1/chat/completions` and legacy `/v1/completions` (with fill-in-the-middle), plus `/health` and `/v1/models`.
+//! `/v1/chat/completions` and legacy `/v1/completions` (with fill-in-the-middle), the
+//! llama-server lane (`/completion`, `/props`, `/slots`), plus `/health` and `/v1/models`.
 //!
 //! Handlers translate a wire request into prompt ids, submit it to the
 //! [`GenerationHandle`], and turn token ids back into text or SSE chunks.
@@ -13,7 +14,7 @@ use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::Bytes;
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -28,6 +29,7 @@ use tokio::sync::mpsc;
 
 use super::engine::{GenerationHandle, ModelTarget, TokenEvent};
 use super::error::ApiError;
+use super::llama;
 use super::registry::{ModelContext, Registry};
 
 pub struct AppState {
@@ -38,9 +40,14 @@ pub struct AppState {
     /// request for a model reads its GGUF header; later ones reuse it.
     contexts: Mutex<HashMap<String, Arc<ModelContext>>>,
     pub ctx: usize,
+    /// How many models the engine keeps resident; `/props` reports it as
+    /// `total_slots` so a client can see the residency cap.
+    pub slots: usize,
     pub ready: Arc<AtomicBool>,
     /// The model warmed at startup, and where a request that names none goes.
     pub default_model: String,
+    /// The `--context` the server was given; zero means each model's own.
+    pub configured_ctx: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +62,7 @@ impl AppState {
         engine: Arc<dyn GenerationHandle>,
         registry: Arc<Registry>,
         ctx: usize,
+        slots: usize,
         default_model: String,
         ready: Arc<AtomicBool>,
     ) -> Self {
@@ -63,8 +71,10 @@ impl AppState {
             registry,
             contexts: Mutex::new(HashMap::new()),
             ctx,
+            slots,
             ready,
             default_model,
+            configured_ctx: ctx,
         }
     }
 
@@ -90,7 +100,8 @@ impl AppState {
             .await
             .map_err(|e| ApiError::internal(format!("model lookup failed: {e}")))?
             .ok_or_else(|| ApiError::unknown_model(&id))?;
-        let opened = tokio::task::spawn_blocking(move || ModelContext::open(&entry))
+        let configured = self.configured_ctx;
+        let opened = tokio::task::spawn_blocking(move || ModelContext::open(&entry, configured))
             .await
             .map_err(|e| ApiError::internal(format!("model open failed: {e}")))?
             .map_err(ApiError::internal)?;
@@ -114,18 +125,19 @@ impl AppState {
         if max_tokens == 0 {
             return Err(ApiError::invalid("max_tokens must be at least 1"));
         }
-        if prompt_ids.len() + max_tokens > self.ctx {
+        if prompt_ids.len() + max_tokens > model.ctx {
             return Err(ApiError::invalid(format!(
                 "prompt ({} tokens) + max_tokens ({}) exceeds the context window of {}",
                 prompt_ids.len(),
                 max_tokens,
-                self.ctx
+                model.ctx
             )));
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let target = ModelTarget {
             id: model.id.clone(),
             path: model.path.clone(),
+            ctx: model.ctx,
         };
         let rx = self
             .engine
@@ -237,10 +249,7 @@ fn finite(p: f32) -> f32 {
 /// The chat `logprobs` object: one entry per generated token with the
 /// alternatives it beat. Chat uses a per-token array where completions use
 /// parallel arrays, so a client reading either engine sees the same shape.
-fn chat_logprobs_json(
-    tokens: &[hoshino_core::Token],
-    tokenizer: &PromptTokenizer,
-) -> Value {
+fn chat_logprobs_json(tokens: &[hoshino_core::Token], tokenizer: &PromptTokenizer) -> Value {
     let with_lp: Vec<_> = tokens
         .iter()
         .filter_map(|t| t.logprob.as_ref().map(|lp| (t.id, lp)))
@@ -549,6 +558,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/generate", axum::routing::post(generate))
         .route("/v1/chat/completions", axum::routing::post(chat))
         .route("/v1/completions", axum::routing::post(completions))
+        .route("/completion", axum::routing::post(completion))
+        .route("/props", axum::routing::get(props).post(props))
+        .route("/slots", axum::routing::get(slots))
         .route("/tokenize", axum::routing::post(tokenize))
         .route("/detokenize", axum::routing::post(detokenize))
         .with_state(state)
@@ -767,7 +779,7 @@ async fn chat(State(state): State<Arc<AppState>>, body: Bytes) -> Result<Respons
             "choices": [{
                 "index": 0,
                 "message": assistant_message(&out),
-                "logprobs": chat_logprobs_json(&out.tokens, &model.tokenizer),
+                "logprobs": chat_logprobs_json(&out.report.tokens, &model.tokenizer),
                 "finish_reason": finish,
             }],
             "usage": usage(out.prompt_tokens, out.gen_tokens),
@@ -880,13 +892,222 @@ async fn completions(
             "choices": [{
                 "index": 0,
                 "text": text_out,
-                "logprobs": logprobs_json(&out.tokens, &model.tokenizer),
+                "logprobs": logprobs_json(&out.report.tokens, &model.tokenizer),
                 "finish_reason": stop_reason_str(out.stop),
             }],
             "usage": usage(out.prompt_tokens, out.gen_tokens),
         }))
         .into_response())
     }
+}
+
+// ---- llama-server lane: /completion, /props, /slots ----
+//
+// A SillyTavern connection with the llama.cpp backend posts here and reads
+// these objects, so the shapes are llama's rather than OpenAI's.
+
+/// `POST /completion`. Unknown fields are dropped, the way llama drops them,
+/// because a client sends its whole sampler set whether or not the server
+/// implements it.
+#[derive(Deserialize)]
+struct LlamaCompletionRequest {
+    #[serde(default)]
+    model: Option<String>,
+    /// A string, an array of token ids, or an array of strings; llama takes
+    /// all three.
+    #[serde(default)]
+    prompt: Option<Value>,
+    #[serde(
+        default,
+        alias = "max_tokens",
+        alias = "max_completion_tokens",
+        alias = "max_new_tokens"
+    )]
+    n_predict: Option<i64>,
+    #[serde(default, alias = "logprobs")]
+    n_probs: Option<i64>,
+    #[serde(default, alias = "n")]
+    n_cmpl: Option<u64>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    return_tokens: Option<bool>,
+    /// llama spells "draw a fresh seed" as `-1`, which the `u64` in
+    /// `SamplingFields` would refuse, so it is read here instead of there.
+    #[serde(default)]
+    seed: Option<i64>,
+    #[serde(flatten)]
+    sampling: SamplingFields,
+}
+
+async fn completion(State(state): State<Arc<AppState>>, body: Bytes) -> Result<Response, ApiError> {
+    let req: LlamaCompletionRequest = parse_body(&body, "completion request")?;
+    trace_body(&body, "completion request");
+    if req.n_cmpl.unwrap_or(1) > 1 {
+        return Err(ApiError::invalid("n must be 1"));
+    }
+    let model = state.model(req.model.as_deref()).await?;
+    let (ids, prompt_text) = llama_prompt(&model, req.prompt.as_ref())?;
+    let max_tokens = llama_max_tokens(req.n_predict, model.ctx.saturating_sub(ids.len()));
+    let mut sampling = req.sampling;
+    if let Some(seed) = req.seed {
+        sampling.seed = (seed >= 0).then_some(seed as u64);
+    }
+    let n_probs = req.n_probs.unwrap_or(0).clamp(0, 64) as usize;
+    let settings = |prepared: &Prepared| {
+        llama::generation_settings(
+            &prepared.options.sample,
+            max_tokens,
+            &prepared.stops,
+            n_probs,
+            req.stream,
+        )
+    };
+    // `n_predict: 0` means "evaluate the prompt, sample nothing". Nothing ran,
+    // so there is no report, but the client still expects a full object.
+    if max_tokens == 0 {
+        let prepared = prepare(&sampling, 1, &model.tokenizer, false, None)?;
+        let out = llama::Final {
+            model: model.id.clone(),
+            content: String::new(),
+            prompt: prompt_text,
+            tokens: Vec::new(),
+            prompt_tokens: ids.len(),
+            predicted: 0,
+            stop_type: "limit".into(),
+            stopping_word: String::new(),
+            generation_settings: settings(&prepared),
+            timings: llama::timings(&hoshino_core::GenReport::new(ids.len())),
+            completion_probabilities: Value::Null,
+            has_new_line: false,
+        };
+        return Ok(Json(out.json()).into_response());
+    }
+    let mut prepared = prepare(&sampling, max_tokens, &model.tokenizer, false, None)?;
+    prepared.options.logprobs_top = n_probs;
+    let stops = prepared.stops.clone();
+    let settings = settings(&prepared);
+    let (rx, cancel) = state.start(&model, ids.clone(), prepared.options)?;
+    if req.stream {
+        Ok(sse_response(
+            cancel.clone(),
+            llama_stream(
+                model,
+                rx,
+                cancel,
+                stops,
+                settings,
+                prompt_text,
+                ids.len(),
+                req.return_tokens.unwrap_or(false),
+            ),
+        ))
+    } else {
+        let parser = hoshino_chat::parser::plain(stops.clone());
+        let guard = CancelGuard::new(cancel.clone());
+        let out = collect(&model, rx, &cancel, &stops, parser, false).await?;
+        guard.disarm();
+        let tokens = if req.return_tokens.unwrap_or(false) {
+            out.ids.clone()
+        } else {
+            Vec::new()
+        };
+        let content = cut_at_stop(&out.text, &stops);
+        let out = llama::Final {
+            model: model.id.clone(),
+            content: content.to_string(),
+            prompt: prompt_text,
+            tokens,
+            prompt_tokens: out.prompt_tokens,
+            predicted: out.gen_tokens,
+            stop_type: llama::stop_type(out.stop, &out.stopping_word).to_string(),
+            stopping_word: out.stopping_word.clone(),
+            generation_settings: settings,
+            timings: llama::timings(&out.report),
+            completion_probabilities: llama::completion_probabilities(
+                &out.report.tokens,
+                &model.tokenizer,
+            ),
+            has_new_line: content.contains('\n'),
+        };
+        Ok(Json(out.json()).into_response())
+    }
+}
+
+/// The prompt ids and the text they came from. llama accepts text, ids, or a
+/// list of pieces, and echoes the text it evaluated.
+fn llama_prompt(
+    model: &ModelContext,
+    prompt: Option<&Value>,
+) -> Result<(Vec<u32>, String), ApiError> {
+    match prompt {
+        Some(Value::String(s)) => Ok((encode(model, s)?, s.clone())),
+        Some(Value::Array(items)) if items.iter().all(Value::is_string) => {
+            let text: String = items.iter().filter_map(Value::as_str).collect();
+            Ok((encode(model, &text)?, text))
+        }
+        Some(Value::Array(items)) if items.iter().all(Value::is_number) => {
+            let mut ids = Vec::with_capacity(items.len());
+            for item in items {
+                let n = item
+                    .as_number()
+                    .ok_or_else(|| ApiError::invalid("prompt token ids must be integers"))?;
+                ids.push(number_token(n)?);
+            }
+            let text = model.tokenizer.decode(&ids);
+            Ok((ids, text))
+        }
+        Some(_) => Err(ApiError::invalid(
+            "prompt must be a string, a list of strings, or a list of token ids",
+        )),
+        None => Err(ApiError::invalid("prompt is required")),
+    }
+}
+
+/// llama's `n_predict`: `-1` (or absent) runs to the end of the context, `0`
+/// evaluates the prompt only, anything else is a hard cap. A cap past the
+/// context is clamped, so the run ends on `limit` rather than being refused.
+fn llama_max_tokens(n_predict: Option<i64>, room: usize) -> usize {
+    match n_predict.unwrap_or(-1) {
+        0 => 0,
+        n if n < 0 => room.max(1),
+        n => (n as usize).min(room.max(1)),
+    }
+}
+
+/// The text before the first stop string, which llama excludes from `content`.
+fn cut_at_stop<'a>(text: &'a str, stops: &[String]) -> &'a str {
+    match earliest_stop(text, stops) {
+        Some(at) => &text[..at],
+        None => text,
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct NamedModel {
+    #[serde(default)]
+    model: Option<String>,
+}
+
+/// `GET /props` and `POST /props`. A client reads the chat template here
+/// before it can format a conversation; the model may arrive as `?model=` or
+/// in the POST body.
+async fn props(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<NamedModel>,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let posted = serde_json::from_slice::<NamedModel>(&body)
+        .ok()
+        .and_then(|n| n.model);
+    let model = state.model(query.model.or(posted).as_deref()).await?;
+    Ok(Json(llama::props(&model, model.ctx, state.slots)).into_response())
+}
+
+/// `GET /slots`: the engine runs one generation at a time, so there is one.
+async fn slots(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
+    let model = state.model(None).await?;
+    Ok(Json(json!([llama::slot(model.ctx)])).into_response())
 }
 
 // ---- /tokenize, /detokenize (llama-server compatible) ----
@@ -958,11 +1179,13 @@ struct Collected {
     reasoning: Option<String>,
     tool_calls: Vec<(String, String)>,
     stop: StopReason,
+    /// The antiprompt that ended the run, empty when none matched.
+    stopping_word: String,
     prompt_tokens: usize,
     gen_tokens: usize,
-    /// Emitted tokens in order, each carrying its log probabilities when the
-    /// request asked for them.
-    tokens: Vec<hoshino_core::Token>,
+    /// The engine's own report, which carries the timings and the per-token
+    /// probabilities an emitted token may have.
+    report: hoshino_core::GenReport,
 }
 
 fn assistant_message(out: &Collected) -> Value {
@@ -998,6 +1221,7 @@ async fn collect(
 ) -> Result<Collected, ApiError> {
     let mut ids = Vec::new();
     let mut closed = false;
+    let mut stopping_word = String::new();
     let mut ignore = |_: hoshino_chat::Delta| {};
     while let Some(ev) = rx.recv().await {
         match ev {
@@ -1011,11 +1235,12 @@ async fn collect(
                 if !piece.is_empty() {
                     parser.push(piece, &mut ignore);
                 }
-                if stops
+                if let Some(word) = stops
                     .iter()
-                    .any(|s| !s.is_empty() && parser.raw().contains(s))
+                    .find(|s| !s.is_empty() && parser.raw().contains(s.as_str()))
                 {
                     closed = true;
+                    stopping_word = word.clone();
                     cancel.store(true, Ordering::Relaxed);
                 }
             }
@@ -1026,7 +1251,11 @@ async fn collect(
                     parser.push(piece, &mut ignore);
                 }
                 parser.finish(&mut ignore);
-                let stop = if closed { StopReason::Eos } else { rep.stop_reason };
+                let stop = if closed {
+                    StopReason::Eos
+                } else {
+                    rep.stop_reason
+                };
                 let out = parser.output();
                 let reasoning = thinking.then(|| out.reasoning.clone());
                 return Ok(Collected {
@@ -1036,8 +1265,9 @@ async fn collect(
                     reasoning,
                     tool_calls: out.tool_calls.clone(),
                     stop,
+                    stopping_word,
                     prompt_tokens: rep.prompt_tokens,
-                    tokens: rep.tokens.clone(),
+                    report: rep,
                 });
             }
             TokenEvent::Failed(e) => return Err(ApiError::internal(e)),
@@ -1616,6 +1846,151 @@ fn text_event(model: &str, id: &str, created: u64, text: &str, finish: Option<&s
     )
 }
 
+/// The state a llama `/completion` stream carries between frames.
+struct LlamaStreamState {
+    rx: mpsc::UnboundedReceiver<TokenEvent>,
+    model: Arc<ModelContext>,
+    cancel: Arc<AtomicBool>,
+    stops: Vec<String>,
+    parser: Box<dyn hoshino_chat::ResponseParser>,
+    ids: Vec<u32>,
+    /// Content already sent, so each frame carries only the new tail.
+    sent: String,
+    stopping_word: String,
+    prompt: String,
+    prompt_tokens: usize,
+    settings: Value,
+    return_tokens: bool,
+    pending: std::collections::VecDeque<Event>,
+    done: bool,
+}
+
+/// llama's legacy stream: `content` frames followed by one closing object with
+/// `stop: true`. There is no `[DONE]` sentinel — llama's stream simply ends —
+/// and the stop string is never part of `content`.
+fn llama_stream(
+    model: Arc<ModelContext>,
+    rx: mpsc::UnboundedReceiver<TokenEvent>,
+    cancel: Arc<AtomicBool>,
+    stops: Vec<String>,
+    settings: Value,
+    prompt: String,
+    prompt_tokens: usize,
+    return_tokens: bool,
+) -> impl Stream<Item = Result<Event, axum::Error>> + Send + 'static {
+    let parser = hoshino_chat::parser::plain(stops.clone());
+    let state = LlamaStreamState {
+        rx,
+        model,
+        cancel,
+        stops,
+        parser,
+        ids: Vec::new(),
+        sent: String::new(),
+        stopping_word: String::new(),
+        prompt,
+        prompt_tokens,
+        settings,
+        return_tokens,
+        pending: std::collections::VecDeque::new(),
+        done: false,
+    };
+    futures_util::stream::unfold(state, |mut s| async move {
+        loop {
+            if let Some(event) = s.pending.pop_front() {
+                return Some((Ok(event), s));
+            }
+            if s.done {
+                return None;
+            }
+            let ev = s.rx.recv().await?;
+            match ev {
+                TokenEvent::Token(t) => {
+                    s.ids.push(t);
+                    let raw = s.model.tokenizer.decode(&s.ids);
+                    let piece = hoshino_chat::decoded_suffix(
+                        s.parser.raw(),
+                        raw.trim_end_matches('\u{FFFD}'),
+                        false,
+                    );
+                    if !piece.is_empty() {
+                        s.parser.push(piece, &mut |_| {});
+                    }
+                    if let Some(word) = s
+                        .stops
+                        .iter()
+                        .find(|w| !w.is_empty() && raw.contains(w.as_str()))
+                        .cloned()
+                    {
+                        s.stopping_word = word;
+                        s.cancel.store(true, Ordering::Relaxed);
+                    }
+                    let visible = {
+                        let out = s.parser.output();
+                        cut_at_stop(&out.content, &s.stops).to_string()
+                    };
+                    let delta = suffix_delta(&s.sent, &visible);
+                    s.sent = visible;
+                    if !delta.is_empty() {
+                        let frame = llama::progress(&delta, s.ids.len(), s.prompt_tokens);
+                        s.pending
+                            .push_back(Event::default().data(frame.to_string()));
+                    }
+                }
+                TokenEvent::Done(rep) => {
+                    let raw = s.model.tokenizer.decode(&s.ids);
+                    let piece = hoshino_chat::decoded_suffix(s.parser.raw(), &raw, true);
+                    if !piece.is_empty() {
+                        s.parser.push(piece, &mut |_| {});
+                    }
+                    s.parser.finish(&mut |_| {});
+                    let content = {
+                        let out = s.parser.output();
+                        cut_at_stop(&out.content, &s.stops).to_string()
+                    };
+                    let delta = suffix_delta(&s.sent, &content);
+                    s.sent = content.clone();
+                    if !delta.is_empty() {
+                        let frame = llama::progress(&delta, s.ids.len(), s.prompt_tokens);
+                        s.pending
+                            .push_back(Event::default().data(frame.to_string()));
+                    }
+                    let object = llama::Final {
+                        model: s.model.id.clone(),
+                        content: content.clone(),
+                        prompt: s.prompt.clone(),
+                        tokens: if s.return_tokens {
+                            s.ids.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        prompt_tokens: rep.prompt_tokens,
+                        predicted: s.ids.len(),
+                        stop_type: llama::stop_type(rep.stop_reason, &s.stopping_word).to_string(),
+                        stopping_word: s.stopping_word.clone(),
+                        generation_settings: s.settings.clone(),
+                        timings: llama::timings(&rep),
+                        completion_probabilities: llama::completion_probabilities(
+                            &rep.tokens,
+                            &s.model.tokenizer,
+                        ),
+                        has_new_line: content.contains('\n'),
+                    };
+                    s.pending
+                        .push_back(Event::default().data(object.json().to_string()));
+                    s.done = true;
+                }
+                TokenEvent::Failed(e) => {
+                    let frame = json!({"error": {"message": e, "type": "server_error"}});
+                    s.pending
+                        .push_back(Event::default().data(frame.to_string()));
+                    s.done = true;
+                }
+            }
+        }
+    })
+}
+
 fn chat_event(model: &str, delta: &Value, finish: Option<&str>, logprobs: Value) -> Event {
     let mut choice = json!({
         "index": 0,
@@ -1712,6 +2087,7 @@ mod tests {
             id: "test-model".into(),
             path: PathBuf::from("/models/test-model.gguf"),
             family: "llama".into(),
+            ctx: 128,
             tokenizer: Arc::new(PromptTokenizer::from_json(TINY_TOKENIZER).unwrap()),
             template: Arc::new(ChatTemplate::new(template.into()).unwrap()),
             eos_token: "</s>".into(),
@@ -1724,8 +2100,10 @@ mod tests {
             registry: Arc::new(Registry::fixed(vec![entry("test-model")])),
             contexts: Mutex::new(contexts),
             ctx: 128,
+            slots: 1,
             ready: Arc::new(AtomicBool::new(ready)),
             default_model: "test-model".into(),
+            configured_ctx: 128,
         })
     }
 
@@ -1810,8 +2188,10 @@ mod tests {
             registry: Arc::new(Registry::fixed(vec![entry("one"), entry("two")])),
             contexts: Mutex::new(HashMap::new()),
             ctx: 128,
+            slots: 1,
             ready: Arc::new(AtomicBool::new(true)),
             default_model: "one".into(),
+            configured_ctx: 128,
         });
         let resp = call(router(state), "/v1/models", "GET", "").await;
         assert_eq!(resp.status(), 200);
@@ -2188,5 +2568,44 @@ mod tests {
         let v: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["choices"][0]["text"], "");
         assert_eq!(v["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[tokio::test]
+    async fn completion_answers_in_the_llama_object_shape() {
+        let app = router(test_state(true));
+        let resp = call(
+            app,
+            "/completion",
+            "POST",
+            r#"{"prompt":"ab","n_predict":8,"temperature":0.8,"repeat_penalty":1.2,"top_p":0.95,"n_probs":2,"return_tokens":true}"#,
+        )
+        .await;
+        assert_eq!(resp.status(), 200);
+        let body = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["index"], 0);
+        assert_eq!(v["stop"], true);
+        assert_eq!(v["prompt"], "ab");
+        assert_eq!(v["stop_type"], "eos");
+        assert!(v["tokens_evaluated"].as_u64().unwrap() >= 1);
+        let penalty = v["generation_settings"]["repeat_penalty"].as_f64().unwrap();
+        assert!((penalty - 1.2).abs() < 1e-3);
+        assert!(v["timings"]["prompt_per_second"].is_number());
+        assert!(v["timings"]["predicted_per_second"].is_number());
+        assert!(v["completion_probabilities"].is_array());
+    }
+
+    #[tokio::test]
+    async fn props_carry_the_template_and_the_slot_cap() {
+        let app = router(test_state(true));
+        let resp = call(app, "/props", "GET", "").await;
+        assert_eq!(resp.status(), 200);
+        let body = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["total_slots"], 1);
+        assert!(v["default_generation_settings"]["n_ctx"].is_number());
+        assert!(v["default_generation_settings"]["params"]["n_predict"].is_number());
+        assert!(!v["chat_template"].as_str().unwrap().is_empty());
+        assert_eq!(v["model_alias"], "test-model");
     }
 }

@@ -9,6 +9,7 @@ pub mod api;
 pub mod config;
 pub mod engine;
 pub mod error;
+pub mod llama;
 pub mod registry;
 
 use std::sync::Arc;
@@ -59,12 +60,13 @@ pub async fn run(cfg: ServeConfig) -> Result<(), String> {
         cache = %store.cache_dir().display(),
         offline = store.is_offline(),
         default_model = %default_model,
+        slots = cfg.slots,
         "serving the Hugging Face cache"
     );
 
     let engine = Arc::new(Engine::spawn(
         cfg.queue,
-        cfg.ctx,
+        cfg.slots,
         cfg.runtime.trunk_config(),
     ));
     let ready = Arc::new(AtomicBool::new(false));
@@ -72,6 +74,7 @@ pub async fn run(cfg: ServeConfig) -> Result<(), String> {
         engine,
         registry,
         cfg.ctx,
+        cfg.slots,
         default_model,
         ready.clone(),
     ));
