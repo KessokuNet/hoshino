@@ -12,7 +12,7 @@ pub use tracing_init::init_tracing;
 
 pub use arch::{
     Counters, Dory2Arch, DoryKvMode, Gemma4Arch, GenReport, Lfm3Arch, ModelArch, PLANNED, Planned,
-    Qwen4expArch, Qwen35Arch, StopReason, Token, load_arch, planned,
+    Qwen4expArch, Qwen35Arch, StopReason, Token, load_arch, planned, preflight,
 };
 pub use buffer::{AllocationLedger, BufferPlan, plan_within_budget};
 pub use expert::{ExpertKey, ExpertPool};

@@ -39,9 +39,9 @@ pub fn load_arch(
     ctx: usize,
     cfg: &crate::TrunkConfig,
 ) -> Result<Box<dyn ModelArch>, String> {
+    preflight(gguf, family)?;
     match family {
         "qwen35" => {
-            hoshino_gguf::validate_qwen35_q4_k_m(gguf)?;
             let eos_id = gguf.eos_id().unwrap_or(248046);
             let mut arch = Qwen35Arch::new(gguf, eos_id);
             arch.setup(gguf, ctx, cfg)?;
@@ -71,6 +71,19 @@ pub fn load_arch(
             arch.setup(gguf, ctx, cfg)?;
             Ok(Box::new(arch))
         }
+        // `preflight` already rejected everything outside these four.
+        _ => unreachable!("preflight accepts only the four loaders"),
+    }
+}
+
+/// The header-only part of [`load_arch`]: can this GGUF be loaded at all?
+///
+/// The server asks before it evicts a resident model, so a typo in a model id
+/// does not cost a healthy model its place in VRAM.
+pub fn preflight(gguf: &hoshino_gguf::GgufFile, family: &str) -> Result<(), String> {
+    match family {
+        "qwen35" => hoshino_gguf::validate_qwen35_q4_k_m(gguf),
+        "lfm3" | "dory2" | "qwen4exp" => Ok(()),
         other => match planned(other) {
             Some(arch) => Err(arch.unimplemented()),
             None => Err(format!(
