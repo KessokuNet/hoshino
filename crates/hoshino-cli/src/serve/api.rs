@@ -390,6 +390,7 @@ fn prepare(
             reasoning_budget: budget,
             think_end,
             logprobs_top: 0,
+            cache_boundary: 0,
             cancel: None,
         },
         stops,
@@ -726,6 +727,14 @@ async fn chat(State(state): State<Arc<AppState>>, body: Bytes) -> Result<Respons
         )
         .map_err(ApiError::invalid)?;
     let ids = encode(&model, &prompt)?;
+    let marker = cache_boundary(
+        &model,
+        &req.messages,
+        thinking,
+        effort.as_deref(),
+        req.tools.as_deref().unwrap_or(&[]),
+        &ids,
+    )?;
     let max_tokens = req.max_completion_tokens.or(req.max_tokens).unwrap_or(256);
     let budget = req.reasoning_budget.or(req.thinking_budget);
     let prepared = prepare(
@@ -737,6 +746,7 @@ async fn chat(State(state): State<Arc<AppState>>, body: Bytes) -> Result<Respons
     )?;
     let mut prepared = prepared;
     prepared.options.logprobs_top = logprobs_top(req.logprobs.as_ref(), req.top_logprobs.as_ref());
+    prepared.options.cache_boundary = marker;
     // Chat turns always stop at the template's end-of-turn marker and the
     // model's eos token, even when the client did not send `stop`.
     let mut stops = prepared.stops.clone();
@@ -1146,6 +1156,38 @@ async fn detokenize(State(state): State<Arc<AppState>>, body: Bytes) -> Result<R
 
 fn encode(model: &ModelContext, text: &str) -> Result<Vec<u32>, ApiError> {
     model.tokenizer.encode(text).map_err(ApiError::invalid)
+}
+
+/// Index of the boundary a chat turn's next prompt will re-send: the longest
+/// common prefix of the prompt rendered with and without the template's
+/// generation prompt.
+///
+/// A client re-sends its messages, never the generation prompt, so the next
+/// turn's prompt ends where this one's messages ended. Caching a snapshot at
+/// that index is the only way a warm turn can continue, because a recurrent
+/// state cannot be rewound.
+fn cache_boundary(
+    model: &ModelContext,
+    messages: &[ChatMessage],
+    thinking: bool,
+    effort: Option<&str>,
+    tools: &[Value],
+    full: &[u32],
+) -> Result<usize, ApiError> {
+    let bare = model
+        .template
+        .render_tools(
+            messages,
+            false,
+            thinking,
+            effort,
+            &model.tokenizer.bos_token(),
+            &model.tokenizer.eos_token(),
+            tools,
+        )
+        .map_err(ApiError::invalid)?;
+    let head = encode(model, &bare)?;
+    Ok(head.iter().zip(full).take_while(|(a, b)| a == b).count())
 }
 
 fn stop_reason_str(stop: StopReason) -> &'static str {

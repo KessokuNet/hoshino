@@ -920,8 +920,8 @@ impl Trunk {
         let hcw = self.hp.hc * ne;
         let device = backend::vulkan_device();
         let ple = self.ple[layer].as_ref().expect("PLE layer has weights");
-        let mut host = tracing::trace_span!("ple_read")
-            .in_scope(|| backend::read_f32(&res, n * hcw))?;
+        let mut host =
+            tracing::trace_span!("ple_read").in_scope(|| backend::read_f32(&res, n * hcw))?;
 
         // Gather every token's PLE embedding and project key/value in one
         // batched GPU GEMM, then bring both back once.
@@ -978,8 +978,8 @@ impl Trunk {
         if crate::arch::cancel_requested(cancel) {
             return Ok(None);
         }
-        let res = tracing::trace_span!("ple_upload")
-            .in_scope(|| backend::upload_f32(&device, &host));
+        let res =
+            tracing::trace_span!("ple_upload").in_scope(|| backend::upload_f32(&device, &host));
         Ok(Some(res))
     }
 
@@ -2116,6 +2116,9 @@ pub struct Qwen4expArch {
     prefix: Option<crate::prefix::Cache>,
     eos_id: u32,
     ctx: usize,
+    /// The KV and recurrent state of the last request. A chat turn re-sends the
+    /// conversation, so keeping it makes the next prompt a continuation.
+    state: Option<TrunkState>,
 }
 
 impl Qwen4expArch {
@@ -2125,6 +2128,7 @@ impl Qwen4expArch {
             prefix: None,
             eos_id,
             ctx: 0,
+            state: None,
         }
     }
 
@@ -2198,11 +2202,22 @@ impl super::ModelArch for Qwen4expArch {
         if options.is_cancelled() {
             return Ok(super::GenReport::cancelled(prompt_ids.len()));
         }
-        let mut state = TrunkState::new(self.trunk.as_ref().ok_or("arch not set up")?);
+        let mut state = self
+            .state
+            .take()
+            .unwrap_or_else(|| TrunkState::new(self.trunk.as_ref().expect("arch not set up")));
         let mut sampler = crate::Sampler::new(options.sample.clone());
         let mut sampler_calls = 0u64;
-        let (mut resume, mut cached_tok) =
-            take_prefix(self, &mut state, prompt_ids).unwrap_or((0, None));
+        // A chat turn re-sends the conversation, so the new prompt usually
+        // extends the state still in VRAM and only the new message is stepped.
+        // That is cheaper than any snapshot: the prefix cache restores the last
+        // 256-token grid boundary and redoes everything after it.
+        let mut resume = crate::stepped::continue_len(&state.tokens, prompt_ids);
+        let mut cached_tok = None;
+        if resume == 0 {
+            state = TrunkState::new(self.trunk.as_ref().ok_or("arch not set up")?);
+            (resume, cached_tok) = take_prefix(self, &mut state, prompt_ids).unwrap_or((0, None));
+        }
         let first_forced =
             crate::sample::reasoning_force(&[], options.reasoning_budget, options.think_end)
                 .is_some();
@@ -2239,8 +2254,7 @@ impl super::ModelArch for Qwen4expArch {
         let mut prefill_cancelled = options.is_cancelled();
         let mut prefilled = resume;
         let can_batch = !prefill_cancelled
-            && resume == 0
-            && prompt_len > 0
+            && prompt_len > resume
             && self
                 .trunk
                 .as_ref()
@@ -2279,8 +2293,13 @@ impl super::ModelArch for Qwen4expArch {
                     };
                     if options.is_cancelled() {
                         prefill_cancelled = true;
-                    } else if crate::prefix::should_store(prompt_len, prompt_len) {
+                    } else {
+                        // The prompt end is the boundary a chat turn extends.
                         store_boundary(self, &state, prompt_ids, prompt_len, boundary_tok);
+                        let boundary = options.cache_boundary;
+                        if boundary > 0 && boundary < prompt_len {
+                            store_warm_boundary(self, &state, prompt_ids, boundary, boundary_tok);
+                        }
                     }
                 }
             } else {
@@ -2316,9 +2335,34 @@ impl super::ModelArch for Qwen4expArch {
                     prefill_cancelled = true;
                     break;
                 }
-                if crate::prefix::should_store(prefilled, prompt_len) {
+                if prefilled == prompt_len || crate::prefix::should_store(prefilled, prompt_len) {
                     store_boundary(self, &state, prompt_ids, prefilled, boundary_tok);
+                    let boundary = options.cache_boundary;
+                    if prefilled == prompt_len && boundary > 0 && boundary < prompt_len {
+                        store_warm_boundary(self, &state, prompt_ids, boundary, boundary_tok);
+                    }
                 }
+            }
+        }
+        // A full cache hit leaves no step to capture; re-store the end so the
+        // warm entry survives more than one use.
+        if !prefill_cancelled && resume == prompt_len && prompt_len > 0 {
+            store_boundary(
+                self,
+                &state,
+                prompt_ids,
+                prompt_len,
+                cached_first.unwrap_or(0),
+            );
+            let boundary = options.cache_boundary;
+            if boundary > 0 && boundary < prompt_len {
+                store_warm_boundary(
+                    self,
+                    &state,
+                    prompt_ids,
+                    boundary,
+                    cached_first.unwrap_or(0),
+                );
             }
         }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
@@ -2435,6 +2479,9 @@ impl super::ModelArch for Qwen4expArch {
             })
             .unwrap_or((0, 0));
 
+        // Hand the live state back so the next turn continues it instead of
+        // rebuilding the prompt.
+        self.state = Some(state);
         Ok(super::GenReport {
             tokens: generated,
             prefill_ms,
@@ -2486,6 +2533,9 @@ fn store_boundary(arch: &mut Qwen4expArch, state: &TrunkState, ids: &[u32], n: u
     let Some(cache) = arch.prefix.as_mut() else {
         return;
     };
+    if n < ids.len() && !cache.stores_grid() {
+        return;
+    }
     let trunk = arch.trunk.as_ref().expect("arch not set up");
     let capture = match capture_prefix(state, &trunk.gdn, &trunk.hp, n, token) {
         Ok(c) => c,
@@ -2495,6 +2545,32 @@ fn store_boundary(arch: &mut Qwen4expArch, state: &TrunkState, ids: &[u32], n: u
         }
     };
     cache.store_capture(ids, &capture);
+}
+
+/// Snapshot at an exact length, kept in RAM whatever the grid is. A chat turn's
+/// next prompt ends where the template's generation marker began, so that
+/// boundary is the one a warm turn can continue from.
+fn store_warm_boundary(
+    arch: &mut Qwen4expArch,
+    state: &TrunkState,
+    ids: &[u32],
+    n: usize,
+    token: u32,
+) {
+    if arch.prefix.is_none() || n == 0 || n > ids.len() {
+        return;
+    }
+    let trunk = arch.trunk.as_ref().expect("arch not set up");
+    let capture = match capture_prefix(state, &trunk.gdn, &trunk.hp, n, token) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::warn!(error = %e, "prefix capture failed");
+            return;
+        }
+    };
+    if let Some(cache) = arch.prefix.as_mut() {
+        cache.store_warm(ids, &capture);
+    }
 }
 
 fn capture_prefix(

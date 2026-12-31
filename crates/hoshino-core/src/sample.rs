@@ -25,6 +25,14 @@ pub struct GenerateOptions {
     /// decode on the device argmax path; anything above forces the logits to
     /// the host so they can be normalised.
     pub logprobs_top: usize,
+    /// Token index of the boundary the client will re-send on the next turn.
+    ///
+    /// A chat template appends a generation prompt (`<|im_start|>assistant\n`
+    /// and the like) that a client never sends back, so the next turn's prompt
+    /// diverges exactly there. A snapshot at that index is what lets a warm
+    /// turn continue instead of prefilling the whole conversation again. `0`
+    /// keeps only the prompt-end snapshot.
+    pub cache_boundary: usize,
     /// Set to stop prefill and decode early; the backend checks this at
     /// token, chunk and layer boundaries and drains queued GPU work on abort.
     pub cancel: Option<Arc<AtomicBool>>,
@@ -38,6 +46,7 @@ impl GenerateOptions {
             reasoning_budget: None,
             think_end: None,
             logprobs_top: 0,
+            cache_boundary: 0,
             cancel: None,
         }
     }
@@ -743,9 +752,9 @@ mod tests {
         // previous one, so tokens dropped by typical can't be rescued by top_p.
         let mut p = params();
         p.temperature = 1.0;
-        p.typical_p = 0.5;   // drops tok0, keeps tok2, tok1
-        p.top_p = 0.95;      // would keep all on raw logits
-        p.min_p = 0.1;       // would keep all on raw logits
+        p.typical_p = 0.5; // drops tok0, keeps tok2, tok1
+        p.top_p = 0.95; // would keep all on raw logits
+        p.min_p = 0.1; // would keep all on raw logits
         let mut sampler = Sampler::new(p);
         let mut logits = [0.0f32, 1.0, 2.0];
         // tok0 is dropped by typical_p; even though top_p/min_p would keep it,
@@ -841,7 +850,12 @@ mod tests {
             seed ^= seed << 17;
             seed
         };
-        let combos = [(5u32, 0.9f32, 0.0f32), (0, 0.5, 0.1), (3, 0.99, 0.05), (0, 0.8, 0.0)];
+        let combos = [
+            (5u32, 0.9f32, 0.0f32),
+            (0, 0.5, 0.1),
+            (3, 0.99, 0.05),
+            (0, 0.8, 0.0),
+        ];
         for case in 0..200usize {
             let n = 8 + (next() % 24) as usize;
             let logits: Vec<f32> = (0..n)

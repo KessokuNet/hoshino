@@ -233,6 +233,9 @@ pub struct Inference {
     output_name: String,
     hadamard: Option<Hadamard>,
     prefix: Option<crate::prefix::Cache>,
+    /// Tokens the device state already holds, so a warm turn steps only its new
+    /// tail instead of the whole conversation.
+    stepped: crate::stepped::Stepped,
 }
 
 fn alloc_f32(device: &burn::tensor::Device, n: usize) -> Buf {
@@ -509,6 +512,7 @@ impl Inference {
             output_name: output_name.to_string(),
             hadamard,
             prefix,
+            stepped: Default::default(),
         };
         Ok(inf)
     }
@@ -636,6 +640,7 @@ impl Inference {
         }
         self.kv_ops = 0;
         self.sampler_calls = 0;
+        self.stepped.clear();
     }
 
     /// Longest grid hit, written over the zeros from [`Self::reset_state`].
@@ -653,12 +658,15 @@ impl Inference {
             return 0;
         }
         tracing::debug!(tokens = n, "prefix cache hit");
+        self.stepped.set(&ids[..n]);
         n
     }
 
     fn store_prefix(&mut self, ids: &[u32], n_tokens: usize) {
-        if self.prefix.is_none() {
-            return;
+        match self.prefix.as_ref() {
+            None => return,
+            Some(cache) if n_tokens < ids.len() && !cache.stores_grid() => return,
+            Some(_) => {}
         }
         let capture = match self.capture_prefix(n_tokens) {
             Ok(c) => c,
@@ -669,6 +677,23 @@ impl Inference {
         };
         if let Some(cache) = self.prefix.as_mut() {
             cache.store_capture(ids, &capture);
+        }
+    }
+
+    /// Snapshot at an exact length, kept in RAM whatever the grid is.
+    fn store_prefix_at(&mut self, ids: &[u32], n_tokens: usize) {
+        if self.prefix.is_none() || n_tokens == 0 || n_tokens > ids.len() {
+            return;
+        }
+        let capture = match self.capture_prefix(n_tokens) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "prefix capture failed");
+                return;
+            }
+        };
+        if let Some(cache) = self.prefix.as_mut() {
+            cache.store_warm(ids, &capture);
         }
     }
 
@@ -2032,10 +2057,17 @@ impl Inference {
         if options.is_cancelled() {
             return Ok(GenReport::cancelled(prompt_ids.len()));
         }
-        self.reset_state();
         self.set_ids(prompt_ids);
         let mut sampler = crate::Sampler::new(options.sample.clone());
-        let mut resume = self.restore_prefix(prompt_ids);
+        // A chat turn re-sends the conversation, so the new prompt usually
+        // extends what is still resident and only the new message is stepped.
+        // Without that, the prefix cache would restore the last 256-token grid
+        // boundary and redo everything after it, every turn.
+        let mut resume = self.stepped.continue_len(prompt_ids);
+        if resume == 0 {
+            self.reset_state();
+            resume = self.restore_prefix(prompt_ids);
+        }
         let first_forced =
             crate::sample::reasoning_force(&[], options.reasoning_budget, options.think_end)
                 .is_some();
@@ -2068,6 +2100,8 @@ impl Inference {
                 prefill_cancelled = true;
                 break;
             }
+            self.stepped
+                .record(&prompt_ids[prefilled..prefilled + count]);
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             tracing::trace!(chunk = chunk_idx, tokens = count, ms, "prefill chunk done");
             prefilled += count;
@@ -2084,8 +2118,21 @@ impl Inference {
             // The device state is consistent at a chunk end. A grid boundary
             // there is the next request's resume point, including a prompt
             // that ends on the grid.
-            if crate::prefix::should_store(prefilled, prompt_len) {
+            if prefilled == prompt_len || crate::prefix::should_store(prefilled, prompt_len) {
                 self.store_prefix(prompt_ids, prefilled);
+                let boundary = options.cache_boundary;
+                if prefilled == prompt_len && boundary > 0 && boundary < prompt_len {
+                    self.store_prefix_at(prompt_ids, boundary);
+                }
+            }
+        }
+        // A request that restored the whole prompt leaves no chunk to capture,
+        // so re-store the end here; otherwise the warm entry is spent by one use.
+        if !prefill_cancelled && resume == prompt_len && prompt_len > 0 {
+            self.store_prefix(prompt_ids, prompt_len);
+            let boundary = options.cache_boundary;
+            if boundary > 0 && boundary < prompt_len {
+                self.store_prefix_at(prompt_ids, boundary);
             }
         }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
@@ -2131,6 +2178,7 @@ impl Inference {
             let fwd_span = tracing::trace_span!("forward_launch").entered();
             self.forward(pos)?;
             drop(fwd_span);
+            self.stepped.record(&[last_tok]);
             if options.is_cancelled() {
                 stop = crate::StopReason::Cancelled;
                 break;
@@ -2162,6 +2210,9 @@ impl Inference {
         let _ = last_tok;
         if stop == crate::StopReason::Cancelled {
             backend::sync();
+            // A chunk that stopped halfway leaves the state at an unknown
+            // position, so the next request has to rebuild it.
+            self.stepped.clear();
         }
         vram_peak_mb = vram_peak_mb.max(vram_used_mb());
         let decode_ms_per_tok = if steps_timed > 0 {

@@ -189,7 +189,7 @@ struct Inference {
     rope_full: Option<Handle>,
     rope_swa: Option<Handle>,
     attn_scratch: DecodeScratch,
-    tokens: Vec<u32>,
+    stepped: crate::stepped::Stepped,
     ids: Handle,
     batch: Batch,
     kv_ops: u64,
@@ -502,7 +502,7 @@ impl Inference {
             rope_full,
             rope_swa,
             attn_scratch: DecodeScratch::new(),
-            tokens: Vec::new(),
+            stepped: Default::default(),
             ids,
             batch,
             kv_ops: 0,
@@ -522,6 +522,7 @@ impl Inference {
             Ops::zero(c, state, conv_len);
         }
         self.kv_ops = 0;
+        self.stepped.clear();
     }
 
     fn linear(&self, name: &str, x: &Handle, out: &Handle) -> Result<(), String> {
@@ -699,6 +700,7 @@ impl Inference {
             return None;
         }
         tracing::debug!(tokens = n, "prefix cache hit");
+        self.stepped.set(&ids[..n]);
         Some(n)
     }
 
@@ -772,8 +774,10 @@ impl Inference {
     }
 
     fn store_prefix(&mut self, ids: &[u32], n_tokens: usize) {
-        if self.prefix.is_none() {
-            return;
+        match self.prefix.as_ref() {
+            None => return,
+            Some(cache) if n_tokens < ids.len() && !cache.stores_grid() => return,
+            Some(_) => {}
         }
         let capture = match self.capture_prefix(n_tokens) {
             Ok(c) => c,
@@ -787,21 +791,42 @@ impl Inference {
         }
     }
 
+    /// Snapshot at an exact length, kept in RAM whatever the grid is.
+    fn store_prefix_at(&mut self, ids: &[u32], n_tokens: usize) {
+        if self.prefix.is_none() || n_tokens == 0 || n_tokens > ids.len() {
+            return;
+        }
+        let capture = match self.capture_prefix(n_tokens) {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "prefix capture failed");
+                return;
+            }
+        };
+        if let Some(cache) = self.prefix.as_mut() {
+            cache.store_warm(ids, &capture);
+        }
+    }
+
     /// Layer-major prefill. Projections are one matmul per tensor. The short
     /// convolution and the attention cache still advance one token at a time,
     /// because each step reads the state the previous step wrote.
     fn forward_chunk(
         &mut self,
         start: usize,
-        count: usize,
+        ids: &[u32],
         cancel: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<bool, String> {
-        if count == 0 || count > PREFILL_CHUNK {
-            return Err(format!("prefill chunk {count} outside 1..={PREFILL_CHUNK}"));
+        if ids.is_empty() || ids.len() > PREFILL_CHUNK {
+            return Err(format!(
+                "prefill chunk {} outside 1..={PREFILL_CHUNK}",
+                ids.len()
+            ));
         }
         if crate::arch::cancel_requested(cancel) {
             return Ok(false);
         }
+        let count = ids.len();
         let c = self.client.clone();
         let h = self.cfg.hidden;
         let bh = self.batch.bh.clone();
@@ -830,9 +855,8 @@ impl Inference {
                 Ops::copy_f32(&c, &self.hidden, 0, &bh, t * h, h);
             }
         } else {
-            for t in 0..count {
-                let id = *self
-                    .tokens
+            for t in 0..ids.len() {
+                let id = *ids
                     .get(start + t)
                     .ok_or_else(|| format!("no token at position {}", start + t))?;
                 self.embed(id)?;
@@ -1092,11 +1116,7 @@ impl Inference {
         Ok(())
     }
 
-    fn forward(&mut self, pos: usize) -> Result<(), String> {
-        let id = *self
-            .tokens
-            .get(pos)
-            .ok_or_else(|| format!("no token at position {pos}"))?;
+    fn forward(&mut self, id: u32, pos: usize) -> Result<(), String> {
         self.embed(id)?;
         let n_layer = self.cfg.n_layer;
         for il in 0..n_layer {
@@ -1342,8 +1362,8 @@ impl Inference {
         if sampler.is_greedy() {
             return Ok(self.read_tok());
         }
-        // `tokens` is the context already accepted, prompt included.
-        let history = self.tokens.clone();
+        // `stepped` is the context already accepted, prompt included.
+        let history = self.stepped.tokens().to_vec();
         let bytes: Vec<u8> = self
             .client
             .read_one(self.logits.clone())
@@ -1411,15 +1431,19 @@ impl Inference {
         if options.is_cancelled() {
             return Ok(GenReport::cancelled(prompt_ids.len()));
         }
-        self.reset_state();
-        self.tokens = prompt_ids.to_vec();
         self.set_ids(prompt_ids);
         let prompt_len = prompt_ids.len();
         let mut sampler = crate::Sampler::new(options.sample.clone());
         let first_forced =
             crate::sample::reasoning_force(&[], options.reasoning_budget, options.think_end)
                 .is_some();
-        let mut resume = self.restore_prefix(prompt_ids).unwrap_or(0);
+        // A chat turn re-sends the conversation, so the new prompt usually
+        // extends what is still resident and only the new message is stepped.
+        let mut resume = self.stepped.continue_len(prompt_ids);
+        if resume == 0 {
+            self.reset_state();
+            resume = self.restore_prefix(prompt_ids).unwrap_or(0);
+        }
         if !sampler.is_greedy() && !first_forced && resume == prompt_len {
             self.reset_state();
             resume = 0;
@@ -1435,11 +1459,17 @@ impl Inference {
             }
             let count = PREFILL_CHUNK.min(prompt_len - prefilled);
             let t0 = Instant::now();
-            let completed = self.forward_chunk(prefilled, count, options.cancel.as_deref())?;
+            let completed = self.forward_chunk(
+                prefilled,
+                &prompt_ids[prefilled..prefilled + count],
+                options.cancel.as_deref(),
+            )?;
             if !completed {
                 prefill_cancelled = true;
                 break;
             }
+            self.stepped
+                .record(&prompt_ids[prefilled..prefilled + count]);
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             prefilled += count;
             tracing::debug!(
@@ -1451,10 +1481,23 @@ impl Inference {
                 chunk = chunk_idx,
                 "prefill progress"
             );
-            if crate::prefix::should_store(prefilled, prompt_len) {
+            if prefilled == prompt_len || crate::prefix::should_store(prefilled, prompt_len) {
                 self.store_prefix(prompt_ids, prefilled);
+                let boundary = options.cache_boundary;
+                if prefilled == prompt_len && boundary > 0 && boundary < prompt_len {
+                    self.store_prefix_at(prompt_ids, boundary);
+                }
             }
             chunk_idx += 1;
+        }
+        // A full cache hit leaves no chunk to capture; re-store the end so the
+        // warm entry survives more than one use.
+        if !prefill_cancelled && resume == prompt_len && prompt_len > 0 {
+            self.store_prefix(prompt_ids, prompt_len);
+            let boundary = options.cache_boundary;
+            if boundary > 0 && boundary < prompt_len {
+                self.store_prefix_at(prompt_ids, boundary);
+            }
         }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
         let mut vram_peak_mb = crate::arch::qwen35::vram_used_mb();
@@ -1483,8 +1526,8 @@ impl Inference {
                 break;
             }
             let t0 = Instant::now();
-            self.tokens.push(last);
-            self.forward(self.tokens.len() - 1)?;
+            self.stepped.record(&[last]);
+            self.forward(last, self.stepped.len() - 1)?;
             if options.is_cancelled() {
                 stop = StopReason::Cancelled;
                 break;

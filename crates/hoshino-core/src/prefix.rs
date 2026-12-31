@@ -630,7 +630,21 @@ fn evict_disk(dir: &Path, cap: u64) {
 pub struct Cache {
     stamp: Vec<u8>,
     kv: KvDtype,
-    store: Store,
+    /// Grid-aligned snapshots on disk and in the LRU. `None` when no directory
+    /// is configured; the warm entry above still works without one.
+    store: Option<Store>,
+    /// Snapshots at exact lengths, kept in RAM.
+    ///
+    /// The grid exists because a disk entry has to be found by hash from the
+    /// token prefix alone. A chat turn re-sends the conversation, so the next
+    /// prompt usually ends where the last one did — or, when the template adds
+    /// a generation prompt the client does not echo back, one boundary earlier.
+    /// Those exact lengths are the only boundaries a warm turn can continue
+    /// from, since a 256-token grid redoes everything after the boundary and
+    /// a recurrent state cannot be rewound.
+    warm: Vec<(Vec<u32>, Snapshot)>,
+    /// Total bytes the warm entries may hold, from [`PrefixConfig::ram_bytes`].
+    ram_bytes: usize,
 }
 
 impl Cache {
@@ -652,10 +666,6 @@ impl Cache {
         cfg: &PrefixConfig,
         force_f32: bool,
     ) -> Option<Self> {
-        let dir = cfg.dir.as_ref()?;
-        if dir.as_os_str().is_empty() {
-            return None;
-        }
         let kv = if force_f32 {
             if cfg.kv == KvDtype::Pq2_0m {
                 tracing::warn!(
@@ -667,13 +677,16 @@ impl Cache {
             cfg.kv
         };
         let len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-        let store = match Store::open(dir.clone(), cfg.ram_bytes, cfg.disk_bytes as u64) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, "prefix cache disabled");
-                return None;
+        let dir = cfg.dir.as_ref().filter(|d| !d.as_os_str().is_empty());
+        let store = dir.and_then(|dir| {
+            match Store::open(dir.clone(), cfg.ram_bytes, cfg.disk_bytes as u64) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::warn!(error = %e, "prefix cache disabled");
+                    None
+                }
             }
-        };
+        });
         if kv == KvDtype::Pq2_0m {
             tracing::warn!(
                 "prefix cache KV is pq2_0m; a restored continuation is not guaranteed token-identical"
@@ -683,6 +696,8 @@ impl Cache {
             stamp: model_stamp(path, len, gguf, arch),
             kv,
             store,
+            warm: Vec::new(),
+            ram_bytes: cfg.ram_bytes,
         })
     }
 
@@ -690,12 +705,45 @@ impl Cache {
         self.kv
     }
 
-    /// Longest cached grid boundary of `ids`, if one is on disk or in RAM.
+    /// Whether a grid capture is worth its device readback: a directory is
+    /// configured, so a snapshot can be found again by hash after a restart.
+    pub fn stores_grid(&self) -> bool {
+        self.store.is_some()
+    }
+
+    /// Longest warm snapshot that is a prefix of `ids`.
+    fn take_warm(&mut self, ids: &[u32]) -> Option<(usize, Snapshot)> {
+        let pick = self
+            .warm
+            .iter()
+            .enumerate()
+            .filter(|(_, (held, _))| held.len() <= ids.len() && ids[..held.len()] == held[..])
+            .max_by_key(|(_, (held, _))| held.len())
+            .map(|(i, _)| i);
+        let Some(i) = pick else {
+            if !self.warm.is_empty() {
+                tracing::debug!(
+                    ids = ids.len(),
+                    "no warm snapshot is a prefix of the prompt"
+                );
+            }
+            return None;
+        };
+        let (held, snap) = self.warm.remove(i);
+        Some((held.len(), snap))
+    }
+
+    /// Longest cached prefix of `ids`: a warm snapshot at an exact length, else
+    /// the longest grid boundary on disk or in the RAM LRU.
     pub fn longest(&mut self, ids: &[u32]) -> Option<(usize, Snapshot)> {
+        if let Some(hit) = self.take_warm(ids) {
+            return Some(hit);
+        }
+        let store = self.store.as_mut()?;
         let mut n = (ids.len() / GRID) * GRID;
         while n >= GRID {
             let key = key_hex(&self.stamp, self.kv, &ids[..n]);
-            if let Some(bytes) = self.store.get(&key) {
+            if let Some(bytes) = store.get(&key) {
                 match decode(&bytes) {
                     Ok(snap) if snap.n_tokens as usize == n => return Some((n, snap)),
                     Ok(_) => tracing::warn!(tokens = n, "prefix snapshot length mismatch"),
@@ -707,11 +755,39 @@ impl Cache {
         None
     }
 
+    /// Keep the capture as a snapshot of `ids[..n]`, whatever that length is.
+    pub fn store_warm(&mut self, ids: &[u32], capture: &Capture) {
+        if capture.n_tokens == 0 || capture.n_tokens > ids.len() {
+            return;
+        }
+        let snap = match capture.snapshot(self.kv) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!(error = %e, "prefix snapshot skipped");
+                return;
+            }
+        };
+        let bytes: usize = snap.sections.iter().map(|s| s.bytes.len()).sum();
+        tracing::debug!(tokens = capture.n_tokens, bytes, "warm snapshot kept");
+        self.warm.retain(|(held, _)| held.len() != capture.n_tokens);
+        self.warm.push((ids[..capture.n_tokens].to_vec(), snap));
+        self.trim_warm();
+    }
+
+    /// Keep the capture. A snapshot of the whole prompt takes the warm slot at
+    /// its exact length; grid-aligned ones go to the disk-backed LRU.
     pub fn store_capture(&mut self, ids: &[u32], capture: &Capture) {
-        if capture.n_tokens == 0
-            || !capture.n_tokens.is_multiple_of(GRID)
-            || capture.n_tokens > ids.len()
-        {
+        if capture.n_tokens == 0 || capture.n_tokens > ids.len() {
+            return;
+        }
+        if capture.n_tokens == ids.len() {
+            self.store_warm(ids, capture);
+            return;
+        }
+        let Some(store) = self.store.as_mut() else {
+            return;
+        };
+        if !capture.n_tokens.is_multiple_of(GRID) {
             return;
         }
         let snap = match capture.snapshot(self.kv) {
@@ -729,7 +805,19 @@ impl Cache {
             kv = ?self.kv,
             "prefix cache store"
         );
-        self.store.put(&key, bytes);
+        store.put(&key, bytes);
+    }
+
+    /// Drop the oldest warm entries until they fit the RAM budget again. The
+    /// newest is always kept: a snapshot above the budget is still the only
+    /// thing that can spare the next turn a full prefill.
+    fn trim_warm(&mut self) {
+        let size = |snap: &Snapshot| -> usize { snap.sections.iter().map(|s| s.bytes.len()).sum() };
+        let mut total: usize = self.warm.iter().map(|(_, s)| size(s)).sum();
+        while total > self.ram_bytes && self.warm.len() > 1 {
+            let (_, old) = self.warm.remove(0);
+            total -= size(&old);
+        }
     }
 }
 
@@ -861,5 +949,61 @@ mod tests {
         let c = key_hex(stamp, KvDtype::Pq2_0m, &[1, 2, 3]);
         assert_ne!(a, b);
         assert_ne!(a, c);
+    }
+
+    /// A cache over a temporary directory, without a GGUF to stamp it with.
+    fn cache_for_test(dir: &Path, ram_bytes: usize) -> Cache {
+        Cache {
+            stamp: b"test".to_vec(),
+            kv: KvDtype::F32,
+            store: Store::open(dir.to_path_buf(), ram_bytes, 1 << 20).ok(),
+            warm: Vec::new(),
+            ram_bytes,
+        }
+    }
+
+    fn capture_of(n_tokens: usize) -> Capture {
+        Capture {
+            n_tokens,
+            kv_k: Vec::new(),
+            kv_v: Vec::new(),
+            gdn: vec![(0, vec![0.5; 4])],
+            conv: vec![(0, vec![1.0; 4])],
+            idx_k: Vec::new(),
+            idx_pos: Vec::new(),
+            ple: Vec::new(),
+            token: 9,
+        }
+    }
+
+    #[test]
+    fn a_warm_snapshot_serves_a_longer_prompt_only() {
+        let dir = std::env::temp_dir().join(format!("hoshino-warm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cache = cache_for_test(&dir, 1 << 20);
+        cache.store_warm(&[1, 2, 3], &capture_of(3));
+        // A longer prompt that extends the snapshot continues from it.
+        let (n, snap) = cache.longest(&[1, 2, 3, 4, 5]).expect("extension hit");
+        assert_eq!(n, 3);
+        assert_eq!(snap.token().unwrap(), 9);
+        // The hit is spent; the next request has to rebuild.
+        assert!(cache.longest(&[1, 2, 3, 4]).is_none());
+        cache.store_warm(&[1, 2, 3], &capture_of(3));
+        // A prompt that diverges before the snapshot cannot use it.
+        assert!(cache.longest(&[1, 2, 9, 4]).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn longer_warm_snapshots_win_and_fit_the_budget() {
+        let dir = std::env::temp_dir().join(format!("hoshino-warm-many-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut cache = cache_for_test(&dir, 1);
+        cache.store_warm(&[1, 2], &capture_of(2));
+        cache.store_warm(&[1, 2, 3, 4], &capture_of(4));
+        // The budget is one byte, so only the newest entry survives.
+        let (n, _) = cache.longest(&[1, 2, 3, 4, 5]).expect("newest hit");
+        assert_eq!(n, 4);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
