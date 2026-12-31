@@ -2,3 +2,5 @@
 /.pi/
 /openspec/
 /.agents/private/
+
+__pycache__/
