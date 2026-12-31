@@ -1728,6 +1728,10 @@ impl Inference {
             scale,
             0,
         );
+        // The whole window comes back because the device rows are `ctx`-strided;
+        // only the first `kv_gpu` of each head hold the partial. Unreachable
+        // unless `--kv-gpu-ctx` spills KV to host, and then the readback is the
+        // price of merging two tiers, not something the read size can fix.
         let scores = self.read_f32(&self.scores, N_HEADS * self.ctx)?;
         self.scores = backend::attn_softmax(self.scores.clone(), N_HEADS, self.kv_gpu, self.ctx, 0);
         self.attn_raw = backend::attn_output(
