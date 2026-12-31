@@ -37,6 +37,57 @@ pub trait Backend: burn::backend::Backend {
         unimplemented!("swiglu_into runs on the cube backend")
     }
 
+    /// `out = gelu(gate) * up`, the Gemma feed-forward activation.
+    #[fusion(dtype = out, shape = out)]
+    fn gelu_mul_into(
+        gate: FloatTensor<Self>,
+        up: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (gate, up, out, n);
+        unimplemented!("gelu_mul_into runs on the cube backend")
+    }
+
+    /// Interleaved RoPE weighted by the model's per-pair frequency factors.
+    #[fusion(dtype = x, shape = x)]
+    fn rope_norm(        x: FloatTensor<Self>,
+        freq: FloatTensor<Self>,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos: usize,
+        theta: f32,
+    ) -> FloatTensor<Self> {
+        let _ = (x, freq, n_heads, head_dim, rope_dim, pos, theta);
+        unimplemented!("rope_norm runs on the cube backend")
+    }
+
+    /// `out = x * factor` over the first `n` elements.
+    #[fusion(dtype = out, shape = out)]
+    fn scale_into(
+        x: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        factor: f32,
+        n: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (x, out, factor, n);
+        unimplemented!("scale_into runs on the cube backend")
+    }
+
+    /// `out = x * table[offset .. offset + n]`.
+    #[fusion(dtype = out, shape = out)]
+    fn mul_slice(
+        x: FloatTensor<Self>,
+        table: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n: usize,
+        offset: usize,
+    ) -> FloatTensor<Self> {
+        let _ = (x, table, out, n, offset);
+        unimplemented!("mul_slice runs on the cube backend")
+    }
+
     /// Writes `n` zeros. The buffer is already the output, so fusion keeps its shape.
     #[fusion(dtype = out, shape = out)]
     fn zero(out: FloatTensor<Self>, n: usize) -> FloatTensor<Self> {
@@ -886,6 +937,59 @@ impl Backend for CubeBackend {
         n: usize,
     ) -> FloatTensor<Self> {
         Ops::swiglu(&out.client, &gate.handle, &up.handle, &out.handle, n);
+        out
+    }
+
+    fn gelu_mul_into(
+        gate: FloatTensor<Self>,
+        up: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n: usize,
+    ) -> FloatTensor<Self> {
+        Ops::gelu_mul(&out.client, &gate.handle, &up.handle, &out.handle, n);
+        out
+    }
+
+    fn rope_norm(
+        x: FloatTensor<Self>,
+        freq: FloatTensor<Self>,
+        n_heads: usize,
+        head_dim: usize,
+        rope_dim: usize,
+        pos: usize,
+        theta: f32,
+    ) -> FloatTensor<Self> {
+        Ops::rope_norm(
+            &x.client,
+            &x.handle,
+            &freq.handle,
+            n_heads,
+            head_dim,
+            rope_dim,
+            pos,
+            theta,
+        );
+        x
+    }
+
+    fn scale_into(
+        x: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        factor: f32,
+        n: usize,
+    ) -> FloatTensor<Self> {
+        Ops::scale_into(&out.client, &x.handle, &out.handle, factor, n);
+        out
+    }
+
+    fn mul_slice(
+        x: FloatTensor<Self>,
+        table: FloatTensor<Self>,
+        out: FloatTensor<Self>,
+        n: usize,
+        offset: usize,
+    ) -> FloatTensor<Self> {
+        Ops::mul_slice(&out.client, &x.handle, &table.handle, &out.handle, n, offset);
         out
     }
 
@@ -1875,6 +1979,64 @@ pub fn swiglu_into(gate: Tensor<1>, up: Tensor<1>, out: Tensor<1>, n: usize) -> 
         up.into_dispatch(),
         out.into_dispatch(),
         n,
+    ))
+}
+
+/// `out = gelu(gate) * up`, the Gemma feed-forward activation.
+pub fn gelu_mul_into(gate: Tensor<1>, up: Tensor<1>, out: Tensor<1>, n: usize) -> Tensor<1> {
+    float(Dispatch::gelu_mul_into(
+        gate.into_dispatch(),
+        up.into_dispatch(),
+        out.into_dispatch(),
+        n,
+    ))
+}
+
+/// Interleaved RoPE weighted by the model's per-pair frequency factors.
+pub fn rope_norm(
+    x: Tensor<1>,
+    freq: Tensor<1>,
+    n_heads: usize,
+    head_dim: usize,
+    rope_dim: usize,
+    pos: usize,
+    theta: f32,
+) -> Tensor<1> {
+    float(Dispatch::rope_norm(
+        x.into_dispatch(),
+        freq.into_dispatch(),
+        n_heads,
+        head_dim,
+        rope_dim,
+        pos,
+        theta,
+    ))
+}
+
+/// `out = x * factor` over the first `n` elements.
+pub fn scale_into(x: Tensor<1>, out: Tensor<1>, factor: f32, n: usize) -> Tensor<1> {
+    float(Dispatch::scale_into(
+        x.into_dispatch(),
+        out.into_dispatch(),
+        factor,
+        n,
+    ))
+}
+
+/// `out = x * table[offset .. offset + n]`.
+pub fn mul_slice(
+    x: Tensor<1>,
+    table: Tensor<1>,
+    out: Tensor<1>,
+    n: usize,
+    offset: usize,
+) -> Tensor<1> {
+    float(Dispatch::mul_slice(
+        x.into_dispatch(),
+        table.into_dispatch(),
+        out.into_dispatch(),
+        n,
+        offset,
     ))
 }
 

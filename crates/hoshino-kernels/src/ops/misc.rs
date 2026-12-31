@@ -68,6 +68,40 @@ fn swiglu(gate: &[f32], up: &[f32], out: &mut [f32], n: usize) {
     }
 }
 
+/// `out = gelu(gate) * up`, the tanh form of the gelu that Gemma uses.
+#[cube(launch)]
+fn gelu_mul(gate: &[f32], up: &[f32], out: &mut [f32], n: usize) {
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
+    if i < n {
+        let g = gate[i];
+        let inner = 0.7978845608028654f32 * (g + 0.044715f32 * g * g * g);
+        // tanh(x) = 1 - 2 / (exp(2x) + 1), which avoids a tanh builtin the device may lack.
+        let t = 1.0f32 - 2.0f32 / ((2.0f32 * inner).exp() + 1.0f32);
+        out[i] = 0.5f32 * g * (1.0f32 + t) * up[i];
+    }
+}
+
+/// `out = x * factor` over the first `n` elements.
+#[cube(launch)]
+fn scale_into(x: &[f32], out: &mut [f32], factor: f32, n: usize) {
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
+    if i < n {
+        out[i] = x[i] * factor;
+    }
+}
+
+/// `out = x * table[offset .. offset + n]`, the per-layer embedding slice.
+#[cube(launch)]
+fn mul_slice(x: &[f32], table: &[f32], out: &mut [f32], n: usize, offset: usize) {
+    let i = (CUBE_POS_Y as usize * CUBE_COUNT_X as usize + CUBE_POS_X as usize) * 256usize
+        + UNIT_POS_X as usize;
+    if i < n {
+        out[i] = x[i] * table[offset + i];
+    }
+}
+
 #[cube(launch)]
 fn routed_combine(
     routed: &mut [f32],
@@ -347,6 +381,37 @@ impl super::Ops {
             arg(up, n),
             arg(out, n),
             n,
+        );
+    }
+
+    pub fn gelu_mul(client: &Client, gate: &Handle, up: &Handle, out: &Handle, n: usize) {
+        let (count, block) = grid(n);
+        gelu_mul::launch(client, count, block, arg(gate, n), arg(up, n), arg(out, n), n);
+    }
+
+    pub fn scale_into(client: &Client, x: &Handle, out: &Handle, factor: f32, n: usize) {
+        let (count, block) = grid(n);
+        scale_into::launch(client, count, block, arg(x, n), arg(out, n), factor, n);
+    }
+
+    pub fn mul_slice(
+        client: &Client,
+        x: &Handle,
+        table: &Handle,
+        out: &Handle,
+        n: usize,
+        offset: usize,
+    ) {
+        let (count, block) = grid(n);
+        mul_slice::launch(
+            client,
+            count,
+            block,
+            arg(x, n),
+            arg(table, offset + n),
+            arg(out, n),
+            n,
+            offset,
         );
     }
 

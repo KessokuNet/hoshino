@@ -108,8 +108,16 @@ pub fn load_arch(
             arch.setup(gguf, ctx, cfg)?;
             Ok(Box::new(arch))
         }
-        // `preflight` already rejected everything outside these four.
-        _ => unreachable!("preflight accepts only the four loaders"),
+        "gemma4" => {
+            let eos_id = gguf
+                .eos_id()
+                .ok_or("GGUF is missing tokenizer.ggml.eos_token_id")?;
+            let mut arch = Gemma4Arch::new(gguf, eos_id)?;
+            arch.setup(gguf, ctx)?;
+            Ok(Box::new(arch))
+        }
+        // `preflight` already rejected everything outside these five.
+        _ => unreachable!("preflight accepts only the five loaders"),
     }
 }
 
@@ -120,11 +128,11 @@ pub fn load_arch(
 pub fn preflight(gguf: &hoshino_gguf::GgufFile, family: &str) -> Result<(), String> {
     match family {
         "qwen35" => hoshino_gguf::validate_qwen35_q4_k_m(gguf),
-        "lfm3" | "dory2" | "qwen4exp" => Ok(()),
+        "lfm3" | "dory2" | "qwen4exp" | "gemma4" => Ok(()),
         other => match planned(other) {
             Some(arch) => Err(arch.unimplemented()),
             None => Err(format!(
-                "unsupported model architecture '{other}', expected qwen35, lfm3, dory2 or qwen4exp"
+                "unsupported model architecture '{other}', expected qwen35, lfm3, dory2, qwen4exp or gemma4"
             )),
         },
     }

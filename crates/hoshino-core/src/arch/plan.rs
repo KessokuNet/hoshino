@@ -73,10 +73,6 @@ pub const PLANNED: &[Planned] = &[
         needs: "sliding-window attention, dual RoPE, and GeGLU",
     },
     Planned {
-        name: "gemma4",
-        needs: "per-layer head dims, V-norm, attention softcap, and freq factors",
-    },
-    Planned {
         name: "gemma-embedding2",
         needs: "the gemma4 block run bidirectionally, as an embedding model rather than a decoder",
     },
@@ -147,7 +143,7 @@ mod tests {
         "qwen4exp",
     ];
 
-    const RUNNING: &[&str] = &["qwen35", "lfm3", "qwen4exp"];
+    const RUNNING: &[&str] = &["qwen35", "lfm3", "qwen4exp", "gemma4"];
 
     #[test]
     fn planned_is_infr_minus_what_runs() {
