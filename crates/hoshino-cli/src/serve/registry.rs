@@ -1,9 +1,10 @@
 //! Which models this server can serve.
 //!
-//! The model list is the Hugging Face cache itself: every GGUF `hf download`
-//! left behind is addressable by its file stem, so pulling a model is all it
-//! takes to serve it. The model named on the command line is always listed,
-//! even when it lives outside the cache.
+//! The model list is the Hugging Face cache itself, filtered down to things that
+//! can actually be served: one `repo:QUANT` entry per model, never a shard or a
+//! companion file. Pulling a model with `hf download` is all it takes to serve
+//! it. The model named on the command line is always listed, even when it lives
+//! outside the cache.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

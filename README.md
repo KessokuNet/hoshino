@@ -26,17 +26,25 @@ cargo run --release -p hoshino-cli -- serve --bind 127.0.0.1:8080
 ```
 
 `serve` loads the startup model once, warms the kernels, and listens. Every
-GGUF in the Hugging Face cache (`HF_HUB_CACHE`) is listed on `/v1/models`,
-addressed by its file stem, and loaded on demand: a request naming a different
+servable GGUF in the Hugging Face cache (`HF_HUB_CACHE`) is listed on
+`/v1/models` under `repo:QUANT` — the same shape `--repo` takes, so a listed id
+can be handed straight back — and loaded on demand: a request naming a different
 model drops the resident one and loads that one, so one model holds the card at
 a time and the first request for a model pays the load. A request that names no
 model gets the startup one. A model pulled into the cache while the server runs
-shows up without a restart. Two files sharing a stem are listed as
-`repo:stem`. An OpenAI client can point at it as-is:
+shows up without a restart.
+
+The list holds models, not files: a sharded model appears once, under the first
+shard a loader opens, and the companion files a repo ships next to a model — the
+`mmproj` vision projectors and the `dflash`/`mtp`/`eagle3`/`dspark` drafters —
+are left out, since none of them can be served on its own. Two quants of one
+repo that share a tag are told apart by their whole file name.
+
+An OpenAI client can point at it as-is:
 
 ```
 curl -s localhost:8080/v1/chat/completions -H 'content-type: application/json' \
-  -d '{"model":"Qwen3.5-4B-Q4_K_M","messages":[{"role":"user","content":"Hello"}]}'
+  -d '{"model":"unsloth/Qwen3.5-4B-GGUF:Q4_K_M","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
 Endpoints:

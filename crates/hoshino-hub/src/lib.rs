@@ -136,7 +136,9 @@ fn quant_matches(file: &str, quant: &str) -> bool {
 /// One GGUF the cache holds, ready to be served.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CachedModel {
-    /// Addressable id, derived from the file name and unique within a listing.
+    /// Addressable id, `repo:TAG` like the `-hf owner/name:QUANT` shape, so a
+    /// listed id can be typed straight back into `--repo`. Unique within a
+    /// listing.
     pub id: String,
     /// Hub repo the file came from (`owner/name`), or `local` for a path.
     pub repo: String,
@@ -186,16 +188,17 @@ impl ModelStore {
         &self.cache
     }
 
-    /// Every GGUF in the cache, one entry per model, sorted by id. This is the
-    /// list `serve` offers: a file `hf download` left behind appears here
-    /// without hoshino being told about it.
+    /// Every GGUF in the cache that can be served on its own, one entry per
+    /// model, sorted by id. This is the list `serve` offers: a file
+    /// `hf download` left behind appears here without hoshino being told about
+    /// it.
     pub fn cached(&self) -> Vec<CachedModel> {
         self.cached_with(Vec::new())
     }
 
     /// [`cached`](Self::cached) plus `extra` entries for models that live
-    /// outside the cache. Extras come first, so one of them keeps its bare
-    /// file-stem id when a cached file would otherwise collide with it.
+    /// outside the cache. An extra whose file the scan already lists is dropped,
+    /// so the reading of the name that produces `repo:QUANT` ids wins.
     pub fn cached_with(&self, extra: Vec<CachedModel>) -> Vec<CachedModel> {
         let mut models = match self.client.scan_cache().send() {
             Ok(info) => cache_models(&info),
@@ -211,7 +214,7 @@ impl ModelStore {
             }
         }
         merged.append(&mut models);
-        assign_ids(&mut merged);
+        number_duplicates(&mut merged);
         merged.sort_by(|a, b| a.id.cmp(&b.id));
         merged
     }
@@ -359,21 +362,102 @@ impl ModelStore {
     }
 }
 
-/// GGUF files in a cache scan, one per (repo, file) at its newest revision,
-/// with ids assigned so that no two entries share one.
+/// Companion files `hf download` leaves next to a model: vision projectors,
+/// speculative-decoding drafters, quantiser matrices. None of them can be
+/// served on its own, so they stay out of the model list.
+///
+/// Matched anywhere in the name and case-insensitively, because a drafter is as
+/// often written `Qwen3.5-4B-DFlash-Q8_0` as `dflash-…`, and a file that lands
+/// in the list by accident is worse than one that needs `--file`.
+fn is_sidecar(stem: &str) -> bool {
+    const KEYWORDS: [&str; 6] = ["mmproj", "mtp-", "dflash", "eagle3", "dspark", "imatrix"];
+    let lower = stem.to_ascii_lowercase();
+    KEYWORDS.iter().any(|k| lower.contains(k))
+}
+
+/// What a cache file name says about the model inside it.
+struct ModelName<'a> {
+    /// Stem with any `-00001-of-00002` shard suffix removed.
+    prefix: &'a str,
+    /// Quantisation read off the end of the name, uppercased; the prefix itself
+    /// when the name carries no tag.
+    tag: String,
+}
+
+/// Read a cache file name the way llama.cpp does, and return `None` for a file
+/// that is not a servable model: a sidecar, or a shard past the first.
+fn model_name(file: &str) -> Option<ModelName<'_>> {
+    let stem = strip_gguf(file)?;
+    if is_sidecar(stem) {
+        return None;
+    }
+    let (prefix, shard) = split_shard(stem);
+    if shard != 1 {
+        return None;
+    }
+    let tag = quant_tag(prefix).unwrap_or_else(|| prefix.to_string());
+    Some(ModelName { prefix, tag })
+}
+
+/// The name without its `.gguf` suffix, or `None` when it is not a GGUF.
+fn strip_gguf(file: &str) -> Option<&str> {
+    let cut = file.len().checked_sub(5)?;
+    let name = file.get(..cut)?;
+    file[cut..].eq_ignore_ascii_case(".gguf").then_some(name)
+}
+
+/// `-00001-of-00002` on the end of a stem: the prefix and the shard index. A
+/// name without the suffix is shard one of one.
+fn split_shard(stem: &str) -> (&str, u32) {
+    const TAIL: usize = 15; // `-00001-of-00002`
+    let bytes = stem.as_bytes();
+    if bytes.len() > TAIL {
+        let tail = &bytes[bytes.len() - TAIL..];
+        let digits = |r: std::ops::Range<usize>| tail[r].iter().all(u8::is_ascii_digit);
+        if tail[0] == b'-'
+            && digits(1..6)
+            && tail[6..10].eq_ignore_ascii_case(b"-of-")
+            && digits(10..15)
+        {
+            let index = tail[1..6]
+                .iter()
+                .fold(0u32, |n, d| n * 10 + u32::from(d - b'0'));
+            return (&stem[..stem.len() - TAIL], index);
+        }
+    }
+    (stem, 1)
+}
+
+/// The trailing `-TAG` of a stem, uppercased: `Qwen3.5-4B-Q4_K_M` → `Q4_K_M`,
+/// `Qwen3.5-0.8B.F32` → `F32`.
+fn quant_tag(prefix: &str) -> Option<String> {
+    let bytes = prefix.as_bytes();
+    let mut start = bytes.len();
+    while start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_') {
+        start -= 1;
+    }
+    let separator = *bytes.get(start.checked_sub(1)?)?;
+    if separator != b'-' && separator != b'.' || start == bytes.len() {
+        return None;
+    }
+    Some(prefix[start..].to_ascii_uppercase())
+}
+
+/// GGUF files in a cache scan that can be served on their own, at their newest
+/// revision, with ids assigned so that no two entries share one.
 pub fn cache_models(info: &HFCacheInfo) -> Vec<CachedModel> {
     // Same file in two revisions: the newest blob wins.
     let mut latest: HashMap<(String, String), std::time::SystemTime> = HashMap::new();
-    let mut models: Vec<(CachedModel, std::time::SystemTime)> = Vec::new();
+    let mut models: Vec<(CachedModel, String)> = Vec::new();
     for repo in &info.repos {
         if repo.repo_type != "model" {
             continue;
         }
         for rev in &repo.revisions {
             for file in &rev.files {
-                if !file.file_name.to_ascii_lowercase().ends_with(".gguf") {
+                let Some(name) = model_name(&file.file_name) else {
                     continue;
-                }
+                };
                 let key = (repo.repo_id.clone(), file.file_name.clone());
                 let modified = file.blob_last_modified;
                 let newer = match latest.get(&key) {
@@ -385,7 +469,7 @@ pub fn cache_models(info: &HFCacheInfo) -> Vec<CachedModel> {
                 }
                 latest.insert(key, modified);
                 let model = CachedModel {
-                    id: stem(&file.file_name),
+                    id: format!("{}:{}", repo.repo_id, name.tag),
                     repo: repo.repo_id.clone(),
                     file: file.file_name.clone(),
                     path: file.file_path.clone(),
@@ -394,15 +478,48 @@ pub fn cache_models(info: &HFCacheInfo) -> Vec<CachedModel> {
                     .iter_mut()
                     .find(|(m, _)| m.repo == model.repo && m.file == model.file)
                 {
-                    Some(slot) => slot.0 = model,
-                    None => models.push((model, modified)),
+                    Some(slot) => *slot = (model, name.prefix.to_string()),
+                    None => models.push((model, name.prefix.to_string())),
                 }
             }
         }
     }
-    let mut models: Vec<CachedModel> = models.into_iter().map(|(m, _)| m).collect();
+    let mut models: Vec<CachedModel> = qualify_colliding_tags(models);
+    number_duplicates(&mut models);
     models.sort_by(|a, b| a.id.cmp(&b.id));
     models
+}
+
+/// Two files of one repo can share a quant tag (`instruct-Q4_K_M` next to
+/// `base-Q4_K_M`); those are named by their whole prefix instead, which carries
+/// the only part that tells them apart.
+fn qualify_colliding_tags(models: Vec<(CachedModel, String)>) -> Vec<CachedModel> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for (m, _) in &models {
+        *counts.entry(m.id.clone()).or_default() += 1;
+    }
+    models
+        .into_iter()
+        .map(|(mut model, prefix)| {
+            if counts[&model.id] > 1 {
+                model.id = format!("{}:{}", model.repo, prefix);
+            }
+            model
+        })
+        .collect()
+}
+
+/// Last resort for ids that collide anyway (two files of one repo whose
+/// prefixes match too): number them in listing order.
+fn number_duplicates(models: &mut [CachedModel]) {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for model in models {
+        let n = seen.entry(model.id.clone()).or_default();
+        *n += 1;
+        if *n > 1 {
+            model.id = format!("{}#{}", model.id, n);
+        }
+    }
 }
 
 fn stem(file: &str) -> String {
@@ -410,29 +527,6 @@ fn stem(file: &str) -> String {
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| file.to_string())
-}
-
-/// Two repos shipping the same file name would collide on the bare stem; those
-/// entries are qualified with their repo instead. A stem that survives as a
-/// duplicate (two files of one repo, in different folders) gets an ordinal.
-fn assign_ids(models: &mut [CachedModel]) {
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for m in models.iter() {
-        *counts.entry(m.id.clone()).or_default() += 1;
-    }
-    for m in models.iter_mut() {
-        if counts[&m.id] > 1 {
-            m.id = format!("{}:{}", m.repo, m.id);
-        }
-    }
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    for m in models.iter_mut() {
-        let n = seen.entry(m.id.clone()).or_default();
-        *n += 1;
-        if *n > 1 {
-            m.id = format!("{}#{}", m.id, n);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -542,13 +636,72 @@ mod tests {
             size_on_disk: 1,
             warnings: vec![],
         };
-        let mut models = cache_models(&info);
-        assign_ids(&mut models);
-        models.sort_by(|a, b| a.id.cmp(&b.id));
+        let models = cache_models(&info);
         let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
-        let mut expected = vec!["a/one:Model-Q4_K_M", "b/two:Model-Q4_K_M", "mmproj-Q8_0"];
-        expected.sort_unstable();
-        assert_eq!(ids, expected);
+        // The `mmproj` projector is a sidecar, so only the two real models list,
+        // each under `repo:TAG` even though the two files share a name.
+        assert_eq!(ids, ["a/one:Q4_K_M", "b/two:Q4_K_M"]);
+    }
+
+    #[test]
+    fn sidecars_and_late_shards_stay_out_of_the_list() {
+        use hf_hub::cache::{CachedFileInfo, CachedRepoInfo, CachedRevisionInfo};
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let file = |name: &str| CachedFileInfo {
+            file_name: name.to_string(),
+            file_path: PathBuf::from(format!("/cache/r/snapshots/rev/{name}")),
+            blob_path: PathBuf::from(format!("/cache/r/blobs/{name}")),
+            size_on_disk: 1,
+            blob_last_accessed: UNIX_EPOCH,
+            blob_last_modified: UNIX_EPOCH + Duration::from_secs(1),
+        };
+        let names = [
+            "Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf",
+            "Qwen4-35B-A3B-UD-IQ1_S-00002-of-00002.gguf",
+            "Qwen3.5-4B-DFlash-Q8_0.gguf",
+            "Qwen4-35B-A3B-DFlash2-EQ4.gguf",
+            "Qwen4-35B-A3B-MTP-Q8_0.gguf",
+            "mmproj-BF16.gguf",
+            "Qwen3.5-4B.imatrix.gguf",
+        ];
+        let info = HFCacheInfo {
+            cache_dir: PathBuf::from("/cache"),
+            repos: vec![CachedRepoInfo {
+                repo_id: "owner/repo".to_string(),
+                repo_type: "model",
+                repo_path: PathBuf::from("/cache/owner/repo"),
+                revisions: vec![CachedRevisionInfo {
+                    commit_hash: "rev".into(),
+                    snapshot_path: PathBuf::from("/cache/owner/repo/snapshots/rev"),
+                    size_on_disk: 1,
+                    files: names.iter().map(|n| file(n)).collect(),
+                    refs: vec![],
+                    last_modified: UNIX_EPOCH,
+                }],
+                nb_files: names.len(),
+                size_on_disk: 1,
+                last_accessed: UNIX_EPOCH,
+                last_modified: UNIX_EPOCH,
+            }],
+            size_on_disk: 1,
+            warnings: vec![],
+        };
+        let models = cache_models(&info);
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["owner/repo:IQ1_S"]);
+        // The listed shard is the first one, which is the file a loader opens.
+        assert_eq!(models[0].file, "Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf");
+    }
+
+    #[test]
+    fn a_file_without_a_quant_tag_lists_under_its_name() {
+        let name = model_name("plain.gguf").unwrap();
+        assert_eq!(name.prefix, "plain");
+        assert_eq!(name.tag, "plain");
+        let name = model_name("Owner-Model-BF16.gguf").unwrap();
+        assert_eq!(name.tag, "BF16");
+        assert!(model_name("notes.txt").is_none());
     }
 
     #[test]
