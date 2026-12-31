@@ -109,3 +109,43 @@ pub fn dot_q6k_chunk(
     }
     acc
 }
+
+/// [`dot_q6k_chunk`] against f32 activations (format from `kq_fma` in infr).
+#[cube]
+pub fn dot_q6k_chunk_f32(w: &[u32], block_byte: usize, g: usize, x: &[f32], xb: usize) -> f32 {
+    let half = g / 2usize;
+    let part = g % 2usize;
+    let ql_base = block_byte + half * 64usize;
+    let qh_base = block_byte + Q6K_QH_OFF + half * 32usize;
+    let sc_base = block_byte + Q6K_SCALE_OFF + half * 8usize + part * 4usize;
+    let sc_word = word_at(w, sc_base);
+    let d = f16_word_at(w, block_byte + Q6K_D_OFF);
+    let ql_shift = u32::cast_from(part * 4usize);
+
+    let mut acc = 0.0f32;
+    #[unroll]
+    for sub in 0..2usize {
+        let qh_shift = u32::cast_from(part * 4usize + sub * 2usize);
+        #[unroll]
+        for h in 0..2usize {
+            let mut qsum = 0.0f32;
+            #[unroll]
+            for kk in 0..4usize {
+                let qlw = word_at(w, ql_base + (sub * 8usize + h * 4usize + kk) * 4usize);
+                let qhw = word_at(w, qh_base + (h * 4usize + kk) * 4usize);
+                let qraw = ((qlw >> ql_shift) & 0x0F0F0F0Fu32)
+                    | (((qhw >> qh_shift) & 0x03030303u32) << 4u32);
+                let xe = xb + sub * 32usize + h * 16usize + kk * 4usize;
+                #[unroll]
+                for j in 0..4usize {
+                    let q =
+                        f32::cast_from((qraw >> u32::cast_from(j * 8usize)) & 0xFFu32) - 32.0f32;
+                    qsum += q * x[xe + j];
+                }
+            }
+            let sc = signed_scale_byte(sc_word, sub * 2usize + h);
+            acc += d * sc * qsum;
+        }
+    }
+    acc
+}

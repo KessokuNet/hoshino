@@ -116,3 +116,49 @@ pub fn dot_q5k_chunk(
             - dmin * f32::cast_from(m1) * f32::cast_from(ysum1));
     a0 + a1
 }
+
+/// [`dot_q5k_chunk`] against f32 activations (format from `kq_fma` in infr).
+#[cube]
+pub fn dot_q5k_chunk_f32(w: &[u32], block_word: usize, g: usize, x: &[f32], xb: usize) -> f32 {
+    let s0 = w[block_word + 1usize];
+    let s1 = w[block_word + 2usize];
+    let s2 = w[block_word + 3usize];
+    let d = f16_word_at(w, block_word * 4usize);
+    let dmin = f16_word_at(w, block_word * 4usize + Q5K_DMIN_OFF);
+
+    let (sc0, m0) = k4_scale_min(s0, s1, s2, 2usize * g);
+    let (sc1, m1) = k4_scale_min(s0, s1, s2, 2usize * g + 1usize);
+
+    let qbase = block_word + Q5K_QS_OFF / 4usize + g * 8usize;
+    let qhbase = block_word + Q5K_QH_OFF / 4usize;
+    let sh_lo = u32::cast_from(2usize * g);
+    let sh_hi = u32::cast_from(2usize * g + 1usize);
+
+    let mut qsum0 = 0.0f32;
+    let mut xsum0 = 0.0f32;
+    let mut qsum1 = 0.0f32;
+    let mut xsum1 = 0.0f32;
+    #[unroll]
+    for k in 0..8usize {
+        let qw = w[qbase + k];
+        let qh = w[qhbase + k];
+        let lo = (qw & 0x0F0F0F0Fu32) | (((qh >> sh_lo) & 0x01010101u32) << 4u32);
+        let hi = ((qw >> 4u32) & 0x0F0F0F0Fu32) | (((qh >> sh_hi) & 0x01010101u32) << 4u32);
+        #[unroll]
+        for j in 0..4usize {
+            let sh = u32::cast_from(j * 8usize);
+            let x0 = x[xb + k * 4usize + j];
+            let x1 = x[xb + 32usize + k * 4usize + j];
+            qsum0 += f32::cast_from((lo >> sh) & 0xFFu32) * x0;
+            xsum0 += x0;
+            qsum1 += f32::cast_from((hi >> sh) & 0xFFu32) * x1;
+            xsum1 += x1;
+        }
+    }
+
+    let d0 = d * f32::cast_from(sc0);
+    let m0 = dmin * f32::cast_from(m0);
+    let d1 = d * f32::cast_from(sc1);
+    let m1 = dmin * f32::cast_from(m1);
+    (d0 * qsum0 - m0 * xsum0) + (d1 * qsum1 - m1 * xsum1)
+}
