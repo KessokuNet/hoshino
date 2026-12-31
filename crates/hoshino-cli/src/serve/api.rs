@@ -132,6 +132,7 @@ impl AppState {
         model: &ModelContext,
         prompt_ids: Vec<u32>,
         options: hoshino_core::GenerateOptions,
+        quiet: bool,
     ) -> Result<(mpsc::UnboundedReceiver<TokenEvent>, Arc<AtomicBool>), ApiError> {
         let max_tokens = options.max_tokens;
         let window = self.window(model);
@@ -157,7 +158,7 @@ impl AppState {
         };
         let rx = self
             .engine
-            .submit(target, prompt_ids, options, cancel.clone())
+            .submit(target, prompt_ids, options, cancel.clone(), quiet)
             .map_err(|_| ApiError::busy())?;
         Ok((rx, cancel))
     }
@@ -643,7 +644,7 @@ async fn generate(State(state): State<Arc<AppState>>, body: Bytes) -> Result<Res
     let ids = encode(&model, &req.prompt)?;
     let max_tokens = req.max_tokens.unwrap_or(64);
     let prepared = prepare(&req.sampling, max_tokens, &model.tokenizer, false, None)?;
-    let (rx, cancel) = state.start(&model, ids, prepared.options)?;
+    let (rx, cancel) = state.start(&model, ids, prepared.options, false)?;
     if req.stream {
         Ok(sse_response(
             cancel.clone(),
@@ -771,7 +772,7 @@ async fn chat(State(state): State<Arc<AppState>>, body: Bytes) -> Result<Respons
             stops.push(s.to_string());
         }
     }
-    let (rx, cancel) = state.start(&model, ids, prepared.options)?;
+    let (rx, cancel) = state.start(&model, ids, prepared.options, false)?;
     if req.stream {
         let parser = hoshino_chat::parser::for_model(
             &model.family,
@@ -890,7 +891,7 @@ async fn completions(
     if !eos.is_empty() && !stops.iter().any(|x| x == eos) {
         stops.push(eos.to_string());
     }
-    let (rx, cancel) = state.start(&model, ids, prepared.options)?;
+    let (rx, cancel) = state.start(&model, ids, prepared.options, false)?;
     if req.stream {
         let created = now_seconds();
         let id = format!("cmpl-{created}");
@@ -1016,7 +1017,7 @@ async fn completion(State(state): State<Arc<AppState>>, body: Bytes) -> Result<R
     prepared.options.logprobs_top = n_probs;
     let stops = prepared.stops.clone();
     let settings = settings(&prepared);
-    let (rx, cancel) = state.start(&model, ids.clone(), prepared.options)?;
+    let (rx, cancel) = state.start(&model, ids.clone(), prepared.options, false)?;
     if req.stream {
         Ok(sse_response(
             cancel.clone(),

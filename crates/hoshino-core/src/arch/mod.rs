@@ -33,6 +33,42 @@ pub(crate) fn cancel_requested(cancel: Option<&std::sync::atomic::AtomicBool>) -
     cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
 }
 
+/// Tokens per prefill chunk. llama.cpp calls this the ubatch: a chunk keeps the
+/// kernels in their efficient tile range on a long prompt and makes progress
+/// countable in tokens rather than layers.
+pub const PREFILL_CHUNK: usize = 512;
+
+/// Run a prompt through its prefill one chunk at a time, reporting progress.
+///
+/// A prefill is resumable — it starts at `state.tokens.len()` — so each call
+/// only embeds and runs the tokens the previous chunk left out. `run` is the
+/// architecture's own prefill, and its last result is the one returned.
+pub fn chunked_prefill<F>(
+    ids: &[u32],
+    from: usize,
+    progress: &mut crate::progress::Progress,
+    mut run: F,
+) -> Result<Option<hoshino_kernels::backend::Tensor<1>>, String>
+where
+    F: FnMut(&[u32]) -> Result<Option<hoshino_kernels::backend::Tensor<1>>, String>,
+{
+    if from >= ids.len() {
+        return Ok(None);
+    }
+    let mut upto = (from + PREFILL_CHUNK).min(ids.len());
+    loop {
+        let last = run(&ids[..upto])?;
+        if last.is_none() {
+            return Ok(None);
+        }
+        progress.step(upto);
+        if upto == ids.len() {
+            return Ok(last);
+        }
+        upto = (upto + PREFILL_CHUNK).min(ids.len());
+    }
+}
+
 /// Construct a [`ModelArch`] from a parsed GGUF. Shared by the CLI and benches.
 pub fn load_arch(
     gguf: &hoshino_gguf::GgufFile,

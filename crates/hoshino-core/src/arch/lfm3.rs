@@ -1449,6 +1449,7 @@ impl Inference {
             resume = 0;
         }
         let prefill_start = Instant::now();
+        let mut progress = crate::progress::Progress::prefill(quiet, prompt_len);
         let mut prefilled = resume;
         let mut chunk_idx = 0usize;
         let mut prefill_cancelled = false;
@@ -1472,15 +1473,7 @@ impl Inference {
                 .record(&prompt_ids[prefilled..prefilled + count]);
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             prefilled += count;
-            tracing::debug!(
-                arch = "lfm3",
-                phase = "prefill_progress",
-                prompt_tokens = prompt_len,
-                prefilled_tokens = prefilled,
-                prefix_cached = resume,
-                chunk = chunk_idx,
-                "prefill progress"
-            );
+            progress.step(prefilled);
             if prefilled == prompt_len || crate::prefix::should_store(prefilled, prompt_len) {
                 self.store_prefix(prompt_ids, prefilled);
                 let boundary = options.cache_boundary;
@@ -1500,6 +1493,9 @@ impl Inference {
             }
         }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+        if !prefill_cancelled {
+            progress.prefill_done(prefilled);
+        }
         let mut vram_peak_mb = crate::arch::qwen35::vram_used_mb();
         let mut generated: Vec<Token> = Vec::with_capacity(max_tokens);
         let mut last = 0u32;
@@ -1517,6 +1513,7 @@ impl Inference {
         }
         let mut decode_total_ms = 0.0f64;
         let mut steps_timed = 0usize;
+        let mut decode_progress = crate::progress::Progress::decode(quiet, max_tokens);
         for step in 0..max_tokens.saturating_sub(1) {
             if stop == StopReason::Eos || stop == StopReason::Cancelled {
                 break;
@@ -1542,6 +1539,7 @@ impl Inference {
             steps_timed += 1;
             vram_peak_mb = vram_peak_mb.max(crate::arch::qwen35::vram_used_mb());
             generated.push(Token::plain(last));
+            decode_progress.step(generated.len());
             if last == self.eos_id {
                 stop = StopReason::Eos;
                 break;
@@ -1554,6 +1552,7 @@ impl Inference {
         if stop == StopReason::Cancelled {
             hoshino_kernels::backend::sync();
         }
+        decode_progress.decode_done(generated.len());
         let decode_ms_per_tok = if steps_timed > 0 {
             decode_total_ms / steps_timed as f64
         } else {

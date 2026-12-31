@@ -4,6 +4,7 @@ pub mod expert;
 pub mod experts;
 pub mod kv;
 pub mod prefix;
+pub mod progress;
 mod resident;
 pub mod sample;
 pub mod span_time;

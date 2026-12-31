@@ -109,7 +109,7 @@ pub async fn run(cfg: ServeConfig) -> Result<(), String> {
             return;
         };
         if let Ok((mut rx, _cancel)) =
-            warm.start(&model, ids, hoshino_core::GenerateOptions::greedy(2))
+            warm.start(&model, ids, hoshino_core::GenerateOptions::greedy(2), true)
         {
             while let Some(ev) = rx.recv().await {
                 if matches!(ev, TokenEvent::Done(_) | TokenEvent::Failed(_)) {

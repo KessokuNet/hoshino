@@ -2083,6 +2083,7 @@ impl Inference {
         let prefill_start = Instant::now();
         let prompt_len = prompt_ids.len();
         let mut prefilled = resume;
+        let mut progress = crate::progress::Progress::prefill(quiet, prompt_len);
         let chunk = PREFILL_CHUNK;
         let mut chunk_idx = 0usize;
         let mut prefill_cancelled = false;
@@ -2105,15 +2106,7 @@ impl Inference {
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             tracing::trace!(chunk = chunk_idx, tokens = count, ms, "prefill chunk done");
             prefilled += count;
-            tracing::debug!(
-                arch = "qwen35",
-                phase = "prefill_progress",
-                prompt_tokens = prompt_len,
-                prefilled_tokens = prefilled,
-                prefix_cached = resume,
-                chunk = chunk_idx,
-                "prefill progress"
-            );
+            progress.step(prefilled);
             chunk_idx += 1;
             // The device state is consistent at a chunk end. A grid boundary
             // there is the next request's resume point, including a prompt
@@ -2136,6 +2129,9 @@ impl Inference {
             }
         }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
+        if !prefill_cancelled {
+            progress.prefill_done(prefilled);
+        }
         let mut vram_peak_mb = vram_used_mb();
 
         // decode: the first generated token belongs at position prompt_len
@@ -2161,6 +2157,7 @@ impl Inference {
         }
         let mut decode_total_ms = 0.0f64;
         let mut steps_timed = 0usize;
+        let mut decode_progress = crate::progress::Progress::decode(quiet, max_tokens);
 
         for step in 0..max_tokens.saturating_sub(1) {
             if stop != crate::StopReason::MaxTokens {
@@ -2198,6 +2195,7 @@ impl Inference {
             generated.push(Token::emitted(tok, &raw, options.logprobs_top));
             history.push(tok);
             last_tok = tok;
+            decode_progress.step(generated.len());
             if tok == self.eos_id {
                 stop = crate::StopReason::Eos;
                 break;
@@ -2215,6 +2213,7 @@ impl Inference {
             self.stepped.clear();
         }
         vram_peak_mb = vram_peak_mb.max(vram_used_mb());
+        decode_progress.decode_done(generated.len());
         let decode_ms_per_tok = if steps_timed > 0 {
             decode_total_ms / steps_timed as f64
         } else {

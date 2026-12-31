@@ -951,6 +951,7 @@ impl Inference {
             resume = 0;
         }
         let t0 = Instant::now();
+        let mut progress = crate::progress::Progress::prefill(quiet, prompt_len);
         let mut prefilled = resume;
         let mut prefill_cancelled = false;
         for pos in resume..prompt_len {
@@ -961,14 +962,7 @@ impl Inference {
             self.forward(pos)?;
             self.stepped.record(&[prompt_ids[pos]]);
             prefilled = pos + 1;
-            tracing::debug!(
-                arch = "dory2",
-                phase = "prefill_progress",
-                prompt_tokens = prompt_len,
-                prefilled_tokens = prefilled,
-                prefix_cached = resume,
-                "prefill progress"
-            );
+            progress.step(prefilled);
             if options.is_cancelled() {
                 prefill_cancelled = true;
                 break;
@@ -991,6 +985,9 @@ impl Inference {
             }
         }
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if !prefill_cancelled {
+            progress.prefill_done(prefilled);
+        }
         let computed = prefilled.saturating_sub(resume);
         let mut vram_peak_mb = vram_used_mb();
         let mut generated: Vec<Token> = Vec::with_capacity(max_tokens);
@@ -1011,6 +1008,7 @@ impl Inference {
         }
         let mut decode_ms = 0.0;
         let mut steps = 0usize;
+        let mut decode_progress = crate::progress::Progress::decode(quiet, max_tokens);
         for step in 0..max_tokens.saturating_sub(1) {
             if stop != crate::StopReason::MaxTokens {
                 break;
@@ -1040,6 +1038,7 @@ impl Inference {
             generated.push(Token::plain(tok));
             history.push(tok);
             last = tok;
+            decode_progress.step(generated.len());
             if tok == self.eos_id && !options.sample.ignore_eos {
                 stop = crate::StopReason::Eos;
                 break;
@@ -1053,6 +1052,7 @@ impl Inference {
             hoshino_kernels::backend::sync();
         }
         vram_peak_mb = vram_peak_mb.max(vram_used_mb());
+        decode_progress.decode_done(generated.len());
         let decode_ms_per_tok = if steps > 0 {
             decode_ms / steps as f64
         } else {

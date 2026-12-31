@@ -2263,11 +2263,15 @@ impl super::ModelArch for Qwen4expArch {
             // Distinct from the `prefill` instrument span so the two do not
             // merge into one row: this one covers the whole prompt step.
             let _ps = tracing::trace_span!("prompt", tokens = prompt_len).entered();
-            let mixed = self.trunk.as_mut().expect("arch not set up").prefill(
-                prompt_ids,
-                &mut state,
-                options.cancel.as_deref(),
-            )?;
+            let mut progress = crate::progress::Progress::prefill(quiet, prompt_len);
+            let cancel = options.cancel.as_deref();
+            let mixed = {
+                let trunk = self.trunk.as_mut().expect("arch not set up");
+                crate::arch::chunked_prefill(prompt_ids, resume, &mut progress, |upto| {
+                    trunk.prefill(upto, &mut state, cancel)
+                })?
+            };
+            progress.prefill_done(prompt_len);
             if let Some(mixed) = mixed {
                 prefilled = prompt_len;
                 if options.is_cancelled() {
@@ -2384,6 +2388,7 @@ impl super::ModelArch for Qwen4expArch {
         let mut steps_timed = 0usize;
         // Span scope the CLI report sums step/block/moe/head timings under.
         let _decode = tracing::trace_span!("decode").entered();
+        let mut progress = crate::progress::Progress::decode(quiet, options.max_tokens);
 
         for step in 0..options.max_tokens {
             if stop != super::StopReason::MaxTokens {
@@ -2412,6 +2417,7 @@ impl super::ModelArch for Qwen4expArch {
             };
             generated.push(super::Token::emitted(tok, &logits, options.logprobs_top));
             history.push(tok);
+            progress.step(generated.len());
             if options.is_cancelled() || !on_token(tok) {
                 stop = super::StopReason::Cancelled;
                 break;
@@ -2457,6 +2463,7 @@ impl super::ModelArch for Qwen4expArch {
         if stop == super::StopReason::Cancelled {
             hoshino_kernels::backend::sync();
         }
+        progress.decode_done(generated.len());
 
         let decode_ms_per_tok = if steps_timed > 0 {
             decode_total_ms / steps_timed as f64

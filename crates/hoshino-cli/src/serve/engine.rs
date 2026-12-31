@@ -150,6 +150,7 @@ pub trait GenerationHandle: Send + Sync {
         prompt_ids: Vec<u32>,
         options: GenerateOptions,
         cancel: Arc<AtomicBool>,
+        quiet: bool,
     ) -> Result<mpsc::UnboundedReceiver<TokenEvent>, String>;
 
     /// The window a model is resident with, `None` while it is not loaded.
@@ -166,6 +167,8 @@ struct GenerationJob {
     cancel: Arc<AtomicBool>,
     /// Prompt plus requested tokens: the window has to hold at least this.
     needed: usize,
+    /// Whether this job stays out of the progress log.
+    quiet: bool,
 }
 
 /// The resident engine: one thread, one job at a time, bounded queue.
@@ -234,15 +237,19 @@ impl Engine {
                     residency.busy(&job.model.id, true);
                     let cancel = job.cancel.clone();
                     let tx = job.token_tx.clone();
-                    let result =
-                        arch.generate_stream(&job.prompt_ids, &job.options, true, &mut |tok| {
+                    let result = arch.generate_stream(
+                        &job.prompt_ids,
+                        &job.options,
+                        job.quiet,
+                        &mut |tok| {
                             if cancel.load(Ordering::Relaxed) {
                                 false
                             } else {
                                 let _ = tx.send(TokenEvent::Token(tok));
                                 true
                             }
-                        });
+                        },
+                    );
                     match &result {
                         Ok(rep) => {
                             tracing::info!(
@@ -358,6 +365,7 @@ impl GenerationHandle for Engine {
         prompt_ids: Vec<u32>,
         options: GenerateOptions,
         cancel: Arc<AtomicBool>,
+        quiet: bool,
     ) -> Result<mpsc::UnboundedReceiver<TokenEvent>, String> {
         let (token_tx, token_rx) = mpsc::unbounded_channel();
         let needed = prompt_ids.len() + options.max_tokens;
@@ -368,6 +376,7 @@ impl GenerationHandle for Engine {
             token_tx,
             cancel,
             needed,
+            quiet,
         };
         self.tx
             .try_send(job)
