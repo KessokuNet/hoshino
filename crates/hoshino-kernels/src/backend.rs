@@ -2082,6 +2082,19 @@ pub fn read_f32(buf: &Tensor<1>, n: usize) -> Result<Vec<f32>, String> {
     Ok(all[..n].to_vec())
 }
 
+/// Read `n` floats starting at `offset` by copying that range into a scratch
+/// buffer first. A plain readback copies the whole tensor, which for a
+/// window-sized KV pool is hundreds of megabytes per layer, i.e. seconds per
+/// request; a tensor view is not usable here because `into_data` on one panics.
+pub fn read_f32_at(buf: &Tensor<1>, offset: usize, n: usize) -> Result<Vec<f32>, String> {
+    if offset == 0 && n >= buf.dims()[0] {
+        return read_f32(buf, n);
+    }
+    let scratch = alloc_f32(&buf.device(), n);
+    let scratch = copy_f32(buf.clone(), offset, scratch, 0, n);
+    read_f32(&scratch, n)
+}
+
 /// `ids` and the sampled token are u32 bit patterns in an f32 allocation,
 /// the same layout the kernels index.
 pub fn read_u32(buf: &Tensor<1>, n: usize) -> Result<Vec<u32>, String> {

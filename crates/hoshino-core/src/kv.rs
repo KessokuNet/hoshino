@@ -187,8 +187,8 @@ impl PagedKv {
         }
         let used_slots = self.table.iter().copied().max().unwrap_or(0) as usize + 1;
         let read_len = (used_slots * self.block_elems).min(self.max_slots * self.block_elems);
-        let k = backend::read_f32(&self.k_dev, read_len)?;
-        let v = backend::read_f32(&self.v_dev, read_len)?;
+        let k = backend::read_f32_at(&self.k_dev, 0, read_len)?;
+        let v = backend::read_f32_at(&self.v_dev, 0, read_len)?;
         let mut out_k = Vec::with_capacity(n * self.row);
         let mut out_v = Vec::with_capacity(n * self.row);
         for t in 0..n {

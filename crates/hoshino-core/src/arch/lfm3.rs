@@ -512,10 +512,15 @@ impl Inference {
 
     fn reset_state(&mut self) {
         let c = &self.client;
-        let kv_len = self.ctx * self.cfg.n_kv * self.cfg.head_dim;
+        // Only the positions the live state covered were written; clearing the
+        // whole window costs a full-pool memset per request.
+        let covered = self.stepped.len().next_multiple_of(32).min(self.ctx);
+        let kv_len = covered * self.cfg.n_kv * self.cfg.head_dim;
         for (k, v) in self.kv.values() {
-            Ops::zero(c, k, kv_len);
-            Ops::zero(c, v, kv_len);
+            if kv_len > 0 {
+                Ops::zero(c, k, kv_len);
+                Ops::zero(c, v, kv_len);
+            }
         }
         let conv_len = (self.cfg.l_cache - 1) * self.cfg.hidden;
         for state in self.conv.values() {

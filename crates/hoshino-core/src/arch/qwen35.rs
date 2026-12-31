@@ -615,16 +615,26 @@ impl Inference {
     }
 
     pub fn reset_state(&mut self) {
-        let kv_n = self.kv_gpu * N_KV * HEAD_DIM;
+        // The pool is sized for the whole window, but only the positions the
+        // live state covered were ever written. Zeroing the rest is a memset of
+        // the full window, which costs seconds once the window is 32k.
+        let covered = self.stepped.len().next_multiple_of(32);
+        let row = N_KV * HEAD_DIM;
+        let gpu = covered.min(self.kv_gpu);
+        let kv_n = gpu * row;
         let layers: Vec<usize> = self.kv_cache.keys().copied().collect();
-        for il in layers {
-            let (k, v) = self.kv_cache.remove(&il).expect("kv layer");
-            self.kv_cache
-                .insert(il, (backend::zero(k, kv_n), backend::zero(v, kv_n)));
+        if kv_n > 0 {
+            for il in layers {
+                let (k, v) = self.kv_cache.remove(&il).expect("kv layer");
+                self.kv_cache
+                    .insert(il, (backend::zero(k, kv_n), backend::zero(v, kv_n)));
+            }
         }
+        let host = covered.saturating_sub(self.kv_gpu) * row;
         for (k, v) in self.kv_host.values_mut() {
-            k.fill(0.0);
-            v.fill(0.0);
+            let host = host.min(k.len()).min(v.len());
+            k[..host].fill(0.0);
+            v[..host].fill(0.0);
         }
         let gdn_n = N_V_HEADS * GDN_DIM * GDN_DIM;
         let linear: Vec<usize> = self.gdn_state.keys().copied().collect();
@@ -706,9 +716,11 @@ impl Inference {
         let mut kv_v = Vec::with_capacity(kv_layers.len());
         for il in kv_layers {
             let (k, v) = &self.kv_cache[&il];
-            // The snapshot is the whole prefix, whichever tier holds it.
-            let mut kk = self.read_f32(k, gpu * row)?;
-            let mut vv = self.read_f32(v, gpu * row)?;
+            // The snapshot is the whole prefix, whichever tier holds it, and
+            // the read goes through a view: the tensor is sized for the window,
+            // so a plain readback would copy the window per layer.
+            let mut kk = backend::read_f32_at(k, 0, gpu * row)?;
+            let mut vv = backend::read_f32_at(v, 0, gpu * row)?;
             if n_tokens > gpu {
                 let (hk, hv) = &self.kv_host[&il];
                 let host = (n_tokens - gpu) * row;
