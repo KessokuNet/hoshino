@@ -1838,13 +1838,16 @@ fn moe_prefill_impl(
         let out = backend::gated_add_batch(routed, shared, glyph, n, ne);
         return Ok(Some(out));
     }
-    // Experts staged and launched per GEMM. 16 measured 6.8% faster than 32 on
-    // a 241-token Qwen4 prefill; 20 was 15% slower, so this is not monotonic.
+    // Experts staged and launched once per layer: every expert the prompt
+    // touches is uploaded a single time and then dotted against all of its
+    // tokens, so the upload never repeats and each launch is as long as the
+    // routing allows. Measured 25% faster than a 16-expert batch on a 241-token
+    // Qwen4 prefill; the knob stays for tuning.
     let expert_batch: usize = std::env::var("HOSHINO_EXPERT_BATCH")
         .ok()
         .and_then(|s| s.parse().ok())
         .filter(|&v: &usize| v > 0)
-        .unwrap_or(16);
+        .unwrap_or(w.n_expert);
     // Gate and up for each expert batch: both projections are staged together
     // (each used expert's gate and up slices are contiguous in their own tensors).
     let gate_up_complete =
