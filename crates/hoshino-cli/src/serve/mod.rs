@@ -69,6 +69,7 @@ pub async fn run(cfg: ServeConfig) -> Result<(), String> {
         cfg.slots,
         cfg.runtime.trunk_config(),
     ));
+    let residency = engine.residency();
     let ready = Arc::new(AtomicBool::new(false));
     let state = Arc::new(AppState::new(
         engine,
@@ -77,6 +78,7 @@ pub async fn run(cfg: ServeConfig) -> Result<(), String> {
         cfg.slots,
         default_model,
         ready.clone(),
+        residency,
     ));
 
     let app = api::router(state.clone())

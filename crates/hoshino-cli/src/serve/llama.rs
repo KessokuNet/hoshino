@@ -286,13 +286,18 @@ pub fn props(model: &ModelContext, ctx: usize, total_slots: usize) -> Value {
     })
 }
 
-/// `GET /slots`: one slot, because the engine runs one generation at a time.
-pub fn slot(ctx: usize) -> Value {
+/// `GET /slots`: one entry per model the engine holds on the device.
+///
+/// llama-server numbers its slots because it runs several conversations at
+/// once; here a slot is a resident model, since the engine runs one generation
+/// at a time and keeps several models loaded.
+pub fn resident(id: usize, model: &str, ctx: usize, busy: bool) -> Value {
     json!({
-        "id": 0,
+        "id": id,
+        "model": model,
         "n_ctx": ctx,
         "speculative": false,
-        "is_processing": false,
+        "is_processing": busy,
     })
 }
 

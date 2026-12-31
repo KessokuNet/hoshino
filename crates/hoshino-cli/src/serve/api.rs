@@ -27,7 +27,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::engine::{GenerationHandle, ModelTarget, TokenEvent};
+use super::engine::{GenerationHandle, ModelTarget, Residency, TokenEvent};
 use super::error::ApiError;
 use super::llama;
 use super::registry::{ModelContext, Registry};
@@ -39,7 +39,10 @@ pub struct AppState {
     /// Opened metadata (tokenizer, template, FIM) per model id. The first
     /// request for a model reads its GGUF header; later ones reuse it.
     contexts: Mutex<HashMap<String, Arc<ModelContext>>>,
+    /// The window a model may grow to: the `--context` flag, else its own.
     pub ctx: usize,
+    /// What the engine currently holds on the device; `/slots` reads it.
+    pub residency: Arc<Residency>,
     /// How many models the engine keeps resident; `/props` reports it as
     /// `total_slots` so a client can see the residency cap.
     pub slots: usize,
@@ -65,12 +68,14 @@ impl AppState {
         slots: usize,
         default_model: String,
         ready: Arc<AtomicBool>,
+        residency: Arc<Residency>,
     ) -> Self {
         Self {
             engine,
             registry,
             contexts: Mutex::new(HashMap::new()),
             ctx,
+            residency,
             slots,
             ready,
             default_model,
@@ -110,6 +115,16 @@ impl AppState {
         Ok(ctx)
     }
 
+    /// The window a model runs with right now, or the largest it would be
+    /// opened at when it is not resident. Everything a client sees — `/props`,
+    /// `/slots`, the default `n_predict` — comes from here, so a request is
+    /// never sized against a training length the card cannot hold.
+    pub fn window(&self, model: &ModelContext) -> usize {
+        self.engine
+            .window(&model.id)
+            .unwrap_or_else(|| Residency::ceiling(model.ctx))
+    }
+
     /// Validate and schedule one job, returning its token stream and the
     /// cancellation flag the caller must keep alive.
     pub(super) fn start(
@@ -119,18 +134,19 @@ impl AppState {
         options: hoshino_core::GenerateOptions,
     ) -> Result<(mpsc::UnboundedReceiver<TokenEvent>, Arc<AtomicBool>), ApiError> {
         let max_tokens = options.max_tokens;
+        let window = self.window(model);
         if prompt_ids.is_empty() {
             return Err(ApiError::invalid("prompt is empty"));
         }
         if max_tokens == 0 {
             return Err(ApiError::invalid("max_tokens must be at least 1"));
         }
-        if prompt_ids.len() + max_tokens > model.ctx {
+        if prompt_ids.len() + max_tokens > window {
             return Err(ApiError::invalid(format!(
-                "prompt ({} tokens) + max_tokens ({}) exceeds the context window of {}",
+                "prompt ({} tokens) + max_tokens ({}) exceeds the window of {} tokens this card can hold for the model",
                 prompt_ids.len(),
                 max_tokens,
-                model.ctx
+                window
             )));
         }
         let cancel = Arc::new(AtomicBool::new(false));
@@ -958,7 +974,10 @@ async fn completion(State(state): State<Arc<AppState>>, body: Bytes) -> Result<R
     }
     let model = state.model(req.model.as_deref()).await?;
     let (ids, prompt_text) = llama_prompt(&model, req.prompt.as_ref())?;
-    let max_tokens = llama_max_tokens(req.n_predict, model.ctx.saturating_sub(ids.len()));
+    let max_tokens = llama_max_tokens(
+        req.n_predict,
+        state.window(&model).saturating_sub(ids.len()),
+    );
     let mut sampling = req.sampling;
     if let Some(seed) = req.seed {
         sampling.seed = (seed >= 0).then_some(seed as u64);
@@ -1111,13 +1130,29 @@ async fn props(
         .ok()
         .and_then(|n| n.model);
     let model = state.model(query.model.or(posted).as_deref()).await?;
-    Ok(Json(llama::props(&model, model.ctx, state.slots)).into_response())
+    // Report the window the model actually runs with once it is resident; a
+    // model that has not loaded yet reports the ceiling the engine would try,
+    // never the training length it declares.
+    let ctx = state.window(&model);
+    Ok(Json(llama::props(&model, ctx, state.slots)).into_response())
 }
 
-/// `GET /slots`: the engine runs one generation at a time, so there is one.
+/// `GET /slots`: the models the engine holds, which is what a slot means here.
+/// Before the first request nothing is loaded, so the default model is shown
+/// with the window it would open at and no work in flight.
 async fn slots(State(state): State<Arc<AppState>>) -> Result<Response, ApiError> {
-    let model = state.model(None).await?;
-    Ok(Json(json!([llama::slot(model.ctx)])).into_response())
+    let resident = state.residency.list();
+    if resident.is_empty() {
+        let model = state.model(None).await?;
+        let ctx = state.window(&model);
+        return Ok(Json(json!([llama::resident(0, &model.id, ctx, false)])).into_response());
+    }
+    let slots: Vec<Value> = resident
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| llama::resident(i, &r.id, r.ctx, r.busy))
+        .collect();
+    Ok(Json(json!(slots)).into_response())
 }
 
 // ---- /tokenize, /detokenize (llama-server compatible) ----
@@ -2142,6 +2177,7 @@ mod tests {
             registry: Arc::new(Registry::fixed(vec![entry("test-model")])),
             contexts: Mutex::new(contexts),
             ctx: 128,
+            residency: Arc::new(Residency::default()),
             slots: 1,
             ready: Arc::new(AtomicBool::new(ready)),
             default_model: "test-model".into(),
@@ -2230,6 +2266,7 @@ mod tests {
             registry: Arc::new(Registry::fixed(vec![entry("one"), entry("two")])),
             contexts: Mutex::new(HashMap::new()),
             ctx: 128,
+            residency: Arc::new(Residency::default()),
             slots: 1,
             ready: Arc::new(AtomicBool::new(true)),
             default_model: "one".into(),

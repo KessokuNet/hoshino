@@ -15,6 +15,7 @@
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use hoshino_core::GenerateOptions;
@@ -27,8 +28,105 @@ use tokio::sync::mpsc;
 pub struct ModelTarget {
     pub id: String,
     pub path: PathBuf,
-    /// The window this model was opened with.
+    /// The window the model may grow to: the flag when one was given, else the
+    /// window the GGUF declares. The engine picks the largest size at or below
+    /// this that the card can hold and the request needs.
     pub ctx: usize,
+}
+
+/// Smallest window the fit ladder will settle on. Below this a request has
+/// almost no room to answer, so failing loudly beats running half-alive.
+const MIN_CTX: usize = 256;
+
+/// Highest window the automatic choice will try. A model may declare its
+/// training length (Qwen3.5 declares 262144) and a failed allocation that size
+/// can leave the driver paging, so the ladder starts from what a chat server
+/// can actually use and halves from there.
+const MAX_AUTO_CTX: usize = 32768;
+
+/// One model currently holding weights on the device.
+#[derive(Debug, Clone)]
+pub struct Resident {
+    pub id: String,
+    /// The window it was actually opened with, after fitting.
+    pub ctx: usize,
+    pub busy: bool,
+}
+
+/// The engine's residency list, readable from the HTTP layer.
+///
+/// The engine thread owns the models; this is only a mirror of what it holds,
+/// so `/slots` can report real residents instead of inventing one.
+#[derive(Default)]
+pub struct Residency {
+    inner: Mutex<Vec<Resident>>,
+}
+
+impl Residency {
+    pub fn list(&self) -> Vec<Resident> {
+        self.inner.lock().unwrap().clone()
+    }
+
+    /// The window a resident model runs with, `None` when it is not loaded.
+    pub fn window(&self, id: &str) -> Option<usize> {
+        self.inner
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|r| r.id == id)
+            .map(|r| r.ctx)
+    }
+
+    fn loaded(&self, id: &str, ctx: usize) {
+        let mut list = self.inner.lock().unwrap();
+        match list.iter_mut().find(|r| r.id == id) {
+            Some(r) => {
+                r.ctx = ctx;
+                r.busy = false;
+            }
+            None => list.push(Resident {
+                id: id.to_string(),
+                ctx,
+                busy: false,
+            }),
+        }
+    }
+
+    fn busy(&self, id: &str, busy: bool) {
+        if let Some(r) = self.inner.lock().unwrap().iter_mut().find(|r| r.id == id) {
+            r.busy = busy;
+        }
+    }
+
+    fn removed(&self, id: &str) {
+        self.inner.lock().unwrap().retain(|r| r.id != id);
+    }
+
+    /// Windows to try for a model, largest first: the ceiling, then halves of
+    /// it, stopping at what the request needs (and never below [`MIN_CTX`]).
+    ///
+    /// This is the whole of the automatic sizing. The card decides, not an
+    /// estimate: a window that does not fit fails to allocate, and the next
+    /// halving is tried.
+    /// The highest window the engine will try for a model declaring this
+    /// length. `/props` reports it for a model that has not loaded yet, so a
+    /// client never sizes a request against a training length the card cannot
+    /// hold.
+    pub fn ceiling(declared: usize) -> usize {
+        declared.min(MAX_AUTO_CTX).max(MIN_CTX)
+    }
+
+    pub fn ladder(ceiling: usize, needed: usize) -> Vec<usize> {
+        let ceiling = Self::ceiling(ceiling);
+        let floor = needed.clamp(MIN_CTX, ceiling);
+        let mut out = vec![ceiling];
+        let mut window = ceiling;
+        while window > floor {
+            window = (window / 2).max(floor);
+            out.push(window);
+        }
+        out
+    }
 }
 
 /// Progress events for one job.
@@ -53,6 +151,11 @@ pub trait GenerationHandle: Send + Sync {
         options: GenerateOptions,
         cancel: Arc<AtomicBool>,
     ) -> Result<mpsc::UnboundedReceiver<TokenEvent>, String>;
+
+    /// The window a model is resident with, `None` while it is not loaded.
+    fn window(&self, _id: &str) -> Option<usize> {
+        None
+    }
 }
 
 struct GenerationJob {
@@ -61,11 +164,14 @@ struct GenerationJob {
     options: GenerateOptions,
     token_tx: mpsc::UnboundedSender<TokenEvent>,
     cancel: Arc<AtomicBool>,
+    /// Prompt plus requested tokens: the window has to hold at least this.
+    needed: usize,
 }
 
 /// The resident engine: one thread, one job at a time, bounded queue.
 pub struct Engine {
     tx: mpsc::Sender<GenerationJob>,
+    residency: Arc<Residency>,
 }
 
 impl Engine {
@@ -73,10 +179,13 @@ impl Engine {
     /// its own. `slots` caps how many models stay resident at once.
     pub fn spawn(queue: usize, slots: usize, cfg: hoshino_core::TrunkConfig) -> Self {
         let slots = slots.max(1);
+        let residency = Arc::new(Residency::default());
+        let published = residency.clone();
         let (tx, mut rx) = mpsc::channel::<GenerationJob>(queue.max(1));
         std::thread::Builder::new()
             .name("hoshino-engine".into())
             .spawn(move || {
+                let residency = published;
                 let mut resident: VecDeque<(String, Box<dyn ModelArch>)> = VecDeque::new();
                 while let Some(mut job) = rx.blocking_recv() {
                     if job.cancel.load(Ordering::Relaxed) {
@@ -99,11 +208,15 @@ impl Engine {
                             while resident.len() >= slots {
                                 if let Some((id, dropped)) = resident.pop_front() {
                                     tracing::info!(model = %id, "model evicted");
+                                    residency.removed(&id);
                                     drop(dropped);
                                 }
                             }
-                            match load(&job.model, &cfg) {
-                                Ok(arch) => arch,
+                            match load_fitted(&job.model, &cfg, job.needed) {
+                                Ok((arch, ctx)) => {
+                                    residency.loaded(&job.model.id, ctx);
+                                    arch
+                                }
                                 Err(e) => {
                                     let _ = job.token_tx.send(TokenEvent::Failed(e));
                                     continue;
@@ -118,6 +231,7 @@ impl Engine {
                         resident.push_back((job.model.id.clone(), arch));
                         continue;
                     }
+                    residency.busy(&job.model.id, true);
                     let cancel = job.cancel.clone();
                     let tx = job.token_tx.clone();
                     let result =
@@ -155,11 +269,17 @@ impl Engine {
                         Err(e) => TokenEvent::Failed(e),
                     };
                     let _ = job.token_tx.send(event);
+                    residency.busy(&job.model.id, false);
                     resident.push_back((job.model.id, arch));
                 }
             })
             .expect("spawn engine thread");
-        Self { tx }
+        Self { tx, residency }
+    }
+
+    /// The residency mirror, for `/slots` and `/props`.
+    pub fn residency(&self) -> Arc<Residency> {
+        self.residency.clone()
     }
 }
 
@@ -180,17 +300,53 @@ fn preflight(model: &ModelTarget) -> Result<(), String> {
     hoshino_core::preflight(&gguf, family)
 }
 
+/// Open a GGUF and build its architecture on the engine thread, at the
+/// largest window the card will hold.
+///
+/// Returns the window that actually loaded. `needed` is what the request has
+/// to fit in; the ladder never settles below it, so a window that is too small
+/// to hold the prompt fails instead of truncating the conversation.
+fn load_fitted(
+    model: &ModelTarget,
+    cfg: &hoshino_core::TrunkConfig,
+    needed: usize,
+) -> Result<(Box<dyn ModelArch>, usize), String> {
+    let ladder = Residency::ladder(model.ctx, needed);
+    let mut last = String::new();
+    for (i, &ctx) in ladder.iter().enumerate() {
+        match load(model, cfg, ctx) {
+            Ok(arch) => {
+                if i > 0 {
+                    tracing::info!(model = %model.id, ctx, "fitted the window to what the card holds");
+                }
+                return Ok((arch, ctx));
+            }
+            Err(e) => {
+                tracing::info!(model = %model.id, ctx, error = %e, "window did not fit, halving");
+                last = e;
+            }
+        }
+    }
+    Err(format!(
+        "could not open {} with any window between {} and {} tokens: {last}",
+        model.id,
+        ladder.last().copied().unwrap_or(0),
+        model.ctx
+    ))
+}
+
 /// Open a GGUF and build its architecture on the engine thread.
 fn load(
     model: &ModelTarget,
     cfg: &hoshino_core::TrunkConfig,
+    ctx: usize,
 ) -> Result<Box<dyn ModelArch>, String> {
     tracing::info_span!("model_load", model = %model.id).in_scope(|| {
         let gguf = hoshino_gguf::open_gguf(&model.path)?;
         let family =
             hoshino_gguf::metadata_str(&gguf.metadata, "general.architecture").unwrap_or("");
-        let arch = hoshino_core::load_arch(&gguf, family, model.ctx, cfg)?;
-        tracing::info!(model = %model.id, ctx = model.ctx, "model resident");
+        let arch = hoshino_core::load_arch(&gguf, family, ctx, cfg)?;
+        tracing::info!(model = %model.id, ctx, "model resident");
         Ok(arch)
     })
 }
@@ -204,23 +360,57 @@ impl GenerationHandle for Engine {
         cancel: Arc<AtomicBool>,
     ) -> Result<mpsc::UnboundedReceiver<TokenEvent>, String> {
         let (token_tx, token_rx) = mpsc::unbounded_channel();
+        let needed = prompt_ids.len() + options.max_tokens;
         let job = GenerationJob {
             model,
             prompt_ids,
             options,
             token_tx,
             cancel,
+            needed,
         };
         self.tx
             .try_send(job)
             .map_err(|_| "engine queue is full".to_string())?;
         Ok(token_rx)
     }
+
+    fn window(&self, id: &str) -> Option<usize> {
+        self.residency.window(id)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_ladder_starts_at_the_ceiling_and_stops_at_what_is_needed() {
+        assert_eq!(
+            Residency::ladder(8192, 0),
+            vec![8192, 4096, 2048, 1024, 512, 256]
+        );
+        assert_eq!(Residency::ladder(8192, 3000), vec![8192, 4096, 3000]);
+        // A window smaller than the request cannot be fitted at all.
+        assert_eq!(Residency::ladder(512, 4096), vec![512]);
+        // A ceiling below the minimum is raised to it rather than looping.
+        assert_eq!(Residency::ladder(0, 0), vec![MIN_CTX]);
+        // A training-length ceiling is not tried: it would ask for a
+        // multi-gigabyte allocation before halving.
+        assert_eq!(Residency::ladder(262144, 0)[0], MAX_AUTO_CTX);
+    }
+
+    #[test]
+    fn residency_reports_windows_of_loaded_models_only() {
+        let residency = Residency::default();
+        assert_eq!(residency.window("a"), None);
+        residency.loaded("a", 4096);
+        assert_eq!(residency.window("a"), Some(4096));
+        residency.busy("a", true);
+        assert!(residency.list()[0].busy);
+        residency.removed("a");
+        assert!(residency.list().is_empty());
+    }
 
     #[tokio::test]
     async fn cancelled_job_does_not_load_the_model() {

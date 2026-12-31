@@ -90,9 +90,9 @@ pub struct ModelContext {
     pub id: String,
     pub path: PathBuf,
     pub family: String,
-    /// The context window this model runs with: the configured value when one
-    /// was given, else the model's declared `context_length` clamped to
-    /// [`DEFAULT_CTX`].
+    /// The window this model may grow to: the configured value when one was
+    /// given, else the model's declared `context_length`. The engine settles
+    /// on the largest size at or below it that the card can hold.
     pub ctx: usize,
     pub tokenizer: Arc<PromptTokenizer>,
     pub template: Arc<ChatTemplate>,
@@ -101,10 +101,10 @@ pub struct ModelContext {
     pub fim: Option<FimMarkers>,
 }
 
-/// Window used when neither the flag nor the GGUF says anything, and the
-/// ceiling the automatic choice will not cross: the model's declared length is
-/// usually its training window (Qwen3.5 declares 262144), which a card cannot
-/// hold. Ollama's `num_ctx` default is the same number.
+/// Window used when neither the flag nor the GGUF says anything. It is a
+/// fallback, not a clamp: a model's declared length is usually its training
+/// window (Qwen3.5 declares 262144), and the engine halves the ceiling until
+/// the card holds it rather than starting from an arbitrary 4096.
 pub const DEFAULT_CTX: usize = 4096;
 
 impl ModelContext {
@@ -132,10 +132,14 @@ impl ModelContext {
     }
 }
 
-/// The window a model runs with: the flag wins, else the model's declared
-/// context clamped to [`DEFAULT_CTX`], else [`DEFAULT_CTX`] itself. A declared
-/// length is only trusted when it is a real number, so a malformed header falls
-/// through instead of loading a zero-token context.
+/// The window a model may grow to: the flag wins, else the model's declared
+/// context, else [`DEFAULT_CTX`] itself. A declared length is only trusted
+/// when it is a real number, so a malformed header falls through instead of
+/// loading a zero-token context.
+///
+/// The declared value is a ceiling, not an allocation. The engine fits the
+/// model into the card at startup of its first job and reports the size that
+/// actually loaded.
 fn context_window(file: &hoshino_gguf::GgufFile, family: &str, configured: usize) -> usize {
     if configured > 0 {
         return configured;
@@ -144,7 +148,7 @@ fn context_window(file: &hoshino_gguf::GgufFile, family: &str, configured: usize
         .unwrap_or(0) as usize;
     match declared {
         0 => DEFAULT_CTX,
-        n => n.min(DEFAULT_CTX),
+        n => n,
     }
 }
 
