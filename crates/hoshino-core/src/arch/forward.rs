@@ -2230,6 +2230,10 @@ impl super::ModelArch for Qwen4expArch {
             .map(|t| (t.experts.lookups(), t.experts.hits()))
             .unwrap_or((0, 0));
         let greedy = sampler.is_greedy();
+        // Logprobs are computed from the logits, so asking for them replaces the
+        // device argmax with a host read even on a greedy request.
+        let want_lp = options.logprobs_top > 0;
+        let mut logprobs = Vec::new();
         let mut logits = Vec::new();
         let mut greedy_next: u32 = 0;
         let prompt_len = prompt_ids.len();
@@ -2256,7 +2260,7 @@ impl super::ModelArch for Qwen4expArch {
                 if options.is_cancelled() {
                     prefill_cancelled = true;
                 } else {
-                    let boundary_tok = if greedy {
+                    let boundary_tok = if greedy && !want_lp {
                         let t = self
                             .trunk
                             .as_ref()
@@ -2270,7 +2274,9 @@ impl super::ModelArch for Qwen4expArch {
                             .as_ref()
                             .expect("arch not set up")
                             .head_logits(&mixed)?;
-                        argmax(&logits) as u32
+                        let t = argmax(&logits) as u32;
+                        greedy_next = t;
+                        t
                     };
                     if options.is_cancelled() {
                         prefill_cancelled = true;
@@ -2288,13 +2294,15 @@ impl super::ModelArch for Qwen4expArch {
                     break;
                 }
                 let trunk = self.trunk.as_mut().expect("arch not set up");
-                let boundary_tok = if greedy {
+                let boundary_tok = if greedy && !want_lp {
                     let t = trunk.greedy_step(token, pos, &mut state)?;
                     greedy_next = t;
                     t
                 } else {
                     logits = trunk.step(token, pos, &mut state)?;
-                    argmax(&logits) as u32
+                    let t = argmax(&logits) as u32;
+                    greedy_next = t;
+                    t
                 };
                 prefilled = pos + 1;
                 tracing::debug!(
@@ -2359,6 +2367,17 @@ impl super::ModelArch for Qwen4expArch {
                 sampler_calls += 1;
                 sampler.sample(&mut logits, &history, self.eos_id)
             };
+            if want_lp {
+                logprobs.push(if logits.is_empty() {
+                    crate::sample::TokenLogprob {
+                        token: tok,
+                        logprob: 0.0,
+                        top: Vec::new(),
+                    }
+                } else {
+                    crate::sample::token_logprob(&logits, tok, options.logprobs_top)
+                });
+            }
             generated.push(tok);
             history.push(tok);
             if options.is_cancelled() || !on_token(tok) {
@@ -2379,7 +2398,7 @@ impl super::ModelArch for Qwen4expArch {
             // The next token's logits. The first sample came from prefill,
             // so only these later steps are decode time.
             let t0 = std::time::Instant::now();
-            if greedy {
+            if greedy && !want_lp {
                 greedy_next = self.trunk.as_mut().expect("arch not set up").greedy_step(
                     tok,
                     prompt_len + step,
@@ -2391,6 +2410,9 @@ impl super::ModelArch for Qwen4expArch {
                     prompt_len + step,
                     &mut state,
                 )?;
+                if greedy {
+                    greedy_next = argmax(&logits) as u32;
+                }
             }
             if options.is_cancelled() {
                 stop = super::StopReason::Cancelled;
@@ -2440,6 +2462,7 @@ impl super::ModelArch for Qwen4expArch {
             prefix_cached: resume,
             vram_peak_mb: vram_used_mb(),
             stop_reason: stop,
+            logprobs,
         })
     }
 }

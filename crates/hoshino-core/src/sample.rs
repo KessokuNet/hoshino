@@ -20,6 +20,11 @@ pub struct GenerateOptions {
     pub sample: SampleParams,
     pub reasoning_budget: Option<usize>,
     pub think_end: Option<u32>,
+    /// How many of the best candidates to report per token, alongside the
+    /// chosen token's own log-probability. `0` records nothing, which keeps
+    /// decode on the device argmax path; anything above forces the logits to
+    /// the host so they can be normalised.
+    pub logprobs_top: usize,
     /// Set to stop prefill and decode early; the backend checks this at
     /// token, chunk and layer boundaries and drains queued GPU work on abort.
     pub cancel: Option<Arc<AtomicBool>>,
@@ -32,6 +37,7 @@ impl GenerateOptions {
             sample: SampleParams::greedy(),
             reasoning_budget: None,
             think_end: None,
+            logprobs_top: 0,
             cancel: None,
         }
     }
@@ -399,8 +405,65 @@ fn softmax(logits: &[f32]) -> Vec<f32> {
     out
 }
 
-fn argmax(logits: &[f32]) -> u32 {
-    u32::try_from(argmax_index(logits)).unwrap_or(0)
+/// One emitted token's probability, as a request that asked for logprobs sees
+/// it: the chosen token plus the best candidates, both normalised over the
+/// whole vocabulary.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TokenLogprob {
+    pub token: u32,
+    pub logprob: f32,
+    /// Highest logits first; empty when the request asked for none.
+    pub top: Vec<(u32, f32)>,
+}
+
+/// Log-softmax of `chosen` and of the `top` best candidates, taken from the
+/// logits as the model produced them, before any sampler filter. llama.cpp's
+/// `n_probs` reports the same way, so a parity run can compare distributions
+/// rather than only the sampled text.
+pub fn token_logprob(logits: &[f32], chosen: u32, top: usize) -> TokenLogprob {
+    let mut max = f32::NEG_INFINITY;
+    for &v in logits {
+        if v.is_finite() && v > max {
+            max = v;
+        }
+    }
+    if logits.is_empty() || !max.is_finite() {
+        return TokenLogprob {
+            token: chosen,
+            logprob: f32::NEG_INFINITY,
+            top: Vec::new(),
+        };
+    }
+    // f64 accumulation: a 250k vocabulary loses real precision in f32.
+    let mut sum = 0.0f64;
+    for &v in logits {
+        if v.is_finite() {
+            sum += ((v - max) as f64).exp();
+        }
+    }
+    let lse = max as f64 + sum.ln();
+    let at = |i: usize| (logits[i] as f64 - lse) as f32;
+    let mut best = Vec::new();
+    if top > 0 {
+        let mut order: Vec<usize> = (0..logits.len())
+            .filter(|&i| logits[i].is_finite())
+            .collect();
+        order.sort_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+        order.truncate(top);
+        best = order.into_iter().map(|i| (i as u32, at(i))).collect();
+    }
+    let chosen_lp = usize::try_from(chosen)
+        .ok()
+        .filter(|&i| i < logits.len())
+        .map_or(f32::NEG_INFINITY, at);
+    TokenLogprob {
+        token: chosen,
+        logprob: chosen_lp,
+        top: best,
+    }
+}
+
+pub fn argmax(logits: &[f32]) -> u32 {    u32::try_from(argmax_index(logits)).unwrap_or(0)
 }
 
 fn argmax_index(logits: &[f32]) -> usize {
@@ -432,6 +495,34 @@ mod tests {
 
     fn params() -> SampleParams {
         SampleParams::greedy()
+    }
+
+    #[test]
+    fn token_logprob_normalises_over_the_whole_vocabulary() {
+        let logits = [1.0f32, 2.0, 3.0];
+        let lse = (1.0f64.exp() + 2.0f64.exp() + 3.0f64.exp()).ln();
+        let lp = token_logprob(&logits, 1, 2);
+        assert!((f64::from(lp.logprob) - (2.0 - lse)).abs() < 1e-6);
+        assert_eq!(lp.token, 1);
+        // Highest logit first, and the reported probabilities are a distribution.
+        assert_eq!(lp.top[0].0, 2);
+        assert_eq!(lp.top[1].0, 1);
+        let total: f64 = (0..3)
+            .map(|i| f64::from(token_logprob(&logits, i as u32, 0).logprob).exp())
+            .sum();
+        assert!((total - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn token_logprob_ignores_masked_logits_and_missing_tokens() {
+        let logits = [0.5f32, f32::NEG_INFINITY, 0.5];
+        let lp = token_logprob(&logits, 2, 4);
+        // Two live candidates split the mass, so each is ln(0.5).
+        assert!((f64::from(lp.logprob) - 0.5f64.ln()).abs() < 1e-6);
+        assert_eq!(lp.top.len(), 2);
+        let missing = token_logprob(&logits, 7, 0);
+        assert_eq!(missing.logprob, f32::NEG_INFINITY);
+        assert!(missing.top.is_empty());
     }
 
     #[test]

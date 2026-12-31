@@ -1975,23 +1975,32 @@ impl Inference {
     /// The next token. A greedy request keeps the GPU argmax. Anything else
     /// reads the logits the matvec just wrote. A reasoning budget that has
     /// run out forces the closing think token instead of either.
+    /// Picks the next token, and the raw logits it was picked from when the
+    /// request asked for logprobs (empty otherwise, so a plain request keeps the
+    /// device argmax and never reads the vocabulary back).
     fn pick_token(
         &mut self,
         sampler: &mut crate::Sampler,
         generated: &[u32],
         history: &[u32],
         options: &crate::GenerateOptions,
-    ) -> Result<u32, String> {
+    ) -> Result<(u32, Vec<f32>), String> {
         if let Some(tok) =
             crate::sample::reasoning_force(generated, options.reasoning_budget, options.think_end)
         {
-            return Ok(tok);
+            return Ok((tok, Vec::new()));
         }
-        if sampler.is_greedy() {
-            return Ok(self.read_tok());
+        let want_lp = options.logprobs_top > 0;
+        if sampler.is_greedy() && !want_lp {
+            return Ok((self.read_tok(), Vec::new()));
         }
         let mut logits = self.read_f32(&self.logits, self.n_vocab)?;
-        Ok(sampler.sample(&mut logits, history, self.eos_id))
+        if sampler.is_greedy() {
+            return Ok((crate::sample::argmax(&logits), logits));
+        }
+        let raw = logits.clone();
+        let tok = sampler.sample(&mut logits, history, self.eos_id);
+        Ok((tok, raw))
     }
 
     /// Generation, calling `on_token` for every emitted token. Returning
@@ -2085,12 +2094,21 @@ impl Inference {
         // decode: the first generated token belongs at position prompt_len
         let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
         let mut history = prompt_ids.to_vec();
+        let mut logprobs: Vec<crate::sample::TokenLogprob> = Vec::new();
         let mut last_tok = 0u32;
         let mut stop = crate::StopReason::MaxTokens;
         if prefill_cancelled || options.is_cancelled() {
             stop = crate::StopReason::Cancelled;
         } else {
-            last_tok = self.pick_token(&mut sampler, &generated, &history, options)?;
+            let (tok, raw) = self.pick_token(&mut sampler, &generated, &history, options)?;
+            if options.logprobs_top > 0 {
+                logprobs.push(crate::sample::token_logprob(
+                    &raw,
+                    tok,
+                    options.logprobs_top,
+                ));
+            }
+            last_tok = tok;
             generated.push(last_tok);
             history.push(last_tok);
             if !on_token(last_tok) || options.is_cancelled() {
@@ -2126,8 +2144,15 @@ impl Inference {
                 break;
             }
             let pick_span = tracing::trace_span!("pick_token").entered();
-            let tok = self.pick_token(&mut sampler, &generated, &history, options)?;
+            let (tok, raw) = self.pick_token(&mut sampler, &generated, &history, options)?;
             drop(pick_span);
+            if options.logprobs_top > 0 {
+                logprobs.push(crate::sample::token_logprob(
+                    &raw,
+                    tok,
+                    options.logprobs_top,
+                ));
+            }
             if options.is_cancelled() {
                 stop = crate::StopReason::Cancelled;
                 break;
@@ -2190,6 +2215,7 @@ impl Inference {
             prefix_cached: resume,
             vram_peak_mb,
             stop_reason: stop,
+            logprobs,
         })
     }
 

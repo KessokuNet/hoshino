@@ -112,6 +112,10 @@ pub struct GenReport {
     pub prefix_cached: usize,
     pub vram_peak_mb: f64,
     pub stop_reason: StopReason,
+    /// One entry per generated token, in order, when the request asked for
+    /// logprobs. Empty otherwise, because reporting them needs the logits on
+    /// the host, which costs a device sync per token.
+    pub logprobs: Vec<crate::sample::TokenLogprob>,
 }
 
 impl GenReport {
@@ -132,6 +136,7 @@ impl GenReport {
             prefix_cached: 0,
             vram_peak_mb: 0.0,
             stop_reason: StopReason::Cancelled,
+            logprobs: Vec::new(),
         }
     }
 }

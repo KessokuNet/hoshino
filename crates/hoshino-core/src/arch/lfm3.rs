@@ -1547,6 +1547,8 @@ impl Inference {
             prefix_cached: resume,
             vram_peak_mb,
             stop_reason: stop,
+            // lfm3 has no logprob plumbing yet.
+            logprobs: Vec::new(),
         })
     }
 }
