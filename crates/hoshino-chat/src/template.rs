@@ -224,6 +224,28 @@ mod tests {
     }
 
     #[test]
+    fn gemma4_template_renders_its_turn_format() {
+        let Ok(path) = std::env::var("HOSHINO_GEMMA4_GGUF") else {
+            return;
+        };
+        if !PathBuf::from(&path).is_file() {
+            eprintln!("skipping: {path} absent");
+            return;
+        }
+        let file = hoshino_gguf::open_gguf(&PathBuf::from(&path)).expect("open real GGUF");
+        let t = ChatTemplate::from_gguf(&file).expect("parse GGUF chat template");
+        let msgs = [
+            ChatMessage::new("system", "You are helpful."),
+            ChatMessage::new("user", "Hello"),
+        ];
+        let out = t.render(&msgs, true, false, "<bos>", "<turn|>").unwrap();
+        assert_eq!(
+            out,
+            "<bos><|turn>system\nYou are helpful.<turn|>\n<|turn>user\nHello<turn|>\n<|turn>model\n"
+        );
+    }
+
+    #[test]
     fn real_gguf_chat_template_renders() {
         let path = PathBuf::from(
             std::env::var("HOSHINO_Q4K_GGUF").unwrap_or_else(|_| DEFAULT_MODEL.into()),

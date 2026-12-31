@@ -33,7 +33,10 @@ impl PromptTokenizer {
     }
 
     pub fn from_gguf(file: &GgufFile) -> Result<Self, String> {
-        let spec = tokenizer_spec_from_gguf(file)?;
+        let spec = match file.tokenizer_model() {
+            Some("gemma4") => gemma4_spec_from_gguf(file)?,
+            _ => tokenizer_spec_from_gguf(file)?,
+        };
         let tokenizer = tokenizers::from_str(&spec.to_string())
             .map_err(|e| format!("failed to build tokenizer from GGUF: {e}"))?;
         Ok(Self {
@@ -149,6 +152,66 @@ fn tokenizer_spec_from_gguf(file: &GgufFile) -> Result<Value, String> {
     }))
 }
 
+/// Gemma 4's tokenizer is an SPM-style BPE rather than a byte-level one: a
+/// normaliser turns every space into `▁` and the merges run over the whole
+/// text, so the byte-level spec below would split each word at its space and
+/// produce tokens the model never saw.
+fn gemma4_spec_from_gguf(file: &GgufFile) -> Result<Value, String> {
+    let tokens = file.vocab()?;
+    let merges = file.merges()?;
+    let types = file.token_types()?;
+    if types.len() != tokens.len() {
+        return Err(format!(
+            "tokenizer.ggml.token_type has {} entries for {} tokens",
+            types.len(),
+            tokens.len()
+        ));
+    }
+    let mut vocab = BTreeMap::new();
+    let mut added_tokens = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        // The vocab stays complete: `tokenizers` renumbers added tokens that are
+        // absent from it, and a renumbered `<|turn>` would feed the model an
+        // embedding row for `<unused6218>`.
+        vocab.insert(token.clone(), i);
+        // 3 control, 4 user-defined: the prompt markers `<|turn>`, `<turn|>`,
+        // `<|tool>`. They have to stay one id each and must not decode back
+        // into text.
+        if matches!(types[i], 3 | 4) {
+            added_tokens.push(json!({
+                "id": i,
+                "content": token,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true,
+            }));
+        }
+    }
+    Ok(json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": added_tokens,
+        "normalizer": { "type": "Replace", "pattern": { "String": " " }, "content": "\u{2581}" },
+        "pre_tokenizer": null,
+        "post_processor": null,
+        "decoder": { "type": "Replace", "pattern": { "String": "\u{2581}" }, "content": " " },
+        "model": {
+            "type": "BPE",
+            "dropout": null,
+            "unk_token": null,
+            "continuing_subword_prefix": null,
+            "end_of_word_suffix": null,
+            "fuse_unk": false,
+            "byte_fallback": true,
+            "vocab": vocab,
+            "merges": merges
+        }
+    }))
+}
+
 /// Chat/FIM control tokens: `<|im_start|>`, `<|endoftext|>`, `<|fim_prefix|>`.
 fn is_control_token(token: &str) -> bool {
     token.starts_with("<|") && token.ends_with("|>")
@@ -189,6 +252,35 @@ mod tests {
         assert_eq!(ids.first(), Some(&248045), "ids={ids:?}");
         assert_eq!(ids.get(4), Some(&248046), "ids={ids:?}");
         assert_eq!(tok.decode(&ids), prompt);
+    }
+
+    #[test]
+    fn gemma4_splits_prompt_markers_and_round_trips() {
+        let Ok(path) = std::env::var("HOSHINO_GEMMA4_GGUF") else {
+            return;
+        };
+        if !PathBuf::from(&path).is_file() {
+            eprintln!("skipping: {path} absent");
+            return;
+        }
+        let file = hoshino_gguf::open_gguf(&PathBuf::from(&path)).expect("open GGUF");
+        let tok = PromptTokenizer::from_gguf(&file).expect("build from GGUF");
+        let vocab = file.vocab().expect("vocab");
+        let turn_open = vocab.iter().position(|t| t == "<|turn>").expect("<|turn>") as u32;
+        let turn_close = vocab.iter().position(|t| t == "<turn|>").expect("<turn|>") as u32;
+
+        let ids = tok
+            .encode("<|turn>user\nHello, world!<turn|>")
+            .expect("encode");
+        assert_eq!(ids.first(), Some(&turn_open), "ids={ids:?}");
+        assert_eq!(ids.last(), Some(&turn_close), "ids={ids:?}");
+        // Undoes both the \u2581 escape and the marker stripping.
+        assert_eq!(tok.decode(&ids[1..ids.len() - 1]), "user\nHello, world!");
+        assert!(ids.len() <= 8, "ids={ids:?}");
+
+        // A leading space is content for this tokenizer, not decoration.
+        let spaced = tok.encode(" the").expect("encode");
+        assert_eq!(tok.decode(&spaced), " the");
     }
 
     #[test]

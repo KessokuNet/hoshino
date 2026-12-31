@@ -328,6 +328,19 @@ impl GgufFile {
         metadata_str(&self.metadata, "tokenizer.chat_template")
     }
 
+    /// The `tokenizer.ggml.model` family: `gpt2`, `llama`, `gemma4`, ...
+    pub fn tokenizer_model(&self) -> Option<&str> {
+        metadata_str(&self.metadata, "tokenizer.ggml.model")
+    }
+
+    /// The `tokenizer.ggml.token_type` array (GGUF `llama_token_type`):
+    /// 1 normal, 2 unknown, 3 control, 4 user-defined, 5 unused, 6 byte.
+    pub fn token_types(&self) -> Result<Vec<u32>, String> {
+        metadata_u32_array(&self.metadata, "tokenizer.ggml.token_type").ok_or_else(|| {
+            "tokenizer array tokenizer.ggml.token_type is missing or incomplete".to_string()
+        })
+    }
+
     /// End-of-sequence token id (`tokenizer.ggml.eos_token_id`).
     pub fn eos_id(&self) -> Option<u32> {
         metadata_u64(&self.metadata, "tokenizer.ggml.eos_token_id").map(|v| v as u32)
