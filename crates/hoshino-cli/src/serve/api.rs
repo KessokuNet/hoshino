@@ -2125,6 +2125,7 @@ mod tests {
             _prompt_ids: Vec<u32>,
             options: hoshino_core::GenerateOptions,
             _cancel: Arc<AtomicBool>,
+            _quiet: bool,
         ) -> Result<mpsc::UnboundedReceiver<TokenEvent>, String> {
             let (tx, rx) = mpsc::unbounded_channel();
             let mut rep = hoshino_core::GenReport {

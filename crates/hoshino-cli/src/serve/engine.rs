@@ -435,6 +435,7 @@ mod tests {
                 vec![1, 2],
                 GenerateOptions::greedy(4),
                 cancel,
+                false,
             )
             .unwrap();
         match rx.recv().await {

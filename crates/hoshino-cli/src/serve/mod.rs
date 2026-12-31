@@ -45,7 +45,7 @@ pub async fn run(cfg: ServeConfig) -> Result<(), String> {
             Some((resolved, spec))
         }
     };
-    let (resolved, default_model) = match startup {
+    let (resolved, startup_id) = match startup {
         Some((resolved, _)) => {
             let id = registry::startup_model(&resolved).id;
             (Some(resolved), id)
@@ -56,6 +56,13 @@ pub async fn run(cfg: ServeConfig) -> Result<(), String> {
         store.clone(),
         resolved.as_ref().map(registry::startup_model),
     ));
+    // A path named on the command line is usually in the cache too, where the
+    // listing gives it a `repo:QUANT` id. That is the only spelling a client
+    // can see, so it is the one requests fall back to.
+    let default_model = resolved
+        .as_ref()
+        .and_then(|r| registry.id_of(&r.path))
+        .unwrap_or(startup_id);
     tracing::info!(
         cache = %store.cache_dir().display(),
         offline = store.is_offline(),

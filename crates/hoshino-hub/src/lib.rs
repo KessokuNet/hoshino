@@ -81,6 +81,9 @@ impl ModelSpec {
                     file,
                 })
             }
+            (None, None) if file.is_some() => Err(
+                "--file names a file inside a --repo; pass --model <path> for a local GGUF".into(),
+            ),
             (None, None) => Ok(Self::default_model()),
         }
     }
@@ -581,6 +584,10 @@ mod tests {
         assert_eq!(spec.id(), "x");
 
         assert!(ModelSpec::from_args(Some(Path::new("/m.gguf")), Some("o/r"), None).is_err());
+
+        // A bare --file must not fall back to the default model.
+        assert!(ModelSpec::from_args(None, None, Some("m.gguf")).is_err());
+        assert!(ModelSpec::from_args(None, None, Some("/models/m.gguf")).is_err());
     }
 
     #[test]
