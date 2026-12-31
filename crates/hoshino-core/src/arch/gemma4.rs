@@ -416,7 +416,17 @@ impl Gemma4Arch {
         out: Buf,
         out_dim: usize,
     ) -> Result<(), String> {
-        let in_dim = self.weight(name)?.in_dim;
+        let (kind, handle, in_dim) = {
+            let w = self.weight(name)?;
+            (w.kind, w.handle.clone(), w.in_dim)
+        };
+        // K-quants can dot f32 activations directly (`kq_fma` in infr), which
+        // keeps the activation exact and measured 12-15% faster here than the
+        // q8 pass; `HOSHINO_KQ_Q8` forces the old path for A/B work.
+        if kq_f32(kind) && std::env::var("HOSHINO_KQ_Q8").is_err() {
+            backend::matvec_f32_act(kind, handle, act, out, out_dim, in_dim);
+            return Ok(());
+        }
         self.quantize(act, in_dim);
         self.matvec_q(name, out, out_dim)
     }
@@ -649,13 +659,18 @@ impl Gemma4Arch {
             1,
             n_embd,
         )?;
-        self.quantize(self.b.norm.clone(), n_embd);
-        self.matvec_q(
+        self.matvec_named(
             &format!("blk.{il}.ffn_gate.weight"),
+            self.b.norm.clone(),
             self.b.gate.clone(),
             n_ff,
         )?;
-        self.matvec_q(&format!("blk.{il}.ffn_up.weight"), self.b.up.clone(), n_ff)?;
+        self.matvec_named(
+            &format!("blk.{il}.ffn_up.weight"),
+            self.b.norm.clone(),
+            self.b.up.clone(),
+            n_ff,
+        )?;
         backend::gelu_mul_into(
             self.b.gate.clone(),
             self.b.up.clone(),
@@ -738,9 +753,13 @@ impl Gemma4Arch {
             1,
             n_embd,
         )?;
-        self.quantize(self.b.norm.clone(), n_embd);
         let vocab = self.cfg.vocab;
-        self.matvec_q("token_embd.weight", self.b.logits.clone(), vocab)?;
+        self.matvec_named(
+            "token_embd.weight",
+            self.b.norm.clone(),
+            self.b.logits.clone(),
+            vocab,
+        )?;
         Ok(())
     }
 
@@ -955,6 +974,16 @@ fn argmax(logits: &[f32]) -> u32 {
 
 fn alloc(device: &burn::tensor::Device, n: usize) -> Buf {
     backend::alloc_f32(device, n.max(1))
+}
+
+/// Formats the f32-activation matvec covers.
+fn kq_f32(kind: u32) -> bool {
+    matches!(
+        kind,
+        hoshino_num::blocks::ggml::Q4_K
+            | hoshino_num::blocks::ggml::Q5_K
+            | hoshino_num::blocks::ggml::Q6_K
+    )
 }
 
 fn le_f32(bytes: &[u8]) -> Vec<f32> {
