@@ -238,10 +238,14 @@ fn finite(p: f32) -> f32 {
 /// alternatives it beat. Chat uses a per-token array where completions use
 /// parallel arrays, so a client reading either engine sees the same shape.
 fn chat_logprobs_json(
-    logprobs: &[hoshino_core::sample::TokenLogprob],
+    tokens: &[hoshino_core::Token],
     tokenizer: &PromptTokenizer,
 ) -> Value {
-    if logprobs.is_empty() {
+    let with_lp: Vec<_> = tokens
+        .iter()
+        .filter_map(|t| t.logprob.as_ref().map(|lp| (t.id, lp)))
+        .collect();
+    if with_lp.is_empty() {
         return Value::Null;
     }
     let entry = |tok: u32, lp: f32| {
@@ -253,11 +257,11 @@ fn chat_logprobs_json(
             "logprob": finite(lp),
         })
     };
-    let content: Vec<Value> = logprobs
-        .iter()
-        .map(|l| {
-            let mut item = entry(l.token, l.logprob);
-            let top: Vec<Value> = l.top.iter().map(|&(t, p)| entry(t, p)).collect();
+    let content: Vec<Value> = with_lp
+        .into_iter()
+        .map(|(id, lp)| {
+            let mut item = entry(id, lp.logprob);
+            let top: Vec<Value> = lp.top.iter().map(|&(t, p)| entry(t, p)).collect();
             item["top_logprobs"] = json!(top);
             item
         })
@@ -268,23 +272,24 @@ fn chat_logprobs_json(
 /// The completions `logprobs` object: parallel arrays over the generated
 /// tokens, with the alternatives per position keyed by their decoded text.
 /// `null` when the request did not ask, which is also what llama.cpp sends.
-fn logprobs_json(
-    logprobs: &[hoshino_core::sample::TokenLogprob],
-    tokenizer: &PromptTokenizer,
-) -> Value {
-    if logprobs.is_empty() {
+fn logprobs_json(tokens: &[hoshino_core::Token], tokenizer: &PromptTokenizer) -> Value {
+    let with_lp: Vec<_> = tokens
+        .iter()
+        .filter_map(|t| t.logprob.as_ref().map(|lp| (t.id, lp)))
+        .collect();
+    if with_lp.is_empty() {
         return Value::Null;
     }
-    let mut tokens = Vec::with_capacity(logprobs.len());
-    let mut probs = Vec::with_capacity(logprobs.len());
-    let mut alts = Vec::with_capacity(logprobs.len());
-    let mut offsets = Vec::with_capacity(logprobs.len());
+    let mut texts = Vec::with_capacity(with_lp.len());
+    let mut probs = Vec::with_capacity(with_lp.len());
+    let mut alts = Vec::with_capacity(with_lp.len());
+    let mut offsets = Vec::with_capacity(with_lp.len());
     let mut cursor = 0usize;
-    for lp in logprobs {
-        let text = tokenizer.decode(&[lp.token]);
+    for (id, lp) in with_lp {
+        let text = tokenizer.decode(&[id]);
         offsets.push(cursor);
         cursor += text.len();
-        tokens.push(Value::String(text));
+        texts.push(Value::String(text));
         probs.push(json!(lp.logprob));
         let mut best = serde_json::Map::new();
         for (tok, p) in &lp.top {
@@ -293,7 +298,7 @@ fn logprobs_json(
         alts.push(Value::Object(best));
     }
     json!({
-        "tokens": tokens,
+        "tokens": texts,
         "token_logprobs": probs,
         "top_logprobs": alts,
         "text_offset": offsets,
@@ -762,7 +767,7 @@ async fn chat(State(state): State<Arc<AppState>>, body: Bytes) -> Result<Respons
             "choices": [{
                 "index": 0,
                 "message": assistant_message(&out),
-                "logprobs": chat_logprobs_json(&out.logprobs, &model.tokenizer),
+                "logprobs": chat_logprobs_json(&out.tokens, &model.tokenizer),
                 "finish_reason": finish,
             }],
             "usage": usage(out.prompt_tokens, out.gen_tokens),
@@ -875,7 +880,7 @@ async fn completions(
             "choices": [{
                 "index": 0,
                 "text": text_out,
-                "logprobs": logprobs_json(&out.logprobs, &model.tokenizer),
+                "logprobs": logprobs_json(&out.tokens, &model.tokenizer),
                 "finish_reason": stop_reason_str(out.stop),
             }],
             "usage": usage(out.prompt_tokens, out.gen_tokens),
@@ -955,8 +960,9 @@ struct Collected {
     stop: StopReason,
     prompt_tokens: usize,
     gen_tokens: usize,
-    /// One entry per generated token when the request asked for logprobs.
-    logprobs: Vec<hoshino_core::sample::TokenLogprob>,
+    /// Emitted tokens in order, each carrying its log probabilities when the
+    /// request asked for them.
+    tokens: Vec<hoshino_core::Token>,
 }
 
 fn assistant_message(out: &Collected) -> Value {
@@ -1031,7 +1037,7 @@ async fn collect(
                     tool_calls: out.tool_calls.clone(),
                     stop,
                     prompt_tokens: rep.prompt_tokens,
-                    logprobs: rep.logprobs.clone(),
+                    tokens: rep.tokens.clone(),
                 });
             }
             TokenEvent::Failed(e) => return Err(ApiError::internal(e)),
@@ -1228,7 +1234,7 @@ fn native_stream(
                                 "done": true,
                                 "stop_reason": stop_reason_str(stop),
                                 "prompt_tokens": rep.prompt_tokens,
-                                "gen_tokens": rep.gen_tokens,
+                                "gen_tokens": rep.gen_tokens(),
                             })
                             .to_string(),
                         ),
@@ -1403,7 +1409,7 @@ fn chat_stream(
                             &model.id,
                             &json!({}),
                             Some(stop_reason_str(stop)),
-                            chat_logprobs_json(&rep.logprobs, &model.tokenizer),
+                            chat_logprobs_json(&rep.tokens, &model.tokenizer),
                         ));
                         finished = true;
                     }
@@ -1669,17 +1675,15 @@ mod tests {
         ) -> Result<mpsc::UnboundedReceiver<TokenEvent>, String> {
             let (tx, rx) = mpsc::unbounded_channel();
             let mut rep = hoshino_core::GenReport {
-                prompt_tokens: 1,
-                gen_tokens: 1,
+                tokens: vec![hoshino_core::Token::plain(1)],
                 stop_reason: StopReason::Eos,
-                ..hoshino_core::GenReport::cancelled(1)
+                ..hoshino_core::GenReport::new(1)
             };
             if options.logprobs_top > 0 {
-                rep.logprobs = vec![hoshino_core::sample::TokenLogprob {
-                    token: 1,
+                rep.tokens[0].logprob = Some(hoshino_core::sample::TokenLogprob {
                     logprob: -0.25,
                     top: vec![(1, -0.25), (0, -1.75)],
-                }];
+                });
             }
             let _ = tx.send(TokenEvent::Done(rep));
             Ok(rx)
@@ -2006,10 +2010,12 @@ mod tests {
     #[test]
     fn chat_logprobs_use_the_per_token_shape() {
         let tok = tiny_tok();
-        let lps = vec![hoshino_core::sample::TokenLogprob {
-            token: 1,
-            logprob: -0.5,
-            top: vec![(1, -0.5), (0, f32::NEG_INFINITY)],
+        let lps = vec![hoshino_core::Token {
+            id: 1,
+            logprob: Some(hoshino_core::sample::TokenLogprob {
+                logprob: -0.5,
+                top: vec![(1, -0.5), (0, f32::NEG_INFINITY)],
+            }),
         }];
         let v = chat_logprobs_json(&lps, &tok);
         let content = v["content"].as_array().unwrap();
@@ -2027,10 +2033,12 @@ mod tests {
     #[test]
     fn logprobs_json_lists_the_chosen_token_and_alternatives() {
         let tok = tiny_tok();
-        let lps = vec![hoshino_core::sample::TokenLogprob {
-            token: 1,
-            logprob: -0.5,
-            top: vec![(1, -0.5), (0, -1.5)],
+        let lps = vec![hoshino_core::Token {
+            id: 1,
+            logprob: Some(hoshino_core::sample::TokenLogprob {
+                logprob: -0.5,
+                top: vec![(1, -0.5), (0, -1.5)],
+            }),
         }];
         let v = logprobs_json(&lps, &tok);
         assert!(v["tokens"][0].is_string());

@@ -11,8 +11,8 @@ pub mod tracing_init;
 pub use tracing_init::init_tracing;
 
 pub use arch::{
-    Dory2Arch, DoryKvMode, Gemma4Arch, GenReport, Lfm3Arch, ModelArch, PLANNED, Planned,
-    Qwen4expArch, Qwen35Arch, StopReason, load_arch, planned,
+    Counters, Dory2Arch, DoryKvMode, Gemma4Arch, GenReport, Lfm3Arch, ModelArch, PLANNED, Planned,
+    Qwen4expArch, Qwen35Arch, StopReason, Token, load_arch, planned,
 };
 pub use buffer::{AllocationLedger, BufferPlan, plan_within_budget};
 pub use expert::{ExpertKey, ExpertPool};

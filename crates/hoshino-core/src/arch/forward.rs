@@ -2233,7 +2233,6 @@ impl super::ModelArch for Qwen4expArch {
         // Logprobs are computed from the logits, so asking for them replaces the
         // device argmax with a host read even on a greedy request.
         let want_lp = options.logprobs_top > 0;
-        let mut logprobs = Vec::new();
         let mut logits = Vec::new();
         let mut greedy_next: u32 = 0;
         let prompt_len = prompt_ids.len();
@@ -2330,7 +2329,7 @@ impl super::ModelArch for Qwen4expArch {
             0.0
         };
 
-        let mut generated = Vec::with_capacity(options.max_tokens);
+        let mut generated: Vec<super::Token> = Vec::with_capacity(options.max_tokens);
         let mut history = prompt_ids.to_vec();
         let mut stop = if prefill_cancelled || options.is_cancelled() {
             super::StopReason::Cancelled
@@ -2367,18 +2366,7 @@ impl super::ModelArch for Qwen4expArch {
                 sampler_calls += 1;
                 sampler.sample(&mut logits, &history, self.eos_id)
             };
-            if want_lp {
-                logprobs.push(if logits.is_empty() {
-                    crate::sample::TokenLogprob {
-                        token: tok,
-                        logprob: 0.0,
-                        top: Vec::new(),
-                    }
-                } else {
-                    crate::sample::token_logprob(&logits, tok, options.logprobs_top)
-                });
-            }
-            generated.push(tok);
+            generated.push(super::Token::emitted(tok, &logits, options.logprobs_top));
             history.push(tok);
             if options.is_cancelled() || !on_token(tok) {
                 stop = super::StopReason::Cancelled;
@@ -2448,21 +2436,21 @@ impl super::ModelArch for Qwen4expArch {
             .unwrap_or((0, 0));
 
         Ok(super::GenReport {
-            prompt_tokens: prompt_len,
-            gen_tokens: generated.len(),
-            generated,
+            tokens: generated,
             prefill_ms,
             prefill_tok_s,
             decode_ms_per_tok,
             decode_tok_s,
-            kv_ops: 0,
-            sampler_calls,
-            expert_lookups,
-            expert_hits,
+            counters: super::Counters {
+                sampler_calls,
+                expert_lookups,
+                expert_hits,
+                ..Default::default()
+            },
             prefix_cached: resume,
             vram_peak_mb: vram_used_mb(),
             stop_reason: stop,
-            logprobs,
+            ..super::GenReport::new(prompt_len)
         })
     }
 }

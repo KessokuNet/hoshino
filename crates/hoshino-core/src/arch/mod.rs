@@ -95,49 +95,92 @@ pub enum StopReason {
 #[derive(Debug, Clone)]
 pub struct GenReport {
     pub prompt_tokens: usize,
-    pub gen_tokens: usize,
-    pub generated: Vec<u32>,
+    /// Emitted tokens in order. Log probabilities ride along, so there is no
+    /// second list to keep index-aligned with this one.
+    pub tokens: Vec<Token>,
     pub prefill_ms: f64,
     pub prefill_tok_s: f64,
     pub decode_ms_per_tok: f64,
     pub decode_tok_s: f64,
+    pub counters: Counters,
+    /// Prompt tokens restored from the prefix cache before prefill ran.
+    /// Zero when the cache is off or the prompt is shorter than one grid step.
+    pub prefix_cached: usize,
+    pub vram_peak_mb: f64,
+    pub stop_reason: StopReason,
+}
+
+/// One generated token. The log probabilities it came with are part of it, so
+/// a caller cannot walk the ids and the probabilities out of step.
+#[derive(Debug, Clone)]
+pub struct Token {
+    pub id: u32,
+    /// `None` unless the request asked for logprobs, because reporting them
+    /// needs the logits on the host, which costs a device sync per token.
+    pub logprob: Option<crate::sample::TokenLogprob>,
+}
+
+impl Token {
+    /// An emitted token with the probabilities its step implied. An arch that
+    /// took the greedy path, or that resumed from a cached prefix, passes empty
+    /// `logits`; a `top` of zero records nothing either way.
+    pub fn emitted(id: u32, logits: &[f32], top: usize) -> Self {
+        Self {
+            id,
+            logprob: (top > 0 && !logits.is_empty())
+                .then(|| crate::sample::token_logprob(logits, id, top)),
+        }
+    }
+
+    /// A token from an arch that has no logprob plumbing at all.
+    pub fn plain(id: u32) -> Self {
+        Self { id, logprob: None }
+    }
+}
+
+/// Bookkeeping an arch may or may not keep. Every counter starts at zero and
+/// means "not counted here" when it stays there.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Counters {
     pub kv_ops: u64,
     pub sampler_calls: u64,
     /// Routed-expert slice lookups during the run, and how many found the
     /// slice already uploaded. Both zero for an arch that does not cache them.
     pub expert_lookups: u64,
     pub expert_hits: u64,
-    /// Prompt tokens restored from the prefix cache before prefill ran.
-    /// Zero when the cache is off or the prompt is shorter than one grid step.
-    pub prefix_cached: usize,
-    pub vram_peak_mb: f64,
-    pub stop_reason: StopReason,
-    /// One entry per generated token, in order, when the request asked for
-    /// logprobs. Empty otherwise, because reporting them needs the logits on
-    /// the host, which costs a device sync per token.
-    pub logprobs: Vec<crate::sample::TokenLogprob>,
 }
 
 impl GenReport {
-    /// Empty report for a generation cancelled before it produced a token.
-    pub fn cancelled(prompt_tokens: usize) -> Self {
+    /// A report with every field at its empty value. Arch backends spread this
+    /// (`..GenReport::new(prompt_tokens)`) so adding a field later does not
+    /// touch all four of them.
+    pub fn new(prompt_tokens: usize) -> Self {
         Self {
             prompt_tokens,
-            gen_tokens: 0,
-            generated: Vec::new(),
+            tokens: Vec::new(),
             prefill_ms: 0.0,
             prefill_tok_s: 0.0,
             decode_ms_per_tok: 0.0,
             decode_tok_s: 0.0,
-            kv_ops: 0,
-            sampler_calls: 0,
-            expert_lookups: 0,
-            expert_hits: 0,
+            counters: Counters::default(),
             prefix_cached: 0,
             vram_peak_mb: 0.0,
             stop_reason: StopReason::Cancelled,
-            logprobs: Vec::new(),
         }
+    }
+
+    /// Empty report for a generation cancelled before it produced a token.
+    pub fn cancelled(prompt_tokens: usize) -> Self {
+        Self::new(prompt_tokens)
+    }
+
+    /// Token ids in emission order.
+    pub fn generated(&self) -> Vec<u32> {
+        self.tokens.iter().map(|t| t.id).collect()
+    }
+
+    pub fn gen_tokens(&self) -> usize {
+        self.tokens.len()
     }
 }
 

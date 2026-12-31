@@ -745,12 +745,12 @@ fn run_once(args: RunArgs) {
                 steps = step.count,
                 "decode step spans"
             );
-            println!("output: {}", tok.decode(&report.generated));
+            println!("output: {}", tok.decode(&report.generated()));
             println!(
                 "{}",
                 serde_json::json!({
                     "prompt_tokens": report.prompt_tokens,
-                    "gen_tokens": report.gen_tokens,
+                    "gen_tokens": report.gen_tokens(),
                     "load_ms": load_ms,
                     "warmup_ms": warmup_ms,
                     "prefill_ms": report.prefill_ms,
@@ -762,8 +762,8 @@ fn run_once(args: RunArgs) {
                     "block_ms_per_tok": block_ms,
                     "moe_ms_per_tok": moe_ms,
                     "head_ms_per_tok": head_ms,
-                    "expert_lookups": report.expert_lookups,
-                    "expert_hits": report.expert_hits,
+                    "expert_lookups": report.counters.expert_lookups,
+                    "expert_hits": report.counters.expert_hits,
                     "vram_peak_mb": report.vram_peak_mb,
                 })
             );

@@ -122,8 +122,8 @@ impl Engine {
                                 arch = job.model.id,
                                 phase = "generation",
                                 prompt_tokens = rep.prompt_tokens,
-                                gen_tokens = rep.gen_tokens,
-                                total_tokens = rep.prompt_tokens + rep.gen_tokens,
+                                gen_tokens = rep.gen_tokens(),
+                                total_tokens = rep.prompt_tokens + rep.gen_tokens(),
                                 prefill_ms = rep.prefill_ms,
                                 prefill_tok_s = rep.prefill_tok_s,
                                 decode_ms_per_tok = rep.decode_ms_per_tok,
@@ -211,7 +211,7 @@ mod tests {
             Some(TokenEvent::Done(rep)) => {
                 assert_eq!(rep.stop_reason, StopReason::Cancelled);
                 assert_eq!(rep.prompt_tokens, 2);
-                assert_eq!(rep.gen_tokens, 0);
+                assert_eq!(rep.gen_tokens(), 0);
             }
             other => panic!("expected cancelled Done, got {other:?}"),
         }

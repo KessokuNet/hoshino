@@ -10,7 +10,7 @@
 //! `TrunkConfig::dory_kv` selects `last_loop` or `per_loop`; a file that omits
 //! the key uses `last_loop`.
 
-use crate::ModelArch;
+use crate::{ModelArch, Token};
 use cubecl_common::bytes::Bytes;
 use cubecl_runtime::client::Client;
 use cubecl_runtime::runtime::Runtime as _;
@@ -969,7 +969,7 @@ impl Inference {
         let prefill_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let computed = prefilled.saturating_sub(resume);
         let mut vram_peak_mb = vram_used_mb();
-        let mut generated = Vec::with_capacity(max_tokens);
+        let mut generated: Vec<Token> = Vec::with_capacity(max_tokens);
         let mut history = prompt_ids.to_vec();
         let mut last = 0u32;
         let mut stop = crate::StopReason::MaxTokens;
@@ -977,7 +977,7 @@ impl Inference {
             stop = crate::StopReason::Cancelled;
         } else {
             last = self.pick(&mut sampler, &generated, &history, options)?;
-            generated.push(last);
+            generated.push(Token::plain(last));
             history.push(last);
             if options.is_cancelled() || !on_token(last) {
                 stop = crate::StopReason::Cancelled;
@@ -1012,7 +1012,7 @@ impl Inference {
             vram_peak_mb = vram_peak_mb.max(vram_used_mb());
             decode_ms += ms;
             steps += 1;
-            generated.push(tok);
+            generated.push(Token::plain(tok));
             history.push(tok);
             last = tok;
             if tok == self.eos_id && !options.sample.ignore_eos {
@@ -1039,9 +1039,7 @@ impl Inference {
             0.0
         };
         Ok(crate::GenReport {
-            prompt_tokens: prompt_ids.len(),
-            gen_tokens: generated.len(),
-            generated,
+            tokens: generated,
             prefill_ms,
             prefill_tok_s,
             decode_ms_per_tok,
@@ -1050,22 +1048,22 @@ impl Inference {
             } else {
                 0.0
             },
-            kv_ops: self.kv_ops,
-            expert_lookups: 0,
-            expert_hits: 0,
-            sampler_calls: self.sampler_calls,
+            counters: crate::Counters {
+                kv_ops: self.kv_ops,
+                sampler_calls: self.sampler_calls,
+                ..Default::default()
+            },
             prefix_cached: resume,
             vram_peak_mb,
             stop_reason: stop,
-            // dory2 has no logprob plumbing yet.
-            logprobs: Vec::new(),
+            ..crate::GenReport::new(prompt_ids.len())
         })
     }
 
     fn pick(
         &mut self,
         sampler: &mut crate::Sampler,
-        generated: &[u32],
+        generated: &[crate::Token],
         history: &[u32],
         options: &crate::GenerateOptions,
     ) -> Result<u32, String> {

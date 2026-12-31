@@ -1981,7 +1981,7 @@ impl Inference {
     fn pick_token(
         &mut self,
         sampler: &mut crate::Sampler,
-        generated: &[u32],
+        generated: &[Token],
         history: &[u32],
         options: &crate::GenerateOptions,
     ) -> Result<(u32, Vec<f32>), String> {
@@ -2092,24 +2092,16 @@ impl Inference {
         let mut vram_peak_mb = vram_used_mb();
 
         // decode: the first generated token belongs at position prompt_len
-        let mut generated: Vec<u32> = Vec::with_capacity(max_tokens);
+        let mut generated: Vec<Token> = Vec::with_capacity(max_tokens);
         let mut history = prompt_ids.to_vec();
-        let mut logprobs: Vec<crate::sample::TokenLogprob> = Vec::new();
         let mut last_tok = 0u32;
         let mut stop = crate::StopReason::MaxTokens;
         if prefill_cancelled || options.is_cancelled() {
             stop = crate::StopReason::Cancelled;
         } else {
             let (tok, raw) = self.pick_token(&mut sampler, &generated, &history, options)?;
-            if options.logprobs_top > 0 {
-                logprobs.push(crate::sample::token_logprob(
-                    &raw,
-                    tok,
-                    options.logprobs_top,
-                ));
-            }
             last_tok = tok;
-            generated.push(last_tok);
+            generated.push(Token::emitted(tok, &raw, options.logprobs_top));
             history.push(last_tok);
             if !on_token(last_tok) || options.is_cancelled() {
                 stop = crate::StopReason::Cancelled;
@@ -2146,13 +2138,6 @@ impl Inference {
             let pick_span = tracing::trace_span!("pick_token").entered();
             let (tok, raw) = self.pick_token(&mut sampler, &generated, &history, options)?;
             drop(pick_span);
-            if options.logprobs_top > 0 {
-                logprobs.push(crate::sample::token_logprob(
-                    &raw,
-                    tok,
-                    options.logprobs_top,
-                ));
-            }
             if options.is_cancelled() {
                 stop = crate::StopReason::Cancelled;
                 break;
@@ -2162,7 +2147,7 @@ impl Inference {
             vram_peak_mb = vram_peak_mb.max(vram_used_mb());
             decode_total_ms += ms;
             steps_timed += 1;
-            generated.push(tok);
+            generated.push(Token::emitted(tok, &raw, options.logprobs_top));
             history.push(tok);
             last_tok = tok;
             if tok == self.eos_id {
@@ -2201,21 +2186,20 @@ impl Inference {
         };
 
         Ok(GenReport {
-            prompt_tokens: prompt_len,
-            gen_tokens: generated.len(),
-            generated,
+            tokens: generated,
             prefill_ms,
             prefill_tok_s,
             decode_ms_per_tok,
             decode_tok_s,
-            kv_ops: self.kv_ops,
-            sampler_calls: self.sampler_calls,
-            expert_lookups: 0,
-            expert_hits: 0,
+            counters: crate::Counters {
+                kv_ops: self.kv_ops,
+                sampler_calls: self.sampler_calls,
+                ..Default::default()
+            },
             prefix_cached: resume,
             vram_peak_mb,
             stop_reason: stop,
-            logprobs,
+            ..GenReport::new(prompt_len)
         })
     }
 
@@ -2252,7 +2236,7 @@ impl Inference {
     }
 }
 
-pub use crate::GenReport;
+pub use crate::{GenReport, Token};
 
 pub fn eos_from_gguf(gguf: &GgufFile) -> u32 {
     metadata_u64(&gguf.metadata, "tokenizer.ggml.eos_token_id").unwrap_or(248046) as u32

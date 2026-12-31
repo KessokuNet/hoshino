@@ -10,7 +10,7 @@
 //! one. Prefill projects a chunk with one matmul per tensor. The convolution
 //! state and the KV cache advance inside one kernel per layer.
 
-use crate::{GenReport, ModelArch, StopReason};
+use crate::{GenReport, ModelArch, StopReason, Token};
 use cubecl_runtime::client::Client;
 use cubecl_runtime::runtime::Runtime as _;
 use cubecl_runtime::server::Handle;
@@ -1331,7 +1331,7 @@ impl Inference {
     fn pick_token(
         &mut self,
         sampler: &mut crate::Sampler,
-        generated: &[u32],
+        generated: &[crate::Token],
         options: &crate::GenerateOptions,
     ) -> Result<u32, String> {
         if let Some(tok) =
@@ -1458,14 +1458,14 @@ impl Inference {
         }
         let prefill_ms = prefill_start.elapsed().as_secs_f64() * 1000.0;
         let mut vram_peak_mb = crate::arch::qwen35::vram_used_mb();
-        let mut generated = Vec::with_capacity(max_tokens);
+        let mut generated: Vec<Token> = Vec::with_capacity(max_tokens);
         let mut last = 0u32;
         let mut stop = StopReason::MaxTokens;
         if prefill_cancelled || options.is_cancelled() {
             stop = StopReason::Cancelled;
         } else {
             last = self.pick_token(&mut sampler, &generated, options)?;
-            generated.push(last);
+            generated.push(Token::plain(last));
             if options.is_cancelled() || !on_token(last) {
                 stop = StopReason::Cancelled;
             } else if last == self.eos_id {
@@ -1498,7 +1498,7 @@ impl Inference {
             decode_total_ms += ms;
             steps_timed += 1;
             vram_peak_mb = vram_peak_mb.max(crate::arch::qwen35::vram_used_mb());
-            generated.push(last);
+            generated.push(Token::plain(last));
             if last == self.eos_id {
                 stop = StopReason::Eos;
                 break;
@@ -1533,22 +1533,19 @@ impl Inference {
         };
 
         Ok(GenReport {
-            prompt_tokens: prompt_len,
-            gen_tokens: generated.len(),
-            generated,
+            tokens: generated,
             prefill_ms,
             prefill_tok_s,
             decode_ms_per_tok,
             decode_tok_s,
-            kv_ops: self.kv_ops,
-            expert_lookups: 0,
-            expert_hits: 0,
-            sampler_calls: 0,
+            counters: crate::Counters {
+                kv_ops: self.kv_ops,
+                ..Default::default()
+            },
             prefix_cached: resume,
             vram_peak_mb,
             stop_reason: stop,
-            // lfm3 has no logprob plumbing yet.
-            logprobs: Vec::new(),
+            ..GenReport::new(prompt_len)
         })
     }
 }

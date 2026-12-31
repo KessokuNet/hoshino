@@ -126,12 +126,12 @@ impl Default for SampleParams {
 /// Force the closing think token once `generated` has run out of budget and
 /// has not already closed the span. `None` means sample normally.
 pub fn reasoning_force(
-    generated: &[u32],
+    generated: &[crate::Token],
     budget: Option<usize>,
     think_end: Option<u32>,
 ) -> Option<u32> {
     let (budget, end) = (budget?, think_end?);
-    if generated.contains(&end) || generated.len() < budget {
+    if generated.iter().any(|t| t.id == end) || generated.len() < budget {
         None
     } else {
         Some(end)
@@ -407,10 +407,10 @@ fn softmax(logits: &[f32]) -> Vec<f32> {
 
 /// One emitted token's probability, as a request that asked for logprobs sees
 /// it: the chosen token plus the best candidates, both normalised over the
-/// whole vocabulary.
+/// whole vocabulary. The token id lives on [`crate::Token`], which carries this
+/// only when a request asked for it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TokenLogprob {
-    pub token: u32,
     pub logprob: f32,
     /// Highest logits first; empty when the request asked for none.
     pub top: Vec<(u32, f32)>,
@@ -429,7 +429,6 @@ pub fn token_logprob(logits: &[f32], chosen: u32, top: usize) -> TokenLogprob {
     }
     if logits.is_empty() || !max.is_finite() {
         return TokenLogprob {
-            token: chosen,
             logprob: f32::NEG_INFINITY,
             top: Vec::new(),
         };
@@ -457,13 +456,13 @@ pub fn token_logprob(logits: &[f32], chosen: u32, top: usize) -> TokenLogprob {
         .filter(|&i| i < logits.len())
         .map_or(f32::NEG_INFINITY, at);
     TokenLogprob {
-        token: chosen,
         logprob: chosen_lp,
         top: best,
     }
 }
 
-pub fn argmax(logits: &[f32]) -> u32 {    u32::try_from(argmax_index(logits)).unwrap_or(0)
+pub fn argmax(logits: &[f32]) -> u32 {
+    u32::try_from(argmax_index(logits)).unwrap_or(0)
 }
 
 fn argmax_index(logits: &[f32]) -> usize {
@@ -503,7 +502,6 @@ mod tests {
         let lse = (1.0f64.exp() + 2.0f64.exp() + 3.0f64.exp()).ln();
         let lp = token_logprob(&logits, 1, 2);
         assert!((f64::from(lp.logprob) - (2.0 - lse)).abs() < 1e-6);
-        assert_eq!(lp.token, 1);
         // Highest logit first, and the reported probabilities are a distribution.
         assert_eq!(lp.top[0].0, 2);
         assert_eq!(lp.top[1].0, 1);
@@ -641,11 +639,16 @@ mod tests {
 
     #[test]
     fn reasoning_budget_forces_the_closer_once_and_then_stops() {
+        let one = [crate::Token::plain(1)];
+        let two = [crate::Token::plain(1), crate::Token::plain(2)];
         assert_eq!(reasoning_force(&[], Some(0), Some(9)), Some(9));
-        assert_eq!(reasoning_force(&[1, 2], Some(2), Some(9)), Some(9));
-        assert_eq!(reasoning_force(&[1], Some(2), Some(9)), None);
-        assert_eq!(reasoning_force(&[9], Some(0), Some(9)), None);
-        assert_eq!(reasoning_force(&[1], None, Some(9)), None);
+        assert_eq!(reasoning_force(&two, Some(2), Some(9)), Some(9));
+        assert_eq!(reasoning_force(&one, Some(2), Some(9)), None);
+        assert_eq!(
+            reasoning_force(&[crate::Token::plain(9)], Some(0), Some(9)),
+            None
+        );
+        assert_eq!(reasoning_force(&one, None, Some(9)), None);
     }
 
     // ---- Parity tests vs llama.cpp sampler behavior ----
