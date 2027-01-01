@@ -75,9 +75,10 @@ fn k4_mn(w: &[u32], off: usize, si: usize) -> f32 {
     }
 }
 
-/// Stage one `BK`-value slice of one row into the shared weight tile.
+/// Stage one `BK`-value slice of one row into the shared weight tile, whose
+/// `stride` is the number of rows it holds.
 #[cube]
-fn store_row(
+pub(crate) fn store_row(
     ws_sm: &mut Shared<[f32]>,
     w: &[u32],
     row: usize,
@@ -85,6 +86,7 @@ fn store_row(
     step: usize,
     half: usize,
     kind: u32,
+    stride: usize,
 ) {
     let block = step / 8usize;
     let si = step % 8usize;
@@ -97,7 +99,7 @@ fn store_row(
             let v = byte_at(w, base + 2usize + kk0 + l);
             let s = i32::cast_from(v >> 7u32);
             let q = i32::cast_from(v) - s * 256i32;
-            ws_sm[(kk0 + l) * BN + row] = d * f32::cast_from(q);
+            ws_sm[(kk0 + l) * stride + row] = d * f32::cast_from(q);
         }
     } else if kind == Q4_K {
         let base = row_base + block * 144usize;
@@ -115,7 +117,7 @@ fn store_row(
             } else {
                 byte >> 4u32
             };
-            ws_sm[kk * BN + row] = dl * f32::cast_from(q) - ml;
+            ws_sm[kk * stride + row] = dl * f32::cast_from(q) - ml;
         }
     } else {
         let base = row_base + block * 176usize;
@@ -135,7 +137,7 @@ fn store_row(
                 byte >> 4u32
             };
             let high = (byte_at(w, qhb + kk) >> u32::cast_from(si)) & 1u32;
-            ws_sm[kk * BN + row] = dl * f32::cast_from(low + high * 16u32) - ml;
+            ws_sm[kk * stride + row] = dl * f32::cast_from(low + high * 16u32) - ml;
         }
     }
 }
@@ -202,9 +204,10 @@ fn store_row_iq1(
     }
 }
 
-/// Stage `BM` tokens of one `BK` slice into the shared activation tile.
+/// Stage `BM` tokens of one `BK` slice into the shared activation tile, whose
+/// `stride` is the number of tokens it holds.
 #[cube]
-fn load_acts(
+pub(crate) fn load_acts(
     as_sm: &mut Shared<[f32]>,
     y: &[u32],
     ys: &[f32],
@@ -215,9 +218,10 @@ fn load_acts(
     in_dim: usize,
     m: usize,
     y_base: usize,
+    stride: usize,
 ) {
-    let kk0 = tid / BM;
-    let tok = tid % BM;
+    let kk0 = tid / stride;
+    let tok = tid % stride;
     let t = t0 + tok;
     #[unroll]
     for pass in 0..2usize {
@@ -228,7 +232,7 @@ fn load_acts(
             let byte = idx % 4usize;
             v = q8_f32(word_at(y, idx - byte), byte) * ys[idx / 32usize];
         }
-        as_sm[kk * BM + tok] = v;
+        as_sm[kk * stride + tok] = v;
     }
     let _ = half;
 }
@@ -285,11 +289,11 @@ fn matmul_q_lds(
             let has7 = t0 + token_base + 11usize < m;
             for step in 0..steps {
                 let k0 = step * BK;
-                load_acts(&mut as_sm, y, ys, tid, t0, half, k0, in_dim, m, y_base);
+                load_acts(&mut as_sm, y, ys, tid, t0, half, k0, in_dim, m, y_base, BM);
                 if kind == IQ1_S {
                     store_row_iq1(&mut ws_sm, w, grid, row, row_base, step, half);
                 } else {
-                    store_row(&mut ws_sm, w, row, row_base, step, half, kind);
+                    store_row(&mut ws_sm, w, row, row_base, step, half, kind, BN);
                 }
                 sync_cube();
                 let use_b = t0 + 8usize < m;

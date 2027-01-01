@@ -3054,10 +3054,43 @@ pub fn matmul_mm_lds(
     out
 }
 
-/// One expert's slice of a batched [matmul_mm_lds]: `w_base` is the byte offset
-/// of that expert's rows inside the staged slab, so a routed batch can share
-/// one staged tensor while each expert decodes its own weights. Plain int32
-/// multiplies win: the kernel is decode-bound, so halving the multiplies with
+/// Register-blocked tile GEMM: one decode of a weight tile feeds a `P x P`
+/// block of outputs per thread.
+#[allow(clippy::too_many_arguments)]
+pub fn tile_gemm(
+    kind: u32,
+    w: Tensor<1>,
+    w_words: usize,
+    y: Tensor<1>,
+    ys: Tensor<1>,
+    out: Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+) -> Tensor<1> {
+    let wc = cube_of(&w, "tile gemm weight");
+    let yc = cube_of(&y, "tile gemm input");
+    let ysc = cube_of(&ys, "tile gemm scale");
+    let oc = cube_of(&out, "tile gemm output");
+    crate::tile_gemm_launch(
+        &oc.client,
+        &wc.handle,
+        w_words,
+        &yc.handle,
+        in_dim * m,
+        &ysc.handle,
+        in_dim / 32 * m,
+        &oc.handle,
+        out_dim,
+        in_dim,
+        m,
+        kind,
+        0usize,
+        0usize,
+        0usize,
+    );
+    out
+}
 /// `v_mad_i32_i24` costs more in field arithmetic than it saves (measured 276
 /// against 339 GFLOP/s on gfx803). [iq3s_expert_mm_packed_at] keeps the
 /// packed variant for the record.
