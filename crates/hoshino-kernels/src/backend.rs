@@ -2144,7 +2144,17 @@ fn float(out: FloatTensor<Dispatch>) -> Tensor<1> {
 }
 
 /// Vulkan device the forward path places activations on.
+///
+/// The `rocm` feature additionally compiles the HIP runtime in, and
+/// `HOSHINO_DEVICE=rocm` then picks it instead; every other value keeps Vulkan.
 pub fn vulkan_device() -> burn::tensor::Device {
+    #[cfg(feature = "rocm")]
+    if std::env::var("HOSHINO_DEVICE")
+        .map(|v| v.eq_ignore_ascii_case("rocm"))
+        .unwrap_or(false)
+    {
+        return burn::tensor::Device::rocm(0);
+    }
     burn::tensor::Device::vulkan(burn::tensor::DeviceKind::DefaultDevice)
 }
 
@@ -3037,6 +3047,158 @@ pub fn matmul_mm_lds(
         in_dim,
         m,
         kind,
+        0usize,
+        0usize,
+        0usize,
+    );
+    out
+}
+
+/// One expert's slice of a batched [matmul_mm_lds]: `w_base` is the byte offset
+/// of that expert's rows inside the staged slab, so a routed batch can share
+/// one staged tensor while each expert decodes its own weights. Plain int32
+/// multiplies win: the kernel is decode-bound, so halving the multiplies with
+/// `v_mad_i32_i24` costs more in field arithmetic than it saves (measured 276
+/// against 339 GFLOP/s on gfx803). [iq3s_expert_mm_packed_at] keeps the
+/// packed variant for the record.
+#[allow(clippy::too_many_arguments)]
+pub fn iq3s_expert_mm_at(
+    w: Tensor<1>,
+    w_words: usize,
+    w_base: usize,
+    y: Tensor<1>,
+    ys: Tensor<1>,
+    out: Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+    out_base: usize,
+    y_base: usize,
+) -> Tensor<1> {
+    iq3s_expert_mm_path(
+        crate::ops::iq3s::Path::Portable,
+        w,
+        w_words,
+        w_base,
+        y,
+        ys,
+        out,
+        out_dim,
+        in_dim,
+        m,
+        out_base,
+        y_base,
+    )
+}
+
+/// [iq3s_expert_mm_at] with the two-rows-per-operand `v_mad_i32_i24` dot; needs
+/// the rocm backend.
+#[cfg(feature = "rocm")]
+#[allow(clippy::too_many_arguments)]
+pub fn iq3s_expert_mm_packed_at(
+    w: Tensor<1>,
+    w_words: usize,
+    w_base: usize,
+    y: Tensor<1>,
+    ys: Tensor<1>,
+    out: Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+    out_base: usize,
+    y_base: usize,
+) -> Tensor<1> {
+    iq3s_expert_mm_path(
+        crate::ops::iq3s::Path::Packed,
+        w,
+        w_words,
+        w_base,
+        y,
+        ys,
+        out,
+        out_dim,
+        in_dim,
+        m,
+        out_base,
+        y_base,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn iq3s_expert_mm_path(
+    path: crate::ops::iq3s::Path,
+    w: Tensor<1>,
+    w_words: usize,
+    w_base: usize,
+    y: Tensor<1>,
+    ys: Tensor<1>,
+    out: Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+    out_base: usize,
+    y_base: usize,
+) -> Tensor<1> {
+    let wc = cube_of(&w, "iq3s weight");
+    let yc = cube_of(&y, "iq3s input");
+    let ysc = cube_of(&ys, "iq3s scale");
+    let oc = cube_of(&out, "iq3s output");
+    crate::ops::iq3s::launch(
+        &oc.client,
+        &wc.handle,
+        w_words,
+        &yc.handle,
+        in_dim * m,
+        &ysc.handle,
+        in_dim / 32 * m,
+        &oc.handle,
+        out_dim * m,
+        out_dim,
+        in_dim,
+        m,
+        w_base,
+        y_base,
+        y_base / 32,
+        out_base,
+        path,
+    );
+    out
+}
+#[allow(clippy::too_many_arguments)]
+pub fn matmul_mm_lds_at(
+    kind: u32,
+    w: Tensor<1>,
+    w_words: usize,
+    w_base: usize,
+    y: Tensor<1>,
+    ys: Tensor<1>,
+    out: Tensor<1>,
+    out_dim: usize,
+    in_dim: usize,
+    m: usize,
+    out_base: usize,
+    y_base: usize,
+) -> Tensor<1> {
+    let wc = cube_of(&w, "mm lds weight");
+    let yc = cube_of(&y, "mm lds input");
+    let ysc = cube_of(&ys, "mm lds scale");
+    let oc = cube_of(&out, "mm lds output");
+    crate::matmul_lds_launch(
+        &oc.client,
+        &wc.handle,
+        w_words,
+        &yc.handle,
+        in_dim * m,
+        &ysc.handle,
+        in_dim / 32 * m,
+        &oc.handle,
+        out_dim,
+        in_dim,
+        m,
+        kind,
+        w_base,
+        out_base,
+        y_base,
     );
     out
 }

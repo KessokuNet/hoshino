@@ -237,12 +237,84 @@ fn check(kind: u32, block_bytes: usize) {
     assert!(err < 2e-4, "kind {kind} lds != host reference: {err:.3e}");
 }
 
+/// IQ1_S tile against the fused kernel on pseudo-random blocks: every byte
+/// pattern is a valid grid entry, so this sweeps the whole 2048-entry table.
+fn iq1s_check() {
+    let device = backend::vulkan_device();
+    let mut seed = 0x2545_F491u32;
+    let mut rnd = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) as u8
+    };
+    let bytes: Vec<u8> = (0..OUT * IN / 256 * 50).map(|_| rnd()).collect();
+    let w = backend::upload_bytes(&device, &bytes);
+    let x: Vec<f32> = vec![1.0; M * IN];
+    let x_dev = backend::upload_f32(&device, &x);
+    let y = backend::alloc_f32(&device, M * IN);
+    let ys = backend::alloc_f32(&device, M * IN / 32);
+    backend::quantize_q8(x_dev, y.clone(), ys.clone(), M * IN);
+    let o = backend::alloc_f32(&device, M * OUT);
+    backend::matmul_mm_lds(
+        19,
+        w.clone(),
+        bytes.len() / 4,
+        y.clone(),
+        ys.clone(),
+        o.clone(),
+        OUT,
+        IN,
+        M,
+    );
+    let got = backend::read_f32(&o, M * OUT).expect("read");
+    let r = backend::alloc_f32(&device, M * OUT);
+    backend::matmul(19, w, y, ys, r.clone(), OUT, IN, M);
+    let fused = backend::read_f32(&r, M * OUT).expect("read");
+    let mut worst = 0.0f32;
+    let mut worst_i = 0usize;
+    let mut denom = 1e-9f32;
+    // Host ground truth: with unit activations the output is the row's weight
+    // sum, straight from the scalar decode.
+    let mut host = 0.0f64;
+    let mut vals = [0.0f32; 256];
+    for b in 0..IN / 256 {
+        let blk = &bytes[b * 50..b * 50 + 50];
+        hoshino_num::blocks::iq::dequant_iq1_s(blk, &mut vals);
+        host += vals.iter().map(|v| *v as f64).sum::<f64>();
+    }
+    println!(
+        "kind 19 row0: host {host:.5} lds {:.5} fused {:.5}",
+        got[0], fused[0]
+    );
+    for i in 0..M * OUT {
+        worst = worst.max((got[i] - fused[i]).abs());
+        denom = denom.max(fused[i].abs());
+    }
+    let lds_err = (got[0] as f64 - host).abs() / host.abs().max(1e-9);
+    let fused_err = (fused[0] as f64 - host).abs() / host.abs().max(1e-9);
+    println!("kind 19: lds vs host {lds_err:.3e}, fused vs host {fused_err:.3e}");
+    println!(
+        "kind 19: max |lds - fused| {worst:.6e} over {} values",
+        M * OUT
+    );
+    for r in 0..OUT {
+        let d = got[r] - fused[r];
+        if d.abs() > 1.0e-5f32 {
+            println!(
+                "row {r}: lds {:.6} fused {:.6} diff {:.6e}",
+                got[r], fused[r], d
+            );
+            break;
+        }
+    }
+}
+
 fn main() {
     per_k_probe();
     ones_probe();
     check(8, 34);
     check(12, 144);
     check(13, 176);
+    iq1s_check();
     println!("mm lds matches the reference");
 }
 

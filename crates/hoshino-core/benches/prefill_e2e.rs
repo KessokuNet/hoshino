@@ -48,6 +48,9 @@ fn prefill_e2e(c: &mut Criterion) {
         .unwrap_or_else(|| 512.max(ids.len() + 64));
     let mut model = load_arch(&gguf, &family, ctx, &cfg).expect("load arch");
     let mut group = c.benchmark_group(format!("prefill_{}tok", ids.len()));
+    // One element is one prompt token, so criterion's throughput column reads
+    // directly as prefill tok/s and can be compared with another engine's.
+    group.throughput(criterion::Throughput::Elements(ids.len() as u64));
     group.sample_size(10);
     group.measurement_time(std::time::Duration::from_secs(15));
     group.bench_function("prefill", |b| {

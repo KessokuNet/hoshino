@@ -386,7 +386,15 @@ impl super::Ops {
 
     pub fn gelu_mul(client: &Client, gate: &Handle, up: &Handle, out: &Handle, n: usize) {
         let (count, block) = grid(n);
-        gelu_mul::launch(client, count, block, arg(gate, n), arg(up, n), arg(out, n), n);
+        gelu_mul::launch(
+            client,
+            count,
+            block,
+            arg(gate, n),
+            arg(up, n),
+            arg(out, n),
+            n,
+        );
     }
 
     pub fn scale_into(client: &Client, x: &Handle, out: &Handle, factor: f32, n: usize) {

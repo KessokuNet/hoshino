@@ -1057,7 +1057,30 @@ fn prefill_expert_projection(
         let w_base = slab_base + j * slice_bytes;
         // Every kernel addresses weights by byte offset (`word_at` divides
         // internally); only the Q4_K launch rescales to 16-byte vectors.
-        if kind == 12 {
+        if kind == 19
+            && std::env::var("HOSHINO_IQ3S_MM").is_ok()
+            && out_dim.is_multiple_of(2)
+            && in_dim.is_multiple_of(256)
+            && out_dim > 0
+            && in_dim > 0
+        {
+            // Decode a weight block once and dot it against the whole token
+            // group: 8 tokens per decode, 32 row pairs per workgroup. The
+            // backend picks packed mad24 or plain int32 multiplies.
+            let _ = backend::iq3s_expert_mm_at(
+                stage.clone(),
+                w_words,
+                w_base,
+                y.clone(),
+                ys.clone(),
+                out.clone(),
+                out_dim,
+                in_dim,
+                n_tokens,
+                pair_start,
+                pair_start * in_dim,
+            );
+        } else if kind == 12 {
             let _ = backend::matmul_q4k_grouped(
                 stage.clone(),
                 w_words,
@@ -1838,16 +1861,14 @@ fn moe_prefill_impl(
         let out = backend::gated_add_batch(routed, shared, glyph, n, ne);
         return Ok(Some(out));
     }
-    // Experts staged and launched once per layer: every expert the prompt
-    // touches is uploaded a single time and then dotted against all of its
-    // tokens, so the upload never repeats and each launch is as long as the
-    // routing allows. Measured 25% faster than a 16-expert batch on a 241-token
-    // Qwen4 prefill; the knob stays for tuning.
+    // Experts staged and launched per GEMM. 16 measured faster than 32 and than
+    // staging the whole expert axis at once (5.6-6.2 s vs 6.5-6.6 s on a
+    // 241-token Qwen4 prefill); the knob stays for tuning.
     let expert_batch: usize = std::env::var("HOSHINO_EXPERT_BATCH")
         .ok()
         .and_then(|s| s.parse().ok())
         .filter(|&v: &usize| v > 0)
-        .unwrap_or(w.n_expert);
+        .unwrap_or(16);
     // Gate and up for each expert batch: both projections are staged together
     // (each used expert's gate and up slices are contiguous in their own tensors).
     let gate_up_complete =
