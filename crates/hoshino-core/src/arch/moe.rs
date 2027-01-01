@@ -1503,15 +1503,27 @@ pub fn moe_ffn_prefill_cpu(
         cursor[e] += 1;
     }
 
-    // Run expert projections on CPU. Decode each expert's weights to f32 once,
-    // then use SIMD-optimized matvec_f32 for each token. This avoids the
-    // repeated block decoding that dequant_matvec does per token.
+    // Run expert projections on CPU. IQ3_S weights go through the int8
+    // matmul: one weight decode shared by every token that picked the expert,
+    // which is the same tiling the device kernel uses. Any other codec falls
+    // back to decoding to f32 and a SIMD matvec per token.
     let routed_host =
         tracing::trace_span!("cpu_moe_experts").in_scope(|| -> Result<Vec<f32>, String> {
             use rayon::prelude::*;
             let n_ff = w.n_ff;
+            let groups_ne = ne / hoshino_num::blocks::iq3s_cpu::Q8_GROUP;
+            let mut xq = vec![0i8; n * ne];
+            let mut xd = vec![0f32; n * groups_ne];
+            let mut xrow = vec![0f32; ne];
+            for token in 0..n {
+                hoshino_num::blocks::iq3s_cpu::quantize_q8(
+                    &x_host[token * ne..(token + 1) * ne],
+                    &mut xq[token * ne..(token + 1) * ne],
+                    &mut xd[token * groups_ne..(token + 1) * groups_ne],
+                );
+            }
+            let _ = &mut xrow;
 
-            // Decode expert weights to f32 in parallel, then process tokens.
             let contributions: Result<Vec<Vec<(usize, Vec<f32>)>>, String> = (0..w.n_expert)
                 .into_par_iter()
                 .map(|e| -> Result<Vec<(usize, Vec<f32>)>, String> {
@@ -1527,6 +1539,76 @@ pub fn moe_ffn_prefill_cpu(
                     let gate_bytes = banks.gate.bytes(e)?;
                     let up_bytes = banks.up.bytes(e)?;
                     let down_bytes = banks.down.bytes(e)?;
+
+                    let iq3s = gate_slice.kind == 21
+                        && up_slice.kind == 21
+                        && down_slice.kind == 21
+                        && ne % 256 == 0
+                        && n_ff % 256 == 0;
+                    if iq3s {
+                        let pairs = &sorted[pair_start..pair_end];
+                        let tokens: Vec<usize> =
+                            pairs.iter().map(|&p| p as usize / n_used).collect();
+                        let mut sub_q = vec![0i8; tokens.len() * ne];
+                        let mut sub_d = vec![0f32; tokens.len() * groups_ne];
+                        for (i, &t) in tokens.iter().enumerate() {
+                            sub_q[i * ne..(i + 1) * ne].copy_from_slice(&xq[t * ne..(t + 1) * ne]);
+                            sub_d[i * groups_ne..(i + 1) * groups_ne]
+                                .copy_from_slice(&xd[t * groups_ne..(t + 1) * groups_ne]);
+                        }
+                        let mut gate = vec![0f32; tokens.len() * n_ff];
+                        let mut up = vec![0f32; tokens.len() * n_ff];
+                        hoshino_num::blocks::iq3s_cpu::matmul_iq3s_q8(
+                            gate_bytes,
+                            &sub_q,
+                            &sub_d,
+                            &mut gate,
+                            n_ff,
+                            ne,
+                            tokens.len(),
+                        )?;
+                        hoshino_num::blocks::iq3s_cpu::matmul_iq3s_q8(
+                            up_bytes,
+                            &sub_q,
+                            &sub_d,
+                            &mut up,
+                            n_ff,
+                            ne,
+                            tokens.len(),
+                        )?;
+                        let mut act = vec![0f32; tokens.len() * n_ff];
+                        for i in 0..act.len() {
+                            let g = gate[i];
+                            act[i] = g / (1.0 + (-g).exp()) * up[i];
+                        }
+                        let groups_ff = n_ff / hoshino_num::blocks::iq3s_cpu::Q8_GROUP;
+                        let mut aq = vec![0i8; act.len()];
+                        let mut ad = vec![0f32; tokens.len() * groups_ff];
+                        for i in 0..tokens.len() {
+                            hoshino_num::blocks::iq3s_cpu::quantize_q8(
+                                &act[i * n_ff..(i + 1) * n_ff],
+                                &mut aq[i * n_ff..(i + 1) * n_ff],
+                                &mut ad[i * groups_ff..(i + 1) * groups_ff],
+                            );
+                        }
+                        let mut down = vec![0f32; tokens.len() * ne];
+                        hoshino_num::blocks::iq3s_cpu::matmul_iq3s_q8(
+                            down_bytes,
+                            &aq,
+                            &ad,
+                            &mut down,
+                            ne,
+                            n_ff,
+                            tokens.len(),
+                        )?;
+                        let mut out = Vec::with_capacity(tokens.len());
+                        for (i, &token) in tokens.iter().enumerate() {
+                            let weight = weights[pair_start + i];
+                            let row = &down[i * ne..(i + 1) * ne];
+                            out.push((token, row.iter().map(|v| v * weight).collect()));
+                        }
+                        return Ok(out);
+                    }
 
                     // Decode full expert matrices to f32 (once per expert).
                     let gate_mat = hoshino_num::dequant_row(

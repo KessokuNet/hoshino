@@ -12,6 +12,7 @@ use crate::floats::{bf16_at, f16_at, f32_at};
 
 pub mod eq;
 pub mod iq;
+pub mod iq3s_cpu;
 pub mod iq4_nl;
 pub mod iq_cube;
 pub mod nvfp4;
