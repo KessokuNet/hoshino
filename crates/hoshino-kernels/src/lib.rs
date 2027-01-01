@@ -3,6 +3,8 @@ pub mod backend;
 pub mod dory;
 mod eq_fma;
 mod eq_group_fma;
+#[cfg(feature = "rocm")]
+pub mod gcn;
 mod gdn;
 pub mod hadamard;
 mod kq_fma;
@@ -34,4 +36,12 @@ pub fn probe_client() -> cubecl_runtime::client::Client {
     use cubecl_runtime::runtime::Runtime as RuntimeTrait;
     type Rt = cubecl::wgpu::WgpuRuntime<cubecl::wgpu::AutoCompiler>;
     <Rt as RuntimeTrait>::client(&cubecl::wgpu::WgpuDevice::default())
+}
+
+/// The HIP client, for the checks that exercise GCN instructions wgpu cannot express.
+#[cfg(feature = "rocm")]
+pub fn hip_client() -> cubecl_runtime::client::Client {
+    use cubecl_runtime::runtime::Runtime as RuntimeTrait;
+    type Rt = cubecl::hip::HipRuntime;
+    <Rt as RuntimeTrait>::client(&cubecl::hip::AmdDevice::default())
 }

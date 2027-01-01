@@ -2085,8 +2085,6 @@ dependencies = [
 [[package]]
 name = "cubecl-cpp"
 version = "0.12.0-pre.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43c6daaa846d0af5dc51abe5da290c8d4760f2bb670eddb74e654963b835f750"
 dependencies = [
  "bytemuck",
  "cubecl-common",
@@ -2211,8 +2209,6 @@ dependencies = [
 [[package]]
 name = "cubecl-ir"
 version = "0.12.0-pre.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12a37e7b9bd14698579cfef5b55a2a23192c4f9ffd4a6f93b248cebe4c6fb244"
 dependencies = [
  "bumpalo",
  "cubecl-common",

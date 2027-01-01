@@ -4,6 +4,10 @@ version = "0.1.0"
 edition = "2024"
 license = "AGPL-3.0-only"
 
+[features]
+# Forwards the HIP runtime from `hoshino-kernels`; `HOSHINO_DEVICE=rocm` selects it.
+rocm = ["hoshino-kernels/rocm"]
+
 [dependencies]
 burn = { workspace = true }
 cubecl = { workspace = true }

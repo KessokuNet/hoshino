@@ -6,6 +6,8 @@ license = "AGPL-3.0-only"
 
 [features]
 tracy = ["dep:tracing-tracy"]
+# Forwards the HIP runtime into the engine; `HOSHINO_DEVICE=rocm` then selects it.
+rocm = ["hoshino-core/rocm", "hoshino-kernels/rocm"]
 
 [dependencies]
 hoshino-core = { path = "../hoshino-core" }

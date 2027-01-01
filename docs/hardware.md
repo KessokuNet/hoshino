@@ -63,3 +63,48 @@ the rest, not stream them from page cache during the GEMM.
 That measurement is also why zero-copy host-mapped experts are not a feature
 here: they are correct under `VK_EXT_external_memory_host`, and slower by an
 order of magnitude than staging once per prefill.
+
+## The ROCm backport
+
+There are two drivers in play: the one hoshino normally runs on, Vulkan through
+wgpu, and HIP, which the asm path needs because SPIR-V cannot express a GCN
+instruction. HIP on this card comes from a backport,
+[Schaka/rocm-gfx803](https://github.com/Schaka/rocm-gfx803), installed at
+`/opt/rocm`; the justfile's `hip_env` points at it.
+
+AMD stopped building gfx803 after ROCm 6.0, and 7 and newer reject the card when
+HSA creates the agent. The backport rebuilds the stack from source and carries
+the patches that make Polaris work: ROCr and the CLR runtime, comgr, and the
+AMDGPU code generator itself. That last one matters here, because the compiler
+hiprtc JITs through is not stock LLVM, so what it selects for a given pattern is
+the backport's behaviour rather than upstream's.
+
+Three of its `patches/llvm/` change what kernel code has to be written at all:
+
+- `gfx8-mad24-shared-sdwa-extract.patch` restores `v_mad_i32_i24` selection on
+  gfx8 when the operand is a byte or halfword extract shared by several
+  multiplies. Upstream commit `797fc5dde02d` prefers an SDWA multiply plus a
+  separate add there, which is right only when the extract has one reader; in a
+  quantized dot product every nibble feeds four column groups, so the switch
+  gains one instruction per product, overruns the 128 VGPRs and spills.
+- `gfx8-dynamic-lds-align.patch` aligns dynamic LDS to 16 bytes. Stock 10.2
+  reads 5.96e-05 out of a fp16 kernel that stores scratch through a non-inlined
+  function, which is the shape of a shared-memory GEMM.
+- `gfx8-half-cast-cost.patch` prices 16-bit truncation and bitcast as the
+  hardware runs them, so the cost model stops choosing a widening path.
+
+`patches/llvm/check-codegen.sh` runs those probes without a card, which is how a
+pattern can be checked for `v_mad_i32_i24` selection before writing asm for it.
+The repository publishes container images; nothing is built locally unless a
+patch changes.
+
+Polaris has no integer dot product. `v_dot4_i32_i8` arrives with gfx906, so the
+dp4a that makes q4/q5 quantized matmul cheap on later cards does not exist here.
+What gfx803 does have is `v_mad_i32_i24` at full rate, and two int8 products fit
+one 24-bit multiply: a weight pair packs as `(w0 << 0) | (w1 << 16)` and a single
+`v_mad_i32_i24` accumulates both against the same activation. The low field holds
+while 16 terms of `|w| <= 15` and `|x| <= 127` stay under 32767, so a chain flushes
+every 16 terms. Both fields are biased by 16 first, because a negative byte would
+otherwise sign-extend out of its 16-bit slot; the bias comes back out of each
+field at the flush. `crates/hoshino-kernels/src/gcn.rs` wraps the instructions and
+`examples/iq3s_asm_check.rs` proves the packing against an i64 oracle.

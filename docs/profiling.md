@@ -173,6 +173,16 @@ selection rather than only the spelling of the same ops.
 
 ## Where the two reference ports sit
 
+Nothing above needs asm on Vulkan, but the packed two-product multiply does: SPIR-V
+has no such instruction. The HIP side therefore lowers `gpu_asm!` to a call of a
+`__device__` helper (`third_party/cubecl-cpp/src/hip/asm.rs`), the helpers for the
+GCN instructions hoshino uses are in that backend's `hip/extension.rs`, and the
+cube wrappers are `crates/hoshino-kernels/src/gcn.rs`:
+`v_mad_i32_i24`, `v_sad_u8`, `v_bfe_i32`/`u32`, `v_lshl_add_u32` and `v_perm`.
+`crates/hoshino-kernels/examples/gcn_check.rs` builds with
+`--features rocm` and compares each against host arithmetic on the card, including
+the packed two-int8-rows-in-one-operand form.
+
 The gfx803 port of Strata is `/home/cappy/Projects/strata-gfx803`, and its
 `results/0242-native/SUMMARY.md` prices the whole design on this class of
 card, IQ3_S with int8 KV cache on an RX 580:

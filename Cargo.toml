@@ -63,3 +63,9 @@ cubecl-common = "=0.12.0-pre.4"
 # driver may compile a shader at a width other than the one the kernel assumed.
 # Only `wgpu-hal` differs from the crates.io release.
 wgpu-hal = { path = "third_party/wgpu-hal" }
+# gfx803 (Polaris) is absent from cubecl's AMD architecture table, so the HIP
+# backend cannot be built for this card at all: `wave64` is selected from that
+# table and the `-mcpu` comes with it. Ported from jepa-test's vendored cubecl;
+# only the gfx803 arms differ from the crates.io release.
+cubecl-ir = { path = "third_party/cubecl-ir" }
+cubecl-cpp = { path = "third_party/cubecl-cpp" }

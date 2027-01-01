@@ -6,6 +6,23 @@ default:
 build:
     cargo build --release --workspace
 
+# HIP builds run against the patched ROCm 7 backport in /opt/rocm: its hipconfig
+# reports a version build.rs cannot map to a `hip_*` cfg, hip-sys finds the
+# runtime and the include dir by shelling out to `hipconfig` on PATH, and
+# `HOSHINO_DEVICE=rocm` then selects the device.
+hip_env := 'PATH="/opt/rocm/bin:$PATH" CUBECL_HIP_SYS_HIP_VERSION_OVERRIDE=60850 HIP_PATH=/opt/rocm ROCM_PATH=/opt/rocm'
+
+check-rocm:
+    {{hip_env}} cargo check -p hoshino-cli --features rocm
+
+build-rocm:
+    {{hip_env}} cargo build --release -p hoshino-cli --features rocm
+
+bench-prefill-rocm *args:
+    test -n "${MODEL_PATH:-}" || { echo "set MODEL_PATH to the GGUF" >&2; exit 1; }
+    {{hip_env}} HOSHINO_DEVICE=rocm MODEL_PATH="$MODEL_PATH" \
+        cargo bench -p hoshino-core --features rocm --bench prefill_e2e -- {{args}}
+
 test:
     cargo test --workspace
 
