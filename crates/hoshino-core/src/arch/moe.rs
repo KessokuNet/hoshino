@@ -1057,8 +1057,8 @@ fn prefill_expert_projection(
         let w_base = slab_base + j * slice_bytes;
         // Every kernel addresses weights by byte offset (`word_at` divides
         // internally); only the Q4_K launch rescales to 16-byte vectors.
-        if kind == 19
-            && std::env::var("HOSHINO_IQ3S_MM").is_ok()
+        if kind == 21
+            && !std::env::var("HOSHINO_NO_IQ3S_MM").is_ok_and(|v| v != "0")
             && out_dim.is_multiple_of(2)
             && in_dim.is_multiple_of(256)
             && out_dim > 0
@@ -1077,7 +1077,7 @@ fn prefill_expert_projection(
                 out_dim,
                 in_dim,
                 n_tokens,
-                pair_start,
+                pair_start * out_dim,
                 pair_start * in_dim,
             );
         } else if kind == 12 {
